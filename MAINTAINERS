@@ -10624,6 +10624,7 @@ M:	hiper25 <whydonit@gmail.com>
 L:	linux-arm-kernel@lists.infradead.org
 L:	linux-media@vger.kernel.org
 S:	Maintained
+F:	Documentation/devicetree/bindings/arm/chinamobile,cm311-5-zg.yaml
 F:	Documentation/devicetree/bindings/arm/goke.yaml
 F:	Documentation/devicetree/bindings/clock/goke,gk6323v100c-crg.yaml
 F:	Documentation/devicetree/bindings/net/goke,gk6323v100c-femac.yaml

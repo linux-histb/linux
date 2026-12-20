@@ -5,6 +5,7 @@
  * Copyright (c) 2016 HiSilicon Technologies Co., Ltd.
  */
 
+#include <linux/bitfield.h>
 #include <linux/circ_buf.h>
 #include <linux/clk.h>
 #include <linux/dma-mapping.h>
@@ -13,12 +14,14 @@
 #include <linux/iopoll.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
+#include <linux/nvmem-consumer.h>
 #include <linux/of_device.h>
 #include <linux/of_mdio.h>
 #include <linux/of_net.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/reset.h>
+#include <linux/unaligned.h>
 
 /* MAC control register list */
 #define MAC_PORTSEL			0x0200
@@ -178,6 +181,7 @@ struct hisi_femac_priv {
 	struct mii_bus *mii_bus;
 	u32 phy_addr;
 	u32 trim;
+	u8 ld_offset;
 	spinlock_t irq_lock;
 	u32 link_status;
 
@@ -875,6 +879,44 @@ static int hisi_femac_festa_exp_write(struct hisi_femac_priv *priv, u16 reg,
 					FESTA_EXP_DATA, value);
 }
 
+static int gk6323_ld_offset(struct device_node *phy)
+{
+	struct nvmem_cell *cell;
+	u32 code, year, month, day;
+	size_t len;
+	void *buf;
+
+	/* Older trees use a fixed offset for a supplied chiptrim0 word. */
+	if (!IS_ENABLED(CONFIG_NVMEM) ||
+	    of_property_match_string(phy, "nvmem-cell-names", "fephy-trim") < 0)
+		return 5;
+
+	cell = of_nvmem_cell_get(phy, "fephy-trim");
+	if (IS_ERR(cell))
+		return PTR_ERR(cell);
+
+	buf = nvmem_cell_read(cell, &len);
+	nvmem_cell_put(cell);
+	if (IS_ERR(buf))
+		return PTR_ERR(buf);
+	if (len != sizeof(code)) {
+		kfree(buf);
+		return -EINVAL;
+	}
+	code = get_unaligned_le32(buf);
+	kfree(buf);
+
+	/* Keep the factory comparisons even for unprogrammed date fields. */
+	year = FIELD_GET(GENMASK(21, 16), code);
+	month = FIELD_GET(GENMASK(25, 22), code);
+	day = FIELD_GET(GENMASK(30, 26), code);
+	if ((year == 21 && (month > 10 || (month == 10 && day >= 2))) ||
+	    (year == 22 && (month < 4 || (month == 4 && day <= 13))))
+		return 3;
+
+	return 5;
+}
+
 static int hisi_femac_festa_trim(struct hisi_femac_priv *priv)
 {
 	static const u16 masks[] = { 0x1f, 0x7, 0x3f };
@@ -902,9 +944,9 @@ static int hisi_femac_festa_trim(struct hisi_femac_priv *priv)
 		return -ETIMEDOUT;
 	}
 
-	/* GK6323 4.9 gketh_config_internal_phy_trim adds five to LD. */
+	/* Apply the correction to a copy on every reset, including resume. */
 	if (gk6323)
-		trim = (trim & ~0x1f) | ((trim + 5) & 0x1f);
+		trim = (trim & ~0x1f) | ((trim + priv->ld_offset) & 0x1f);
 
 	for (i = 0; i < ARRAY_SIZE(masks); i++) {
 		val = hisi_femac_festa_exp_read(priv, 0x3050 + i);
@@ -918,10 +960,8 @@ static int hisi_femac_festa_trim(struct hisi_femac_priv *priv)
 	val = hisi_femac_festa_exp_read(priv, 0x3053);
 	if (val < 0)
 		return val;
-	if (gk6323 && (val & BIT(1))) {
+	if (gk6323 && (val & BIT(1)))
 		dev_warn(priv->dev, "FEPHY trim completion bit already set\n");
-		return 0;
-	}
 	ret = hisi_femac_festa_exp_write(priv, 0x3053, val | BIT(0));
 	if (ret)
 		return ret;
@@ -932,9 +972,17 @@ static int hisi_femac_festa_trim(struct hisi_femac_priv *priv)
 			if (val < 0)
 				return val;
 			if (val & BIT(1))
-				return 0;
+				break;
 		}
-		dev_warn(priv->dev, "FEPHY OTP trim did not complete\n");
+		if (i == 3000)
+			dev_warn(priv->dev, "FEPHY OTP trim did not complete\n");
+		/* The factory driver reads back all three analog settings. */
+		for (i = 0; i < ARRAY_SIZE(masks); i++) {
+			val = hisi_femac_festa_exp_read(priv, 0x3050 + i);
+			if (val < 0)
+				return val;
+			dev_dbg(priv->dev, "FEPHY trim register %#x = %#x\n", 0x3050 + i, val);
+		}
 		return 0;
 	}
 	ret = read_poll_timeout(hisi_femac_festa_exp_read, val,
@@ -1155,6 +1203,15 @@ static int hisi_femac_sf_init(struct hisi_femac_priv *priv)
 					  (((raw >> 8) & 0x7) << 8) |
 					  ((raw & 0x3f) << 16)) : 0x16030e;
 	of_node_put(trim);
+	if (priv->soc->gk6323 && priv->trim) {
+		ret = gk6323_ld_offset(phy);
+		if (ret < 0) {
+			dev_err_probe(dev, ret, "failed to read FEPHY trim selector\n");
+			goto put_nodes;
+		}
+		priv->ld_offset = ret;
+	}
+
 	priv->mii_bus = devm_mdiobus_alloc(dev);
 	if (!priv->mii_bus) {
 		ret = -ENOMEM;

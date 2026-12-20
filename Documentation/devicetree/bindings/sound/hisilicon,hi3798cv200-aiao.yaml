@@ -21,8 +21,8 @@ description:
   A separate consumer S/PDIF DMA bank feeds a biphase encoder and an output
   pad selected by the SPDIF transmit mux. DAI 2 supports stereo PCM at
   32, 44.1, 48, 88.2, 96, 176.4 and 192 kHz, and IEC 61937 non-audio
-  bursts using encoder compressed mode and DSP bypass. Board pin routing
-  and an external optical or coaxial transmitter are required.
+  bursts using encoder compressed mode and DSP bypass. The GK6323V100C
+  can route this output internally to HDMI.
   CV200 uses the 933.888 MHz audio PLL, while MV310 uses the BSP's
   860.160 MHz source and has a different internal HDMI transmit port.
 
@@ -55,8 +55,9 @@ properties:
     description: |
       DAI 0 is the board-selected analog/external I2S port. DAI 1 is the
       internal HDMI port (TX3 on CV200, TX2 on MV310). DAI 2 is the consumer
-      S/PDIF transmitter on both SoCs. The PCM devices share the driver's
-      DMA bookkeeping and cannot be opened simultaneously.
+      S/PDIF transmitter, also used by the GK6323V100C HDMI bridge.
+      Concurrent links require distinct transmit banks and distinct
+      top-level interrupt bits.
 
   hisilicon,tx-channel:
     $ref: /schemas/types.yaml#/definitions/uint32
@@ -81,8 +82,8 @@ properties:
     maximum: 3
     description: |
       S/PDIF output pad index in the controller's transmit mux. This pad
-      must be physically routed to the board's external transmitter;
-      any required SoC pin multiplexing is configured separately.
+      may be routed to the internal HDMI bridge or a board transmitter.
+      External pin multiplexing is configured separately.
       When absent, defaults to hisilicon,spdif-tx-channel.
 
 required:

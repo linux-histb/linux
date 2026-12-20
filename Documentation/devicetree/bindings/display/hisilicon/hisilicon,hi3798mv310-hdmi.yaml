@@ -18,7 +18,10 @@ description: |
   HDMI 2.0 SCDC scrambling and the 1:40 clock ratio on a capable sink.
   On MV310, stereo I2S PCM supports 32/44.1/48/88.2/96/176.4/192 kHz and
   16 or 24 significant bits, constrained by the HDMI sink's ELD. AIAO's
-  24-bit DMA samples use S32_LE containers. HDCP and CEC are not implemented.
+  24-bit DMA samples use S32_LE containers.
+  An always-on CEC block occupies offsets 0x4800 through 0x4867 in the
+  controller. Its interrupt status and mask share the AON registers with
+  hot plug detection. The CEC line remains usable while HPD is low.
   HPD is always read from the physical AON status bit; when
   the optional AON interrupt is absent it is polled at 100 ms intervals.
   No connected display or EDID is required for bridge registration.
@@ -31,6 +34,7 @@ properties:
 
   '#sound-dai-cells':
     const: 0
+    description: Audio input from AIAO, using S/PDIF on GK6323.
 
   reg:
     items:
@@ -43,12 +47,16 @@ properties:
       - const: phy
 
   interrupts:
-    maxItems: 1
-    description: HDMI AON HPD interrupt, not the CV200 transmitter interrupt
+    minItems: 1
+    items:
+      - description: HDMI hot plug interrupt
+      - description: Always-on CEC interrupt
 
   interrupt-names:
+    minItems: 1
     items:
       - const: aon
+      - const: cec
 
   clocks:
     items:
@@ -90,8 +98,9 @@ properties:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: |
       System controller containing HDMI pin routing at offset 0x44
-      (bits 24 to 21) and AON APB/oscillator/CEC gates and resets at
-      offset 0x48 (bits 19 to 24). These fields are managed by the bridge.
+      (bits 23 to 20 on GK6323, 24 to 21 on MV310) and AON gates
+      and resets at offset 0x48. The bridge controls the CEC clock
+      gate and reset in bits 19 and 20 of this register.
 
   hisilicon,perictrl:
     $ref: /schemas/types.yaml#/definitions/phandle
@@ -129,6 +138,18 @@ required:
 allOf:
   - if:
       properties:
+        interrupts:
+          minItems: 2
+    then:
+      properties:
+        interrupt-names:
+          minItems: 2
+    else:
+      properties:
+        interrupt-names:
+          maxItems: 1
+  - if:
+      properties:
         compatible:
           const: hisilicon,hi3798mv310-hdmi
     then:
@@ -137,6 +158,5 @@ allOf:
     else:
       properties:
         hisilicon,perictrl: false
-        '#sound-dai-cells': false
 
 additionalProperties: false

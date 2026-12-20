@@ -37,7 +37,6 @@
 #include <media/mxl214.h>
 
 #define HISTB_DMX_MAX_INPUTS		6
-#define HISTB_DMX_RAW_DEMUXES		7
 #define HISTB_DMX_MAX_FILTERS		256
 #define HISTB_DMX_HW_CHANNELS		96
 #define HISTB_DMX_CA_SLOTS		32
@@ -63,6 +62,10 @@
 #define HISTB_FQ_ALMOST_FULL		4
 #define HISTB_OQ_ALMOST_FULL		4
 #define HISTB_OQ_IRQ_THRESHOLD		1
+
+#define GK6323_DMX_POWER		0x0a30
+#define GK6323_DMX_POWER_MASK		(GENMASK(9, 0) | GENMASK(15, 14) | GENMASK(25, 24))
+#define GK6323_DMX_POWER_DEFAULT	(GENMASK(2, 1) | GENMASK(25, 24))
 
 #define HISTB_TS_INTERFACE(port)	(0x1100 + (port) * 0x100)
 #define HISTB_TS_DUMMY_FORCE(port)	(0x11d0 + (port) * 0x100)
@@ -372,7 +375,15 @@ static void histb_dmx_report_queue_error(struct histb_dmx_input *input);
 static int histb_dmx_flush_channel(struct histb_dmx *dmx,
 				   unsigned int channel_id);
 
+struct histb_dmx_soc {
+	unsigned int inputs;
+	unsigned int demuxes;
+	bool has_advca;
+	bool has_power_control;
+};
+
 struct histb_dmx {
+	const struct histb_dmx_soc *soc;
 	struct kref ref;
 	struct device *dev;
 	struct delayed_work partial_work;
@@ -1270,7 +1281,7 @@ static int histb_dmx_init_original(struct histb_dmx *dmx)
 	unsigned int raw_dmx;
 	u32 value;
 
-	for (raw_dmx = 0; raw_dmx < HISTB_DMX_RAW_DEMUXES; raw_dmx++) {
+	for (raw_dmx = 0; raw_dmx < dmx->soc->demuxes; raw_dmx++) {
 		histb_dmx_update_bits(dmx, HISTB_DMX_GLB_CTRL3(raw_dmx),
 				      HISTB_DMX_SPS_REF_REC_CHANNEL,
 				      FIELD_PREP(HISTB_DMX_SPS_REF_REC_CHANNEL,
@@ -2593,6 +2604,7 @@ static void histb_dmx_unregister_input(struct histb_dmx_input *input)
 
 static int histb_dmx_register_input(struct histb_dmx_input *input)
 {
+	unsigned int aliases = input->dmx->soc->has_advca ? HISTB_DMX_CA_ALIASES : 0;
 	struct device *dev = input->dmx->dev;
 	unsigned int id;
 	int ret;
@@ -2611,7 +2623,7 @@ static int histb_dmx_register_input(struct histb_dmx_input *input)
 	 * ca0..ca3 on every adapter so unmodified local DVBAPI opens the
 	 * matching /dev/dvb/adapterN/caN node.
 	 */
-	for (id = 0; id < HISTB_DMX_CA_ALIASES; id++) {
+	for (id = 0; id < aliases; id++) {
 		ret = dvb_register_device(&input->adapter,
 					  &input->ca_devs[id],
 					  &histb_dmx_ca_device, input,
@@ -2691,7 +2703,7 @@ static int histb_dmx_parse_inputs(struct histb_dmx *dmx)
 		int ret;
 
 		ret = of_property_read_u32(child, "reg", &port);
-		if (ret || port >= HISTB_DMX_MAX_INPUTS) {
+		if (ret || port >= dmx->soc->inputs) {
 			ret = dev_err_probe(dev, ret ? ret : -EINVAL,
 					    "%pOF: invalid input number\n", child);
 			of_node_put(child);
@@ -2720,6 +2732,11 @@ static int histb_dmx_parse_inputs(struct histb_dmx *dmx)
 		if (ret) {
 			of_node_put(child);
 			return ret;
+		}
+		if (!dmx->soc->has_advca && (input->legacy_ts_tuning ||
+					     input->hardware_pid_filtering)) {
+			of_node_put(child);
+			return dev_err_probe(dev, -EINVAL, "unsupported TS input options\n");
 		}
 		ret = histb_dmx_parse_frontend(input, child);
 		if (ret) {
@@ -2819,6 +2836,10 @@ static int histb_dmx_hw_initialize(struct histb_dmx *dmx)
 	if (ret)
 		return ret;
 
+	if (dmx->soc->has_power_control)
+		histb_dmx_update_bits(dmx, GK6323_DMX_POWER, GK6323_DMX_POWER_MASK,
+				      GK6323_DMX_POWER_DEFAULT);
+
 	/* Do not inherit Fastboot interrupt ownership across the reset handoff. */
 	histb_dmx_mask_all_interrupts(dmx);
 	ret = readl_poll_timeout(dmx->regs + HISTB_FQ_INIT_DONE, status,
@@ -2833,10 +2854,11 @@ static int histb_dmx_hw_initialize(struct histb_dmx *dmx)
 		return ret;
 	dmx->clear_engine_faulted = false;
 
-	dmx->ca_info = readl(dmx->regs + HISTB_DMX_CA_INFO0);
-	dmx->normal_csa2 = !(dmx->ca_info &
-				(HISTB_DMX_CA_HARDONLY_CSA2 |
-				 HISTB_DMX_CA_DISABLE_CSA2));
+	if (dmx->soc->has_advca) {
+		dmx->ca_info = readl(dmx->regs + HISTB_DMX_CA_INFO0);
+		dmx->normal_csa2 = !(dmx->ca_info & (HISTB_DMX_CA_HARDONLY_CSA2 |
+						     HISTB_DMX_CA_DISABLE_CSA2));
+	}
 
 	for (port = 0; port < HISTB_DMX_MAX_INPUTS; port++) {
 		if (!dmx->inputs[port].dmx)
@@ -2900,6 +2922,7 @@ static int histb_dmx_probe(struct platform_device *pdev)
 
 	kref_init(&dmx->ref);
 	dmx->dev = get_device(dev);
+	dmx->soc = device_get_match_data(dev);
 	/* Registered first so every other devres cleanup precedes base put. */
 	ret = devm_add_action_or_reset(dev, histb_dmx_put_context, dmx);
 	if (ret)
@@ -2946,9 +2969,9 @@ static int histb_dmx_probe(struct platform_device *pdev)
 		goto assert_reset;
 	}
 
-	dev_info(dev, "CV200 CA: normal CSA2 clear-CW %s (CA_INFO0=%08x)\n",
-		 dmx->normal_csa2 ? "available" : "unavailable",
-		 dmx->ca_info);
+	if (dmx->soc->has_advca)
+		dev_info(dev, "CV200 CA: normal CSA2 clear-CW %s (CA_INFO0=%08x)\n",
+			 dmx->normal_csa2 ? "available" : "unavailable", dmx->ca_info);
 
 	dmx->irq = platform_get_irq(pdev, 0);
 	if (dmx->irq < 0) {
@@ -3136,8 +3159,21 @@ static void histb_dmx_remove(struct platform_device *pdev)
 	histb_dmx_disable_clocks(dmx);
 }
 
+static const struct histb_dmx_soc cv200_dmx = {
+	.inputs = 6,
+	.demuxes = 7,
+	.has_advca = true,
+};
+
+static const struct histb_dmx_soc gk6323_dmx = {
+	.inputs = 4,
+	.demuxes = 5,
+	.has_power_control = true,
+};
+
 static const struct of_device_id histb_dmx_of_match[] = {
-	{ .compatible = "hisilicon,hi3798cv200-demux" },
+	{ .compatible = "hisilicon,hi3798cv200-demux", .data = &cv200_dmx },
+	{ .compatible = "goke,gk6323v100c-demux", .data = &gk6323_dmx },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, histb_dmx_of_match);

@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/mfd/goke,gk6323v100c-perictrl.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Goke GK6323V100C peripheral control registers
+
+maintainers:
+  - Gkxie <27680715+Gkxie@users.noreply.github.com>
+
+description:
+  The peripheral control syscon also contains the Tianlai analog audio
+  registers. Child addresses are offsets in the shared register file.
+
+allOf:
+  - $ref: syscon-common.yaml#
+  - if:
+      required:
+        - audio-codec@110
+    then:
+      properties:
+        compatible:
+          minItems: 3
+      required:
+        - "#address-cells"
+        - "#size-cells"
+        - ranges
+
+properties:
+  compatible:
+    minItems: 2
+    items:
+      - const: goke,gk6323v100c-perictrl
+      - const: syscon
+      - const: simple-mfd
+
+  reg:
+    maxItems: 1
+
+  "#address-cells":
+    const: 1
+
+  "#size-cells":
+    const: 1
+
+  ranges:
+    maxItems: 1
+
+  audio-codec@110:
+    $ref: /schemas/sound/hisilicon,hi3798cv200-tianlai-codec.yaml#
+    properties:
+      compatible:
+        contains:
+          const: goke,gk6323v100c-tianlai-codec
+
+required:
+  - compatible
+  - reg
+
+unevaluatedProperties: false
+...

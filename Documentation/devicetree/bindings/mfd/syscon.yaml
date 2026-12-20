@@ -67,7 +67,6 @@ select:
           - fsl,ls1088a-reset
           - fsl,vf610-anatop
           - fsl,vf610-mscm-cpucfg
-          - goke,gk6323v100c-perictrl
           - goke,gk6323v100c-sysctrl
           - hisilicon,dsa-subctrl
           - hisilicon,hi6220-sramctrl
@@ -177,7 +176,6 @@ properties:
           - fsl,ls1088a-reset
           - fsl,vf610-anatop
           - fsl,vf610-mscm-cpucfg
-          - goke,gk6323v100c-perictrl
           - goke,gk6323v100c-sysctrl
           - hisilicon,dsa-subctrl
           - hisilicon,hi6220-sramctrl

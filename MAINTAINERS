@@ -10627,6 +10627,7 @@ S:	Maintained
 F:	Documentation/devicetree/bindings/arm/chinamobile,cm311-5-zg.yaml
 F:	Documentation/devicetree/bindings/arm/goke.yaml
 F:	Documentation/devicetree/bindings/clock/goke,gk6323v100c-crg.yaml
+F:	Documentation/devicetree/bindings/mfd/goke,gk6323v100c-perictrl.yaml
 F:	Documentation/devicetree/bindings/net/goke,gk6323v100c-femac.yaml
 F:	Documentation/devicetree/bindings/phy/goke,gk6323v100c-usb2-phy.yaml
 F:	arch/arm64/boot/dts/goke/

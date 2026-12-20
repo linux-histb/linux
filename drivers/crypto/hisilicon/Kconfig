@@ -81,3 +81,18 @@ config CRYPTO_DEV_HISI_TRNG
 	select HW_RANDOM
 	help
 	  Support for HiSilicon TRNG Driver.
+
+config CRYPTO_DEV_GK6323
+	tristate "Goke GK6323V100C Multicipher accelerator"
+	depends on (ARCH_GOKE || COMPILE_TEST) && OF && HAS_DMA
+	depends on !CPU_BIG_ENDIAN
+	select CRYPTO_ENGINE
+	select CRYPTO_SKCIPHER
+	select CRYPTO_HASH
+	help
+	  Enable hardware AES in ECB, CBC and CTR modes, SHA-1 and SHA-256
+	  on GK6323V100C systems with non-secure ownership of Multicipher.
+	  The driver checks the DMA engine before registering algorithms.
+
+	  To compile this driver as a module, choose M here. The module
+	  will be called gk6323-multicipher.

@@ -1105,6 +1105,22 @@ static int mmc_select_hs(struct mmc_card *card)
 	return err;
 }
 
+/* The card is already in HS200 when CMD21 fails, including on retune. */
+int mmc_hs200_to_hs(struct mmc_card *card)
+{
+	struct mmc_host *host = card->host;
+	int err;
+
+	mmc_retune_disable(host);
+	card->mmc_avail_type &= EXT_CSD_CARD_TYPE_HS;
+	mmc_set_clock(host, card->ext_csd.hs_max_dtr);
+	err = mmc_select_hs(card);
+	if (!err)
+		mmc_set_bus_speed(card);
+
+	return err;
+}
+
 /*
  * Activate wide bus and DDR if supported.
  */

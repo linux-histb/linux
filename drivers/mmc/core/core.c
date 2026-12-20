@@ -945,6 +945,13 @@ int mmc_execute_tuning(struct mmc_card *card)
 		opcode = MMC_SEND_TUNING_BLOCK;
 
 	err = host->ops->execute_tuning(host, opcode);
+	/* A host may withdraw HS200 and HS400 after a failed CMD21. */
+	if (err == -EAGAIN && mmc_card_mmc(card) && mmc_card_hs200(card) &&
+	    !(host->caps2 & (MMC_CAP2_HS200 | MMC_CAP2_HS400)) &&
+	    (host->caps & MMC_CAP_MMC_HIGHSPEED) &&
+	    (card->mmc_avail_type & EXT_CSD_CARD_TYPE_HS))
+		return mmc_hs200_to_hs(card);
+
 	if (!err) {
 		mmc_retune_clear(host);
 		mmc_retune_enable(host);

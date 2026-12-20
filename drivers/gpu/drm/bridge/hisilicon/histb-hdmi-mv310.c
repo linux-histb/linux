@@ -149,6 +149,7 @@
 #define MV310_SYS_CTRL		0x48
 #define MV310_SYS_GATES		(BIT(19) | BIT(21) | BIT(22))
 #define MV310_SYS_RESETS		(BIT(20) | BIT(23) | BIT(24))
+#define MV310_TMDS		5
 #define MV310_PIXEL		6
 #define MV310_PERI_AUDIO_MUX	0x8b0
 #define MV310_PERI_AUDIO_MASK	GENMASK(4, 0)
@@ -440,6 +441,12 @@ static void mv310_hw_init(struct mv310_hdmi *hdmi)
 	mv310_phy_off(hdmi);
 }
 
+/* The GK6323 TMDS clock enables its pixel parent as part of modeset. */
+static unsigned int mv310_link_clock(struct mv310_hdmi *hdmi)
+{
+	return hdmi->gk6323 ? MV310_TMDS : MV310_PIXEL;
+}
+
 static int mv310_power_on(struct mv310_hdmi *hdmi)
 {
 	int ret, cleanup_ret;
@@ -460,7 +467,7 @@ static int mv310_power_on(struct mv310_hdmi *hdmi)
 				 MV310_SYS_GATES | MV310_SYS_RESETS);
 	if (ret)
 		goto restore_sysctrl;
-	ret = clk_bulk_prepare_enable(MV310_PIXEL, hdmi->clocks);
+	ret = clk_bulk_prepare_enable(mv310_link_clock(hdmi), hdmi->clocks);
 	if (ret)
 		goto restore_sysctrl;
 	ret = reset_control_bulk_assert(ARRAY_SIZE(hdmi->resets), hdmi->resets);
@@ -484,7 +491,7 @@ assert_resets:
 	if (cleanup_ret)
 		dev_warn(hdmi->dev, "HDMI reset unwind failed: %d\n", cleanup_ret);
 disable_clocks:
-	clk_bulk_disable_unprepare(MV310_PIXEL, hdmi->clocks);
+	clk_bulk_disable_unprepare(mv310_link_clock(hdmi), hdmi->clocks);
 restore_sysctrl:
 	cleanup_ret = regmap_update_bits(hdmi->sysctrl, MV310_SYS_CTRL,
 					 MV310_SYS_GATES | MV310_SYS_RESETS,
@@ -515,7 +522,7 @@ static void mv310_power_off(struct mv310_hdmi *hdmi)
 	mv310_phy_off(hdmi);
 	mv310_packets_off(hdmi);
 	if (hdmi->pixel_enabled) {
-		clk_disable_unprepare(hdmi->clocks[MV310_PIXEL].clk);
+		clk_disable_unprepare(hdmi->clocks[mv310_link_clock(hdmi)].clk);
 		hdmi->pixel_enabled = false;
 	}
 	ret = reset_control_bulk_assert(ARRAY_SIZE(hdmi->resets), hdmi->resets);
@@ -526,7 +533,7 @@ static void mv310_power_off(struct mv310_hdmi *hdmi)
 				 MV310_SYS_RESETS);
 	if (ret)
 		dev_warn(hdmi->dev, "HDMI sysctrl reset failed: %d\n", ret);
-	clk_bulk_disable_unprepare(MV310_PIXEL, hdmi->clocks);
+	clk_bulk_disable_unprepare(mv310_link_clock(hdmi), hdmi->clocks);
 }
 
 static enum drm_connector_status mv310_detect(struct drm_bridge *bridge,
@@ -1064,7 +1071,13 @@ static void mv310_pre_enable(struct drm_bridge *bridge,
 		ret = -ERANGE;
 		goto error;
 	}
-	ret = clk_prepare_enable(hdmi->clocks[MV310_PIXEL].clk);
+	if (hdmi->gk6323) {
+		ret = clk_set_rate(hdmi->clocks[MV310_TMDS].clk,
+				   conn_state->hdmi.tmds_char_rate);
+		if (ret)
+			goto error;
+	}
+	ret = clk_prepare_enable(hdmi->clocks[mv310_link_clock(hdmi)].clk);
 	if (ret)
 		goto error;
 	hdmi->pixel_enabled = true;
@@ -1101,7 +1114,7 @@ error:
 	if (hdmi->powered)
 		mv310_phy_off(hdmi);
 	if (hdmi->pixel_enabled) {
-		clk_disable_unprepare(hdmi->clocks[MV310_PIXEL].clk);
+		clk_disable_unprepare(hdmi->clocks[mv310_link_clock(hdmi)].clk);
 		hdmi->pixel_enabled = false;
 	}
 	dev_err(hdmi->dev, "HDMI modeset preparation failed: %d\n", ret);
@@ -1171,7 +1184,7 @@ static void mv310_post_disable(struct drm_bridge *bridge,
 
 	mutex_lock(&hdmi->lock);
 	if (hdmi->pixel_enabled) {
-		clk_disable_unprepare(hdmi->clocks[MV310_PIXEL].clk);
+		clk_disable_unprepare(hdmi->clocks[mv310_link_clock(hdmi)].clk);
 		hdmi->pixel_enabled = false;
 	}
 	mutex_unlock(&hdmi->lock);

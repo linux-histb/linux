@@ -10627,6 +10627,7 @@ S:	Maintained
 F:	Documentation/devicetree/bindings/arm/chinamobile,cm311-5-zg.yaml
 F:	Documentation/devicetree/bindings/arm/goke.yaml
 F:	Documentation/devicetree/bindings/clock/goke,gk6323v100c-crg.yaml
+F:	Documentation/devicetree/bindings/crypto/goke,gk6323v100c-multicipher.yaml
 F:	Documentation/devicetree/bindings/display/hisilicon/hisilicon,hi3798mv310-hdmi.yaml
 F:	Documentation/devicetree/bindings/media/goke,gk6323v100c-ir.yaml
 F:	Documentation/devicetree/bindings/media/goke,gk6323v100c-tde.yaml

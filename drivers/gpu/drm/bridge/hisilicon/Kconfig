@@ -19,7 +19,9 @@ config DRM_HISI_HISTB_HDMI
 	  Hi3798CV200, Hi3798MV310 and GK6323V100C. The drivers use the DRM bridge API and
 	  provide physical hot-plug detection and internal DDC EDID reads.
 	  MV310 uses its native hisiv100 controller and external HDMI PHY,
-	  supporting progressive RGB video at 8 bpc and stereo I2S PCM. CV200
+	  supporting progressive RGB video at 8 bpc and stereo I2S PCM.
+	  GK6323 uses internal S/PDIF for stereo PCM and two-channel IEC61937
+	  carriers for AC-3, DTS and E-AC-3, subject to sink support. CV200
 	  provides 2/6/8-channel LPCM and IEC61937/HBR audio through hdmi-codec
 	  when ASoC is enabled, subject to sink capabilities. Board sound links
 	  connect the AIAO CPU DAI to the transmitter's sound DAI.

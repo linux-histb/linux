@@ -188,6 +188,7 @@ struct mv310_hdmi {
 	u32 saved_mux;
 	u32 saved_sysctrl;
 	u32 saved_audio_mux;
+	u32 tmds_khz;
 	int irq;
 	int last_status;
 	bool gk6323;
@@ -994,6 +995,39 @@ static int mv310_write_infoframe(struct drm_bridge *bridge,
 	return 0;
 }
 
+/*
+ * GK6323 ACR exceptions for the seven AIAO S/PDIF carrier rates.
+ * Fractional video clocks in the factory table are truncated to kHz.
+ * Match its 20 kHz window. CTS stays in hardware tracking mode.
+ */
+static u32 gk6323_audio_n(unsigned int rate, u32 tmds_khz)
+{
+	static const u32 rates[] = { 32000, 44100, 48000, 88200, 96000, 176400, 192000 };
+	static const struct {
+		u32 khz;
+		u32 n[ARRAY_SIZE(rates)];
+	} clocks[] = {
+		{  25174, {  4576,  7007,  6864, 14014, 13728, 28028, 27456 } },
+		{  74175, { 11648, 17836, 11648, 35672, 23296, 71344, 46592 } },
+		{ 148351, { 11648,  8918,  5824, 17836, 11648, 35672, 23296 } },
+		{ 296703, {  5824,  4459,  5824,  8918, 11648, 17836, 23296 } },
+		{ 297000, {  3072,  4704,  6144,  9408, 10240, 18816, 20480 } },
+		{ 593406, {  5824,  8918,  5824, 17836, 11648, 35672, 23296 } },
+		/* HDMI 2.0 Table 7-2 specifies 37632 at 176.4 kHz (vendor typo: 27632). */
+		{ 594000, {  3072,  9408,  6144, 18816, 12288, 37632, 24576 } },
+	};
+	unsigned int i, j;
+
+	for (i = 0; i < ARRAY_SIZE(clocks); i++) {
+		if (abs_diff(clocks[i].khz, tmds_khz) > 20)
+			continue;
+		for (j = 0; j < ARRAY_SIZE(rates); j++)
+			if (rates[j] == rate)
+				return clocks[i].n[j];
+	}
+	return histb_audio_n(rate);
+}
+
 static int mv310_audio_program(void *data, const struct hdmi_codec_params *params)
 {
 	struct mv310_hdmi *hdmi = data;
@@ -1014,7 +1048,7 @@ static int mv310_audio_program(void *data, const struct hdmi_codec_params *param
 	 */
 	if (hdmi->gk6323) {
 		writel(0xf00, hdmi->core + MV310_AUDIO_FIFO);
-		writel(histb_audio_n(params->sample_rate),
+		writel(gk6323_audio_n(params->sample_rate, hdmi->tmds_khz),
 		       hdmi->core + MV310_AUDIO_N);
 		writel(BIT(0) | BIT(2), hdmi->core + MV310_AUDIO_ACR);
 		mv310_update(hdmi->core, MV310_PWD_RESET,
@@ -1217,6 +1251,7 @@ static void mv310_pre_enable(struct drm_bridge *bridge,
 	ret = mv310_scdc_configure(hdmi, &connector->display_info, rate);
 	if (ret)
 		goto error;
+	hdmi->tmds_khz = rate / 1000;
 	hdmi->mode_ready = true;
 	mutex_unlock(&hdmi->lock);
 	return;

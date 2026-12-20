@@ -67,7 +67,7 @@ static bool histb_audio_hbr(const struct hdmi_codec_params *params)
  * kHz; its 705.6/768 kHz stereo equivalent must not be treated as LPCM.
  */
 static bool histb_audio_carrier_valid(const struct hdmi_codec_params *p,
-				    bool extended)
+				    bool extended, bool spdif)
 {
 	bool raw = p->iec.status[0] & IEC958_AES0_NONAUDIO;
 
@@ -78,13 +78,13 @@ static bool histb_audio_carrier_valid(const struct hdmi_codec_params *p,
 		return (p->channels == 2 ||
 			(extended && (p->channels == 6 || p->channels == 8))) &&
 			(p->sample_width == 16 || p->sample_width == 24) &&
-			(!extended || p->coding_type == HDMI_AUDIO_CODING_TYPE_PCM);
-	if (!extended || p->sample_width != 16 ||
+			(!(extended || spdif) || p->coding_type == HDMI_AUDIO_CODING_TYPE_PCM);
+	if (!(extended || spdif) || p->sample_width != 16 ||
 	    !histb_audio_n(p->content_rate) ||
 	    p->content_channels < 1 || p->content_channels > 8)
 		return false;
 	if (histb_audio_hbr(p))
-		return p->channels == 8 &&
+		return extended && p->channels == 8 &&
 			((p->sample_rate == 192000 &&
 			  (p->content_rate == 48000 || p->content_rate == 96000 ||
 			   p->content_rate == 192000)) ||
@@ -121,7 +121,7 @@ static bool histb_audio_sink_supports(struct histb_hdmi_audio *audio,
 	unsigned int channels = raw ? params->content_channels : params->channels;
 	unsigned int coding = raw ? params->coding_type : HDMI_AUDIO_CODING_TYPE_PCM;
 
-	if (!histb_audio_carrier_valid(params, audio->extended))
+	if (!histb_audio_carrier_valid(params, audio->extended, audio->spdif))
 		return false;
 	for (i = 0; i < ARRAY_SIZE(rates); i++)
 		if (rate == rates[i])
@@ -178,7 +178,7 @@ static int histb_audio_hw_params(struct device *dev, void *data,
 	 * msbits to 24). Do not advertise nonexistent 32-bit HDMI LPCM.
 	 */
 	params->sample_width = params->sample_width == 32 ? 24 : 16;
-	if (!histb_audio_carrier_valid(params, audio->extended))
+	if (!histb_audio_carrier_valid(params, audio->extended, audio->spdif))
 		return -EINVAL;
 	/* DMA words follow hdmi-codec's CEA channel-map order. Only complete
 	 * 5.1/7.1 maps are implemented, not sparse speaker allocations.
@@ -269,7 +269,7 @@ static int histb_audio_register(struct device *dev, struct histb_hdmi_audio *aud
 		.no_spdif_capture = 1,
 		.no_capture_mute = 1,
 		.max_i2s_channels = audio->extended ? 8 : 2,
-		.iec61937 = audio->extended,
+		.iec61937 = audio->extended || audio->spdif,
 		.data = audio,
 	};
 

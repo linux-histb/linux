@@ -26,6 +26,7 @@
 #include <linux/sizes.h>
 #include <linux/unaligned.h>
 #include <media/v4l2-ctrls.h>
+#include <media/v4l2-event.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-ioctl.h>
 #include <media/v4l2-mem2mem.h>
@@ -179,6 +180,7 @@
 #define GK6323_VPSS_RCH_EN		BIT(31)
 #define GK6323_VPSS_RCH_LM_RMODE_PROG	BIT(23)
 #define GK6323_VPSS_RCH_UV_INVERT	BIT(20)
+#define GK6323_VPSS_CH_FORMAT		GENMASK(3, 0)
 #define GK6323_VPSS_WCH_EN		BIT(31)
 #define GK6323_VPSS_WCH_FLIP		BIT(18)
 #define GK6323_VPSS_WCH_MIRROR		BIT(17)
@@ -471,7 +473,7 @@ struct histb_vpss_transform {
 	struct v4l2_rect crop;
 };
 
-/* CV200 VPSS_CTRL2 input codes; VHD0 accepts only the two semiplanar ones. */
+/* CV200 input and GK6323 channel format codes. */
 enum histb_vpss_format {
 	HISTB_VPSS_SP420 = 0,
 	HISTB_VPSS_SP422 = 1,
@@ -2123,7 +2125,9 @@ static void histb_vpss_gk6323_build_node(struct histb_vpss *vpss,
 	bool do_scale = sw != ow || sh != oh;
 	u32 ctrl = HISTB_VPSS_CTRL_OUTPUT_EN;
 	u32 ctrl3 = 0;
-	u32 wch_ctrl = GK6323_VPSS_WCH_EN;
+	u32 format = transform ? transform->input_format : HISTB_VPSS_SP420;
+	u32 channel_fmt = FIELD_PREP(GK6323_VPSS_CH_FORMAT, format);
+	u32 wch_ctrl = GK6323_VPSS_WCH_EN | channel_fmt;
 	u32 c_off = frame->input_c_offset ?: (frame->input_stride * ih);
 	u32 c_stride = frame->input_c_stride ?: frame->input_stride;
 
@@ -2188,10 +2192,10 @@ static void histb_vpss_gk6323_build_node(struct histb_vpss *vpss,
 	/* MAC config: non-secure prot=2, progressive img_pro_mode=0. */
 	histb_vpss_node_write(vpss, MV310_VPSS_CHN_CFG, 2);
 
-	/* RCH0 (CUR): linear 8-bit 4:2:0 progressive frame, SMMU translated. */
+	/* CUR and VHD0 use the same chroma subsampling. */
 	histb_vpss_node_write(vpss, MV310_VPSS_CF_CTRL,
 			      GK6323_VPSS_RCH_EN |
-			      GK6323_VPSS_RCH_LM_RMODE_PROG);
+			      GK6323_VPSS_RCH_LM_RMODE_PROG | channel_fmt);
 	histb_vpss_node_write(vpss, MV310_VPSS_CF_SIZE,
 			      ((ih - 1) << 16) | (iw - 1));
 	histb_vpss_node_write(vpss, MV310_VPSS_CF_Y,
@@ -2201,7 +2205,7 @@ static void histb_vpss_gk6323_build_node(struct histb_vpss *vpss,
 	histb_vpss_node_write(vpss, MV310_VPSS_CF_STRIDE,
 			      (c_stride << 16) | frame->input_stride);
 
-	/* WCH0 (VHD0): linear 8-bit 4:2:0, optional UV invert and H/V flip, SMMU translated. */
+	/* VHD0 can exchange U and V independently of the sampling mode. */
 	if (frame->input_nv21 != frame->output_nv21)
 		wch_ctrl |= GK6323_VPSS_WCH_UV_INVERT;
 	if (transform) {
@@ -3884,32 +3888,23 @@ static int histb_vpss_m2m_prepare_streaming(struct vb2_queue *vq)
 	if (ctx->vpss->backend->mv310)
 		return 0;
 	if (!vb2_is_streaming(other)) {
-		if (!gk6323)
-			histb_vpss_grab_controls(ctx, true);
-		return 0;
-	}
-	if (gk6323) {
-		if ((src->pixelformat != V4L2_PIX_FMT_NV12 &&
-		     src->pixelformat != V4L2_PIX_FMT_NV21) ||
-		    (dst->pixelformat != V4L2_PIX_FMT_NV12 &&
-		     dst->pixelformat != V4L2_PIX_FMT_NV21))
-			return -EOPNOTSUPP;
-		if (!histb_vpss_cv200_scale_valid(ctx->crop.width ?: src->width,
-						  ctx->crop.height ?: src->height,
-						  dst->width, dst->height))
-			return -EINVAL;
-		ctx->transform = (struct histb_vpss_transform) {
-			.crop = ctx->crop,
-		};
+		histb_vpss_grab_controls(ctx, true);
 		return 0;
 	}
 
 	rotate = v4l2_ctrl_g_ctrl(ctx->rotate);
 	flips = (v4l2_ctrl_g_ctrl(ctx->hflip) ? HISTB_VPSS_OUTPUT_MIRROR : 0) |
 		(v4l2_ctrl_g_ctrl(ctx->vflip) ? HISTB_VPSS_OUTPUT_FLIP : 0);
-	tnr = v4l2_ctrl_g_ctrl(ctx->tnr);
+	tnr = !gk6323 && v4l2_ctrl_g_ctrl(ctx->tnr);
 	fmt_in = histb_vpss_format(src->pixelformat);
 	fmt_out = histb_vpss_format(dst->pixelformat);
+	/* The GK6323 scaler is configured for 4:2:0 only. */
+	if (gk6323 && fmt_in != fmt_out)
+		return -EINVAL;
+	if (gk6323 && fmt_in == HISTB_VPSS_SP422 &&
+	    ((ctx->crop.width ?: src->width) != dst->width ||
+	     (ctx->crop.height ?: src->height) != dst->height))
+		return -EINVAL;
 	if ((fmt_in || fmt_out) && (tnr || rotate == 90 || rotate == 270 ||
 				   histb_vpss_cv200_uhd_input(src->width, src->height)))
 		return -EINVAL;
@@ -3949,7 +3944,7 @@ static void histb_vpss_m2m_unprepare_streaming(struct vb2_queue *vq)
 {
 	struct histb_vpss_ctx *ctx = vb2_get_drv_priv(vq);
 
-	if (ctx->vpss->backend->mv310 || ctx->vpss->backend->gk6323)
+	if (ctx->vpss->backend->mv310)
 		return;
 	/* vb2 and M2M have already drained any in-flight job for this handle. */
 	histb_vpss_nr_free(ctx->vpss, &ctx->nr);
@@ -4080,7 +4075,7 @@ static const u32 histb_vpss_formats[] = {
 static unsigned int histb_vpss_num_formats(const struct histb_vpss_ctx *ctx, bool output)
 {
 	if (ctx->vpss->backend->gk6323)
-		return 2;
+		return 4;
 	if (ctx->vpss->backend->mv310)
 		return output ? 2 : 1;
 	return output ? ARRAY_SIZE(histb_vpss_formats) : 4;
@@ -4124,8 +4119,8 @@ static int histb_vpss_m2m_try_fmt(struct file *file, void *priv,
 	struct histb_vpss_ctx *ctx = fh_to_vpss_ctx(file_to_v4l2_fh(file));
 	struct v4l2_pix_format *pix = &f->fmt.pix;
 	bool output = V4L2_TYPE_IS_OUTPUT(f->type);
-    bool mv310 = ctx->vpss->backend->mv310;
-    bool gk6323 = ctx->vpss->backend->gk6323;
+	bool mv310 = ctx->vpss->backend->mv310;
+	bool gk6323 = ctx->vpss->backend->gk6323;
 	unsigned int i, rows;
 
 	for (i = 0; i < histb_vpss_num_formats(ctx, output); i++)
@@ -4134,18 +4129,20 @@ static int histb_vpss_m2m_try_fmt(struct file *file, void *priv,
 	if (i == histb_vpss_num_formats(ctx, output))
 		pix->pixelformat = V4L2_PIX_FMT_NV12;
 	pix->field = V4L2_FIELD_NONE;
-    if (gk6323) {
-        pix->width = ALIGN(clamp_t(u32, pix->width,
-                                   HISTB_VPSS_CV200_MIN_DIM, 1920), 4);
-        pix->height = ALIGN(clamp_t(u32, pix->height,
-                                    HISTB_VPSS_CV200_MIN_DIM, 1088), 2);
-        pix->bytesperline = ALIGN(pix->width, 64);
-        rows = pix->height + pix->height / 2;
-    } else if (mv310) {
-        pix->width = clamp_t(u32, ALIGN(pix->width, 16), 32, 1920);
-        pix->height = clamp_t(u32, ALIGN(pix->height, 16), 16, 1088);
-        pix->bytesperline = ALIGN(pix->width, 64);
-        rows = pix->height + pix->height / 2;
+	if (gk6323) {
+		bool sp422 = histb_vpss_format(pix->pixelformat) == HISTB_VPSS_SP422;
+
+		pix->width = ALIGN(clamp_t(u32, pix->width, HISTB_VPSS_CV200_MIN_DIM,
+					   HISTB_VPSS_CV200_MAX_WIDTH), 4);
+		pix->height = ALIGN(clamp_t(u32, pix->height, HISTB_VPSS_CV200_MIN_DIM,
+					    HISTB_VPSS_CV200_MAX_HEIGHT), sp422 ? 4 : 2);
+		pix->bytesperline = ALIGN(pix->width, 64);
+		rows = pix->height + (sp422 ? pix->height : pix->height / 2);
+	} else if (mv310) {
+		pix->width = clamp_t(u32, ALIGN(pix->width, 16), 32, 1920);
+		pix->height = clamp_t(u32, ALIGN(pix->height, 16), 16, 1088);
+		pix->bytesperline = ALIGN(pix->width, 64);
+		rows = pix->height + pix->height / 2;
 	} else {
 		int angle = v4l2_ctrl_g_ctrl(ctx->rotate);
 		bool rotate = angle == 90 || angle == 270;
@@ -4252,6 +4249,8 @@ static int histb_vpss_m2m_s_selection(struct file *file, void *priv,
 
 static const struct v4l2_ioctl_ops histb_vpss_m2m_ioctl_ops = {
 	.vidioc_querycap = histb_vpss_m2m_querycap,
+	.vidioc_subscribe_event = v4l2_ctrl_subscribe_event,
+	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
 	.vidioc_enum_fmt_vid_cap = histb_vpss_m2m_enum_fmt,
 	.vidioc_enum_fmt_vid_out = histb_vpss_m2m_enum_fmt,
 	.vidioc_g_fmt_vid_cap = histb_vpss_m2m_g_fmt,
@@ -4328,12 +4327,17 @@ static int histb_vpss_m2m_open(struct file *file)
 	ctx->src_fmt.bytesperline = 1280;
 	ctx->src_fmt.sizeimage = 1280 * 720 * 3 / 2;
 	ctx->dst_fmt = ctx->src_fmt;
-    if (!vpss->backend->mv310 && !vpss->backend->gk6323) {
+	if (!vpss->backend->mv310) {
+		bool gk6323 = vpss->backend->gk6323;
+
 		v4l2_ctrl_handler_init(&ctx->ctrls, 4);
-		ctx->tnr = v4l2_ctrl_new_custom(&ctx->ctrls, &histb_vpss_tnr_ctrl, NULL);
+		if (!gk6323)
+			ctx->tnr = v4l2_ctrl_new_custom(&ctx->ctrls, &histb_vpss_tnr_ctrl, NULL);
 		ctx->hflip = v4l2_ctrl_new_std(&ctx->ctrls, NULL, V4L2_CID_HFLIP, 0, 1, 1, 0);
 		ctx->vflip = v4l2_ctrl_new_std(&ctx->ctrls, NULL, V4L2_CID_VFLIP, 0, 1, 1, 0);
-		ctx->rotate = v4l2_ctrl_new_std(&ctx->ctrls, NULL, V4L2_CID_ROTATE, 0, 270, 90, 0);
+		/* GK6323 can rotate by 180 degrees using both output flips. */
+		ctx->rotate = v4l2_ctrl_new_std(&ctx->ctrls, NULL, V4L2_CID_ROTATE,
+						0, gk6323 ? 180 : 270, gk6323 ? 180 : 90, 0);
 		ret = ctx->ctrls.error;
 		if (ret)
 			goto free_fh;
@@ -4494,9 +4498,9 @@ static int histb_vpss_probe(struct platform_device *pdev)
 		ret = dev_err_probe(dev, ret, "failed to register video device\n");
 		goto release_m2m;
 	}
-	dev_info(dev, "registered /dev/video%d for video post-processing\\n",
+	dev_info(dev, "registered /dev/video%d for video post-processing\n",
 		 vpss->vfd.num);
-	dev_info(dev, "registered native tile post-processor\\n");
+	dev_info(dev, "registered native tile post-processor\n");
 	return 0;
 
 release_m2m:

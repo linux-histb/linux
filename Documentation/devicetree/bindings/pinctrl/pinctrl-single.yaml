@@ -23,6 +23,7 @@ properties:
           - pinconf-single
       - items:
           - enum:
+              - goke,gk6323v100c-ioshare
               - ti,am437-padconf
               - ti,am654-padconf
               - ti,dra7-padconf

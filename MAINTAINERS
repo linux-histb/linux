@@ -10638,6 +10638,7 @@ F:	Documentation/devicetree/bindings/net/goke,gk6323v100c-femac.yaml
 F:	Documentation/devicetree/bindings/phy/goke,gk6323v100c-usb2-phy.yaml
 F:	arch/arm64/boot/dts/goke/
 F:	drivers/media/platform/hisilicon/gk-vdec/
+F:	include/dt-bindings/pinctrl/goke-gk6323v100c.h
 
 GOODIX TOUCHSCREEN
 M:	Hans de Goede <hansg@kernel.org>

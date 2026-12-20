@@ -6,10 +6,17 @@
  * /sys/devices/soc0/.
  */
 
+#include <linux/bitfield.h>
 #include <linux/init.h>
+#include <linux/mfd/syscon.h>
 #include <linux/of.h>
+#include <linux/regmap.h>
 #include <linux/slab.h>
 #include <linux/sys_soc.h>
+
+#define GK6323_SYS_CHIP_ID	0xee0
+#define GK6323_PERI_CHIP_ID	0x840
+#define GK6323_CHIP_ID_HIGH	GENMASK(20, 16)
 
 struct histb_soc_desc {
 	const char *family;
@@ -37,6 +44,24 @@ static const struct of_device_id histb_soc_matches[] __initconst = {
 	{ .compatible = "goke,gk6323v100c", .data = &gk6323v100c_desc },
 	{ /* sentinel */ }
 };
+
+static char *__init gk6323_chip_id(void)
+{
+	struct regmap *sys, *peri;
+	unsigned int low, high;
+
+	sys = syscon_regmap_lookup_by_compatible("goke,gk6323v100c-sysctrl");
+	if (IS_ERR(sys) || regmap_read(sys, GK6323_SYS_CHIP_ID, &low))
+		return NULL;
+
+	peri = syscon_regmap_lookup_by_compatible("goke,gk6323v100c-perictrl");
+	if (IS_ERR(peri) || regmap_read(peri, GK6323_PERI_CHIP_ID, &high))
+		return NULL;
+
+	/* The factory chip ID concatenates the five peripheral bits and SYS. */
+	high = FIELD_GET(GK6323_CHIP_ID_HIGH, high);
+	return kasprintf(GFP_KERNEL, "0x%02x%08x", high, low);
+}
 
 static int __init histb_socinfo_init(void)
 {
@@ -67,11 +92,15 @@ static int __init histb_socinfo_init(void)
 
 	soc_dev_attr->family = desc->family;
 	soc_dev_attr->soc_id = desc->soc_id;
+	/* Keep the model stable for consumers matching soc_id. */
+	if (desc == &gk6323v100c_desc)
+		soc_dev_attr->revision = gk6323_chip_id();
 	if (model)
 		soc_dev_attr->machine = kstrdup(model, GFP_KERNEL);
 
 	soc_dev = soc_device_register(soc_dev_attr);
 	if (IS_ERR(soc_dev)) {
+		kfree(soc_dev_attr->revision);
 		kfree(soc_dev_attr->machine);
 		kfree(soc_dev_attr);
 		return PTR_ERR(soc_dev);

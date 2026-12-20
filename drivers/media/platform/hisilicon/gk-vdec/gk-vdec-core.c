@@ -226,11 +226,11 @@ int gk_vdec_ensure_frame_buf(struct gk_vdec_ctx *ctx,
 	struct gk_vdec_dev *vdec = ctx->vdec;
 	u32 pitch = gk_vdec_vdh_pitch(width);
 	u32 padded_h = ALIGN(height, 64U);
-	u32 y_bytes = linear ? (pitch * height) : (pitch * padded_h);
+	u32 y_bytes = pitch * (linear ? ALIGN(height, 2) : padded_h);
 	u32 stride_2b = ten_bit ? (pitch >> 2) : 0U;
 	u32 offset_2b = ten_bit ? (y_bytes * 3U / 2U) : 0U;
 	u32 y_bytes_2b = ten_bit ? ((pitch * padded_h) >> 2) : 0U;
-	size_t recon_size = ((size_t)y_bytes + y_bytes_2b) * 3U / 2U + SZ_1K;
+	size_t recon_size = gk_vdec_recon_size(pitch, height, ten_bit);
 	size_t pmv_size = ALIGN((size_t)ALIGN(width, 64U) * padded_h / 4U + 256U, 128U);
 	dma_addr_t dst_dma = vb2_dma_contig_plane_dma_addr(&dst->vb2_buf, 0);
 	size_t dst_size = vb2_plane_size(&dst->vb2_buf, 0);
@@ -245,6 +245,7 @@ int gk_vdec_ensure_frame_buf(struct gk_vdec_ctx *ctx,
 	 */
 	want_direct = linear && !ten_bit &&
 		      ctx->dst_fmt.bytesperline == pitch &&
+		      ctx->dst_fmt.height == ALIGN(height, 2) &&
 		      dst_size >= recon_size &&
 		      gk_vdec_dma_ok(dst_dma, dst_size) &&
 		      IS_ALIGNED(dst_dma, 16) &&
@@ -563,17 +564,18 @@ void gk_vdec_present_frame(struct gk_vdec_ctx *ctx,
 			       copy_w);
 	}
 
+	copy_w = ALIGN(copy_w, 2);
 	if (frame->monochrome) {
-		memset(dst_uv, 0x80, (size_t)dst_stride * (dst_h / 2U));
+		memset(dst_uv, 0x80, (size_t)dst_stride * DIV_ROUND_UP(dst_h, 2));
 	} else if (dst_stride == frame->pitch && copy_h == frame->height) {
-		size_t uv_bytes = (size_t)dst_stride * (copy_h / 2U);
+		size_t uv_bytes = (size_t)dst_stride * DIV_ROUND_UP(copy_h, 2);
 
 		if (swap_uv)
 			gk_vdec_copy_swap_uv(dst_uv, src_uv, uv_bytes);
 		else
 			memcpy(dst_uv, src_uv, uv_bytes);
 	} else {
-		for (y = 0; y < copy_h / 2U; y++) {
+		for (y = 0; y < DIV_ROUND_UP(copy_h, 2); y++) {
 			if (swap_uv)
 				gk_vdec_copy_swap_uv(dst_uv + (size_t)y * dst_stride,
 						     src_uv + (size_t)y * frame->pitch,
@@ -639,10 +641,9 @@ void gk_vdec_fill_cap_fmt(struct v4l2_pix_format *pix,
 			pix->pixelformat = V4L2_PIX_FMT_NV12;
 		if (gk_vdec_force_linear == 1) {
 			u32 pitch = gk_vdec_vdh_pitch(w);
-			u32 padded_h = ALIGN(h, 64U);
 
 			pix->bytesperline = pitch;
-			pix->sizeimage = pitch * padded_h * 3U / 2U + SZ_1K;
+			pix->sizeimage = gk_vdec_recon_size(pitch, h, false);
 		} else {
 			pix->bytesperline = ALIGN(w, 64U);
 			pix->sizeimage = pix->bytesperline * (h + DIV_ROUND_UP(h, 2U));

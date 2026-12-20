@@ -1075,7 +1075,7 @@ static int gk_avs2_ensure_slot_buf(struct gk_vdec_ctx *ctx,
 	u32 stride_2b = ten_bit ? (pitch >> 2) : 0U;
 	u32 offset_2b = ten_bit ? (y_bytes * 3U / 2U) : 0U;
 	u32 y_bytes_2b = ten_bit ? ((pitch * padded_h) >> 2) : 0U;
-	size_t recon_size = ((size_t)y_bytes + y_bytes_2b) * 3U / 2U + SZ_1K;
+	size_t recon_size = gk_vdec_recon_size(pitch, height, ten_bit);
 	size_t pmv_size = ALIGN((size_t)ALIGN(width, 64U) * padded_h / 4U + 256U, 128U);
 	u16 busy = gk_avs2_busy_slots(&avs->dpb) | BIT(slot);
 	unsigned int i;

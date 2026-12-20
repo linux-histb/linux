@@ -283,6 +283,17 @@ static inline u32 gk_vdec_vdh_pitch(u32 width)
 	return width;
 }
 
+/*
+ * A linear picture still needs a whole 64-line slot. The chroma offset
+ * describes the active picture and cannot be used to size that slot.
+ */
+static inline size_t gk_vdec_recon_size(u32 pitch, u32 height, bool ten_bit)
+{
+	size_t size = (size_t)pitch * ALIGN(height, 64) * 3 / 2 + SZ_1K;
+
+	return ten_bit ? size + size / 4 : size;
+}
+
 static inline bool gk_vdec_dma_ok(dma_addr_t dma, size_t size)
 {
 	return dma && size && (u64)dma + size <= GK_VDEC_SMMU_MAX_PHYS;

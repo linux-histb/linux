@@ -47,6 +47,12 @@ void gk_vdec_vp9_free_bufs(struct gk_vdec_ctx *ctx)
 	gk_vdec_dma_free(ctx->vdec, &ctx->vp9_pmv);
 }
 
+/* The linear reference table counts unused rows in the final 8x8 block. */
+static u32 gk_vp9_row_padding(u32 height)
+{
+	return (ALIGN(height, 8) - ALIGN(height, 2)) << 16;
+}
+
 static int gk_vp9_ensure_chan_bufs(struct gk_vdec_ctx *ctx, u32 width, u32 height)
 {
 	struct gk_vdec_dev *vdec = ctx->vdec;
@@ -497,7 +503,7 @@ int gk_vdec_vp9_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 		u32 ry_bytes = r->y_bytes;
 		u32 r_off_2b = rpitch * rpadded_h * 3U / 2U;
 		u32 r_yb_2b = (rpitch * rpadded_h) >> 2;
-		u32 r_fgap = rpitch * (rpadded_h - ALIGN(rh, 2U));
+		u32 r_fgap = pitch * (rpadded_h - ALIGN(rh, 2U));
 
 		gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x500 + i * 4,
 				 lower_32_bits(rdma) >> 4);
@@ -505,6 +511,8 @@ int gk_vdec_vp9_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 				 lower_32_bits(rdma + ry_bytes * 3U / 2U) >> 4);
 		gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x580 + i * 4,
 				 lower_32_bits(rdma + r_off_2b) >> 4);
+		gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x5c0 + i * 4,
+				 linear_en ? gk_vp9_row_padding(rh) : 0);
 		gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x5cc + i * 4,
 				 rw | (rh << 16));
 		gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x5d8 + i * 4,
@@ -523,7 +531,8 @@ int gk_vdec_vp9_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 	gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x618, field_gap);
 	gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x61c,
 			 lower_32_bits(recon_dma + offset_2b) >> 4);
-	gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x620, 0);
+	gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x620,
+			 linear_en ? gk_vp9_row_padding(height) : 0);
 
 	/* PIC message */
 	pic = down + GK_VDEC_DOWN_PIC_OFF;

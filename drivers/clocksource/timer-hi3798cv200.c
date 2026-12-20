@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * HiSilicon Hi3798CV200 system timer support
+ * HiSilicon Hi3798CV200 and Goke GK6323V100C system timer support
  */
 
-#define pr_fmt(fmt) "hi3798cv200-timer: " fmt
+#define pr_fmt(fmt) "histb-timer: " fmt
 
 #include <linux/clk.h>
 #include <linux/clockchips.h>
@@ -38,6 +38,7 @@ struct hi3798_timer_event {
 	unsigned long reload;
 	unsigned int irq;
 	bool requested;
+	bool gk6323;
 	char name[24];
 };
 
@@ -57,8 +58,18 @@ static void hi3798_timer_disable(void __iomem *base)
 	writel(1, base + HI3798_TIMER_INTCLR);
 }
 
-static void hi3798_timer_load(void __iomem *base, unsigned long value)
+static void hi3798_timer_load(struct hi3798_timer_event *event, unsigned long value)
 {
+	void __iomem *base = event->base;
+
+	/* GK6323 keeps the 32-bit mode selected while reloading a stopped timer. */
+	if (event->gk6323) {
+		writel(HI3798_TIMER_CTRL_32BIT, base + HI3798_TIMER_CTRL);
+		writel(1, base + HI3798_TIMER_INTCLR);
+	} else {
+		hi3798_timer_disable(base);
+	}
+
 	/* The load register must be sampled twice before enabling the channel. */
 	writel(value, base + HI3798_TIMER_LOAD);
 	writel(value, base + HI3798_TIMER_LOAD);
@@ -79,8 +90,7 @@ static int hi3798_event_set_periodic(struct clock_event_device *clkevt)
 	u32 ctrl = HI3798_TIMER_CTRL_32BIT | HI3798_TIMER_CTRL_IE |
 		   HI3798_TIMER_CTRL_PERIODIC | HI3798_TIMER_CTRL_ENABLE;
 
-	hi3798_timer_disable(event->base);
-	hi3798_timer_load(event->base, event->reload);
+	hi3798_timer_load(event, event->reload);
 	writel(ctrl, event->base + HI3798_TIMER_CTRL);
 
 	return 0;
@@ -93,8 +103,7 @@ static int hi3798_event_set_next(unsigned long next,
 	u32 ctrl = HI3798_TIMER_CTRL_32BIT | HI3798_TIMER_CTRL_IE |
 		   HI3798_TIMER_CTRL_ONESHOT | HI3798_TIMER_CTRL_ENABLE;
 
-	hi3798_timer_disable(event->base);
-	hi3798_timer_load(event->base, next);
+	hi3798_timer_load(event, next);
 	writel(ctrl, event->base + HI3798_TIMER_CTRL);
 
 	return 0;
@@ -195,6 +204,7 @@ static void hi3798_timer_cleanup(void)
 
 static int __init hi3798_timer_init(struct device_node *np)
 {
+	bool gk6323 = of_device_is_compatible(np, "goke,gk6323v100c-timer");
 	unsigned int cpu;
 	unsigned long rate;
 	int ret;
@@ -242,10 +252,11 @@ static int __init hi3798_timer_init(struct device_node *np)
 			goto err_cleanup_events;
 		}
 
+		event->gk6323 = gk6323;
 		event->rate = rate;
 		event->reload = DIV_ROUND_CLOSEST(rate, HZ);
 		snprintf(event->name, sizeof(event->name),
-			 "hi3798cv200-cpu%u", cpu);
+			 "%s-cpu%u", gk6323 ? "gk6323v100c" : "hi3798cv200", cpu);
 
 		clkevt = &event->clkevt;
 		clkevt->name = event->name;
@@ -285,6 +296,8 @@ static int __init hi3798_timer_init(struct device_node *np)
 	if (ret)
 		goto err_unmap_clocksource;
 
+	if (gk6323)
+		hi3798_clocksource.name = "gk6323v100c-timer";
 	hi3798_clocksource_enable();
 	ret = clocksource_register_hz(&hi3798_clocksource, rate);
 	if (ret)
@@ -313,3 +326,4 @@ err_free_events:
 
 TIMER_OF_DECLARE(hi3798cv200_timer, "hisilicon,hi3798cv200-timer",
 		 hi3798_timer_init);
+TIMER_OF_DECLARE(gk6323v100c_timer, "goke,gk6323v100c-timer", hi3798_timer_init);

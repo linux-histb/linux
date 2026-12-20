@@ -13,12 +13,16 @@ properties:
   compatible:
     enum:
       - goke,gk6323v100c-dw-mshc
+      - goke,gk6323v100c-sd-mshc
       - hisilicon,hi3798cv200-dw-mshc
       - hisilicon,hi3798mv200-dw-mshc
       - hisilicon,hi3798mv310-dw-mshc
 
   reg:
-    maxItems: 1
+    minItems: 1
+    items:
+      - description: Controller registers
+      - description: GK6323 eMMC IOShare pad registers
 
   interrupts:
     maxItems: 1
@@ -42,7 +46,7 @@ properties:
   hisilicon,sap-dll-reg:
     $ref: /schemas/types.yaml#/definitions/phandle-array
     description: |
-      DWMMC cores on Hi3798MV200 and Hi3798MV310 SoCs have a delay-locked
+      DWMMC cores on Hi3798MV200, Hi3798MV310 and GK6323 SoCs have a delay-locked
       loop (DLL) attached to the card data input path. It is integrated into
       the CRG core on the SoC and has to be controlled during tuning.
     items:
@@ -55,7 +59,8 @@ properties:
       A phandle to the system controller and the register offset whose bit 0
       reports the eMMC I/O voltage selected by the board. A set bit reports
       1.8 V and a clear bit reports 3.3 V. The driver uses the read-only value
-      to select the captured DDR52 sample phase; it never changes the voltage.
+      to select the captured DDR52 sample phase or check the fixed signal
+      voltage on GK6323. It never changes the voltage.
     items:
       - items:
           - description: A phandle to the system controller syscon node
@@ -114,13 +119,30 @@ allOf:
         compatible:
           const: goke,gk6323v100c-dw-mshc
     then:
-      properties:
-        clocks:
-          maxItems: 2
-        clock-names:
-          maxItems: 2
+      if:
+        properties:
+          reg:
+            minItems: 2
+      then:
+        required:
+          - hisilicon,sap-dll-reg
+          - hisilicon,io-voltage-reg
+        properties:
+          clocks:
+            minItems: 4
+          clock-names:
+            minItems: 4
+      else:
+        properties:
+          clocks:
+            maxItems: 2
+          clock-names:
+            maxItems: 2
+          hisilicon,sap-dll-reg: false
     else:
       properties:
+        reg:
+          maxItems: 1
         clocks:
           minItems: 4
         clock-names:
@@ -131,6 +153,7 @@ allOf:
         compatible:
           contains:
             enum:
+              - goke,gk6323v100c-sd-mshc
               - hisilicon,hi3798mv200-dw-mshc
               - hisilicon,hi3798mv310-dw-mshc
     then:
@@ -141,7 +164,11 @@ allOf:
         hisilicon,hs400-strobe-reg: false
         hisilicon,inherit-boot-tuning: false
         hisilicon,hold-reset-on-reboot: false
-    else:
+  - if:
+      properties:
+        compatible:
+          const: hisilicon,hi3798cv200-dw-mshc
+    then:
       properties:
         hisilicon,sap-dll-reg: false
 

@@ -24,12 +24,15 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
+#include <linux/of_graph.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/reset.h>
 #include <linux/seq_file.h>
 #include <linux/overflow.h>
 #include <linux/slab.h>
+
+#include <dt-bindings/display/sdtv-standards.h>
 
 #include <drm/drm_atomic_state_helper.h>
 #include <drm/drm_atomic_helper.h>
@@ -465,6 +468,21 @@
 #define GK6323_V1_CSC_DC		0xb068
 #define GK6323_V0_CSC_CLIP_MIN		0xb080
 #define GK6323_V0_CSC_CLIP_MAX		0xb084
+#define GK6323_VDAC_LINK		0x0104
+#define GK6323_VDAC_CTRL		0x0120
+#define GK6323_VDAC0			0x0130
+#define GK6323_VDAC_DRIVE		0x0150
+#define GK6323_SDATE_CTRL		0xce00
+#define GK6323_SDATE_CHROMA		0xce04
+#define GK6323_SDATE_ORDER		0xce54
+#define GK6323_SDATE_DELAY		0xce58
+#define GK6323_SDATE_FILTER		0xcec8
+#define GK6323_GDM_CTRL			0xd500
+#define GK6323_GDM_COEF			0xd504
+#define GK6323_GDM_SCALE		0xd528
+#define GK6323_GDM_DC			0xd52c
+#define GK6323_GDM_MIN			0xd544
+#define GK6323_GDM_MAX			0xd548
 #define MV310_HIHDR_DITHER		0xb600
 
 #define GK6323_V0_PLANE			2
@@ -615,7 +633,70 @@ enum histb_vdp_gfx_format {
 	HISTB_VDP_GFX_ARGB8888 = 0x68,
 };
 
+/*
+ * GK6323 DISP1 maps to DHD0. The second timing generator is forced off
+ * by the factory HAL, so a wired DAC is an alternative to HDMI.
+ */
+struct gk6323_cvbs {
+	struct drm_connector connector;
+	struct drm_encoder encoder;
+	struct clk_bulk_data clocks[3];
+	bool enabled;
+};
+
+static void gk6323_tv_reset(struct drm_connector *connector)
+{
+	drm_atomic_helper_connector_reset(connector);
+	if (connector->state)
+		drm_atomic_helper_connector_tv_reset(connector);
+}
+
+static const struct drm_connector_funcs gk6323_tv_funcs = {
+	.fill_modes = drm_helper_probe_single_connector_modes,
+	.reset = gk6323_tv_reset,
+	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
+};
+
+static int gk6323_tv_check(struct drm_connector *connector, struct drm_atomic_state *state)
+{
+	struct drm_connector_state *conn = drm_atomic_get_new_connector_state(state, connector);
+	struct drm_crtc_state *crtc;
+	struct drm_display_mode *expected;
+	bool matches;
+	int ret;
+
+	ret = drm_atomic_helper_connector_tv_check(connector, state);
+	if (ret || !conn->crtc)
+		return ret;
+	crtc = drm_atomic_get_new_crtc_state(state, conn->crtc);
+	if (crtc->connector_mask != drm_connector_mask(connector))
+		return -EINVAL;
+
+	switch (conn->tv.mode) {
+	case DRM_MODE_TV_MODE_PAL:
+		expected = drm_mode_analog_pal_576i(connector->dev);
+		break;
+	case DRM_MODE_TV_MODE_NTSC:
+		expected = drm_mode_analog_ntsc_480i(connector->dev);
+		break;
+	default:
+		return -EINVAL;
+	}
+	if (!expected)
+		return -ENOMEM;
+	matches = drm_mode_equal(&crtc->mode, expected);
+	drm_mode_destroy(connector->dev, expected);
+	return matches ? 0 : -EINVAL;
+}
+
+static const struct drm_connector_helper_funcs gk6323_tv_helpers = {
+	.get_modes = drm_connector_helper_tv_get_modes,
+	.atomic_check = gk6323_tv_check,
+};
+
 struct histb_vdp {
+	struct gk6323_cvbs *cvbs;
 	struct drm_device drm;
 	struct drm_simple_display_pipe pipe;
 	struct drm_crtc_helper_funcs crtc_helper_funcs;
@@ -1119,7 +1200,8 @@ static void histb_vdp_program_split_gfx(struct histb_vdp *vdp, unsigned int id,
 	writel(first, vdp->base + MV310_G0_VFPOS + layer);
 	writel(last, vdp->base + MV310_G0_VLPOS + layer);
 	writel(0xff, vdp->base + MV310_G0_ALPHA + layer);
-	writel((state->alpha >> 8) | MV310_G0_UPDATE_PROGRESSIVE |
+	writel((state->alpha >> 8) |
+	       (vdp->cvbs && vdp->cvbs->enabled ? 0 : MV310_G0_UPDATE_PROGRESSIVE) |
 	       HISTB_VDP_G0_NONSECURE | HISTB_VDP_G0_ENABLE,
 	       vdp->base + MV310_G0_CTRL + layer);
 }
@@ -2380,6 +2462,81 @@ static void histb_vdp_program_axi(struct histb_vdp *vdp)
 	writel(value, vdp->base + HISTB_VDP_VOAXICTRL1);
 }
 
+static void gk6323_cvbs_update(void __iomem *base, u32 reg, u32 mask, u32 value)
+{
+	writel((readl(base + reg) & ~mask) | (value & mask), base + reg);
+}
+
+static void gk6323_cvbs_program(struct histb_vdp *vdp, bool pal)
+{
+	/* Ten packed SDATE source filter words, common to both standards. */
+	static const u32 filter[] = {
+		0x000007f9, 0x0000020e, 0x000007f9, 0x079f0014, 0x014d014d,
+		0x0014079f, 0x00000001, 0x80808181, 0x00808080, 0x00000113,
+	};
+	static const s16 bt601[] = { 264, 516, 100, -152, -298, 450, 450, -377, -73 };
+	static const u16 dc[] = { 0, 0, 0, 64, 512, 512 };
+	void __iomem *base = vdp->base;
+	unsigned int i;
+	u32 active = pal ? 288 : 240;
+	u32 back = pal ? 22 : 18;
+	u32 front = pal ? 2 : 4;
+
+	/* The second field has one extra blank line. The mid-line
+	 * phase is a count in the high half of HSYNC2, without a bias.
+	 */
+	writel(HISTB_VDP_DHD0_REGUP, base + MV310_DHD0_CTRL);
+	writel(MV310_SIZE(720, pal ? 132 : 119), base + MV310_DHD0_HSYNC1);
+	writel(MV310_POS(pal ? 11 : 18, pal ? 300 : 310), base + MV310_DHD0_HSYNC2);
+	writel(MV310_SIZE(active, back), base + MV310_DHD0_VSYNC);
+	writel(front - 1, base + MV310_DHD0_VSYNC2);
+	writel(MV310_SIZE(active, back + 1), base + MV310_DHD0_VPLUS);
+	writel(front - 1, base + MV310_DHD0_VPLUS2);
+	writel(MV310_SIZE(pal ? 63 : 62, 3), base + MV310_DHD0_PWR);
+	gk6323_cvbs_update(base, MV310_VO_MUX, BIT(13), 0);
+
+	/* Feed the SD encoder with limited-range BT.601 via the GDM
+	 * RGB-to-YCbCr matrix. The coefficients are Q13, the DC is 10 bit.
+	 */
+	for (i = 0; i < ARRAY_SIZE(bt601); i++)
+		writel((bt601[i] * 8) & 0x7fff, base + GK6323_GDM_COEF + 4 * i);
+	for (i = 0; i < ARRAY_SIZE(dc); i++)
+		writel(dc[i], base + GK6323_GDM_DC + 4 * i);
+	writel(5, base + GK6323_GDM_SCALE);
+	writel(0, base + GK6323_GDM_MIN);
+	writel(1023, base + GK6323_GDM_MAX);
+	writel(BIT(0), base + GK6323_GDM_CTRL);
+	gk6323_cvbs_update(base, MV310_GP0_CTRL,
+			   MV310_GP0_READ_PROGRESSIVE | MV310_GP0_UPDATE_PROGRESSIVE |
+			   GENMASK(24, 17), BIT(21) | BIT(24) | GENMASK(18, 17));
+	gk6323_cvbs_update(base, MV310_GP0_ZME_VINFO, BIT(18), 0);
+	writel(1, base + MV310_GP0_UPD);
+
+	for (i = 0; i < ARRAY_SIZE(filter); i++)
+		writel(filter[i], base + GK6323_SDATE_FILTER + 4 * i);
+	writel(pal ? 0x6a8440dc : 0x008400dc, base + GK6323_SDATE_CTRL);
+	gk6323_cvbs_update(base, GK6323_SDATE_CHROMA, GENMASK(31, 29), 0);
+	writel(0xba, base + GK6323_SDATE_DELAY);
+	gk6323_cvbs_update(base, GK6323_SDATE_ORDER, 0x777777, 0x653421);
+	gk6323_cvbs_update(base, GK6323_VDAC_LINK, GENMASK(3, 0), 0);
+	gk6323_cvbs_update(base, GK6323_VDAC_DRIVE, GENMASK(15, 0), 0x4100);
+	gk6323_cvbs_update(base, GK6323_VDAC_CTRL, GENMASK(22, 0), BIT(22) | 8);
+	writel(0x70, base + GK6323_VDAC0);
+}
+
+static void gk6323_cvbs_off(struct histb_vdp *vdp)
+{
+	struct gk6323_cvbs *tv = vdp->cvbs;
+
+	if (!tv || !tv->enabled)
+		return;
+	writel(0x70, vdp->base + GK6323_VDAC0);
+	gk6323_cvbs_update(vdp->base, GK6323_VDAC_CTRL, GENMASK(22, 21), BIT(21));
+	writel(0, vdp->base + GK6323_GDM_CTRL);
+	clk_bulk_disable_unprepare(ARRAY_SIZE(tv->clocks), tv->clocks);
+	tv->enabled = false;
+}
+
 static void histb_mv310_program_timing(struct histb_vdp *vdp,
 				      const struct drm_display_mode *mode)
 {
@@ -2719,9 +2876,17 @@ static void histb_vdp_crtc_atomic_enable(struct drm_crtc *crtc,
 	struct histb_vdp *vdp = to_histb_vdp(crtc->dev);
 	struct drm_simple_display_pipe *pipe = &vdp->pipe;
 	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
+	bool tv = crtc_state->adjusted_mode.flags & DRM_MODE_FLAG_INTERLACE;
 	unsigned long flags;
 	int ret;
 
+	if (tv) {
+		ret = clk_set_rate(vdp->clks[1].clk, 13500000);
+		if (ret) {
+			drm_err(&vdp->drm, "cannot set TV pixel clock: %d\n", ret);
+			return;
+		}
+	}
 	vdp->display_width = crtc_state->adjusted_mode.hdisplay;
 	vdp->display_height = crtc_state->adjusted_mode.vdisplay;
 	memset(vdp->video_enabled, 0, sizeof(vdp->video_enabled));
@@ -2744,7 +2909,19 @@ static void histb_vdp_crtc_atomic_enable(struct drm_crtc *crtc,
 	       vdp->base + HISTB_VDP_VOINTMSK);
 	writel(~0, vdp->base + HISTB_VDP_VOMSKINTSTA);
 	if (vdp->soc->mv310) {
+		if (tv) {
+			ret = clk_bulk_prepare_enable(ARRAY_SIZE(vdp->cvbs->clocks),
+						      vdp->cvbs->clocks);
+			if (ret) {
+				drm_err(&vdp->drm, "cannot start TV clocks: %d\n", ret);
+				histb_vdp_resources_disable(vdp);
+				return;
+			}
+			vdp->cvbs->enabled = true;
+		}
 		histb_mv310_program_timing(vdp, &crtc_state->adjusted_mode);
+		if (tv)
+			gk6323_cvbs_program(vdp, vdp->display_height == 576);
 		goto program_plane;
 	}
 	histb_vdp_program_axi(vdp);
@@ -2781,6 +2958,7 @@ program_plane:
 	if (ret) {
 		drm_err(&vdp->drm, "failed to program initial G0 plane: %pe\n",
 			 ERR_PTR(ret));
+		gk6323_cvbs_off(vdp);
 		histb_vdp_resources_disable(vdp);
 		return;
 	}
@@ -2789,6 +2967,8 @@ program_plane:
 		/* Latch G0/GP0 before the separate DHD interface-enable request. */
 		histb_vdp_dhd0_stage(vdp, HISTB_VDP_DHD0_ENABLE, 0);
 		histb_vdp_dhd0_update(vdp);
+		if (tv)
+			writel(BIT(31) | 0x70, vdp->base + GK6323_VDAC0);
 	}
 	spin_lock_irqsave(&vdp->irq_lock, flags);
 	vdp->powered = true;
@@ -2874,6 +3054,7 @@ static void histb_vdp_pipe_disable(struct drm_simple_display_pipe *pipe)
 	spin_lock_irqsave(&vdp->irq_lock, flags);
 	vdp->powered = false;
 	spin_unlock_irqrestore(&vdp->irq_lock, flags);
+	gk6323_cvbs_off(vdp);
 	if (reset_video)
 		histb_vdp_resources_disable(vdp);
 }
@@ -2900,8 +3081,13 @@ histb_vdp_pipe_mode_valid(struct drm_simple_display_pipe *pipe,
 	u32 hfront, hsync, hback;
 	u32 vfront, vsync, vback;
 
-	if (mode->flags & DRM_MODE_FLAG_INTERLACE)
+	if (mode->flags & DRM_MODE_FLAG_INTERLACE) {
+		if (vdp->cvbs && mode->clock == 13500 && mode->hdisplay == 720 &&
+		    ((mode->vdisplay == 576 && mode->htotal == 864 && mode->vtotal == 625) ||
+		     (mode->vdisplay == 480 && mode->htotal == 858 && mode->vtotal == 525)))
+			return MODE_OK;
 		return MODE_NO_INTERLACE;
+	}
 	if (mode->flags & DRM_MODE_FLAG_DBLSCAN)
 		return MODE_NO_DBLESCAN;
 	if (mode->clock <= 0)
@@ -3094,7 +3280,7 @@ static int histb_vdp_atomic_check(struct drm_device *drm,
 	new->inputs_failed = false;
 	connector = drm_atomic_get_new_connector_state(state, vdp->connector);
 	if (connector)
-		new->hdr = !!connector->hdr_output_metadata;
+		new->hdr = connector->crtc && connector->hdr_output_metadata;
 	if (new->hdr != to_histb_vdp_crtc_state(crtc->state)->hdr)
 		cs->mode_changed = true;
 	if (cs->active && READ_ONCE(vdp->gk_video_fault))
@@ -3111,6 +3297,13 @@ static int histb_vdp_atomic_check(struct drm_device *drm,
 	new->mixer = (struct histb_vdp_mixer) { .graphics_alpha = 0xff };
 	if (!cs->active)
 		return 0;
+	if (cs->adjusted_mode.flags & DRM_MODE_FLAG_INTERLACE) {
+		if (!vdp->cvbs || new->hdr ||
+		    cs->connector_mask != drm_connector_mask(&vdp->cvbs->connector) ||
+		    cs->plane_mask != drm_plane_mask(&vdp->pipe.plane))
+			return -EINVAL;
+		return 0;
+	}
 	if (vdp->soc->mv310) {
 		if (!new->hdr)
 			return 0;
@@ -3553,6 +3746,57 @@ static int histb_vdp_plane_properties(struct histb_vdp *vdp,
 		DRM_COLOR_YCBCR_BT709, DRM_COLOR_YCBCR_LIMITED_RANGE);
 }
 
+static int gk6323_cvbs_init(struct histb_vdp *vdp, struct device *dev)
+{
+	struct drm_device *drm = &vdp->drm;
+	struct device_node *jack;
+	struct gk6323_cvbs *tv;
+	u32 standards = SDTV_STD_PAL | SDTV_STD_NTSC_M;
+	unsigned int modes = 0;
+	int ret;
+
+	jack = of_graph_get_remote_node(dev->of_node, 1, 0);
+	if (!jack)
+		return 0;
+	if (!of_device_is_compatible(jack, "composite-video-connector")) {
+		of_node_put(jack);
+		return -EINVAL;
+	}
+	of_property_read_u32(jack, "sdtv-standards", &standards);
+	of_node_put(jack);
+	if (standards & SDTV_STD_PAL)
+		modes |= BIT(DRM_MODE_TV_MODE_PAL);
+	if (standards & SDTV_STD_NTSC_M)
+		modes |= BIT(DRM_MODE_TV_MODE_NTSC);
+	if (!modes)
+		return -EINVAL;
+
+	tv = drmm_simple_encoder_alloc(drm, struct gk6323_cvbs, encoder, DRM_MODE_ENCODER_TVDAC);
+	if (IS_ERR(tv))
+		return PTR_ERR(tv);
+	tv->clocks[0].id = "sdate";
+	tv->clocks[1].id = "vdac-ref";
+	tv->clocks[2].id = "vdac";
+	ret = devm_clk_bulk_get(dev, ARRAY_SIZE(tv->clocks), tv->clocks);
+	if (ret)
+		return ret;
+	tv->encoder.possible_crtcs = drm_crtc_mask(&vdp->pipe.crtc);
+	ret = drm_mode_create_tv_properties(drm, modes);
+	if (ret)
+		return ret;
+	ret = drmm_connector_init(drm, &tv->connector, &gk6323_tv_funcs,
+				  DRM_MODE_CONNECTOR_Composite, NULL);
+	if (ret)
+		return ret;
+	tv->connector.interlace_allowed = true;
+	drm_connector_helper_add(&tv->connector, &gk6323_tv_helpers);
+	drm_object_attach_property(&tv->connector.base, drm->mode_config.tv_mode_property,
+				   modes & BIT(DRM_MODE_TV_MODE_PAL) ?
+				   DRM_MODE_TV_MODE_PAL : DRM_MODE_TV_MODE_NTSC);
+	vdp->cvbs = tv;
+	return drm_connector_attach_encoder(&tv->connector, &tv->encoder);
+}
+
 static int histb_vdp_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -3778,6 +4022,12 @@ static int histb_vdp_probe(struct platform_device *pdev)
 	ret = drm_connector_attach_encoder(vdp->connector, &vdp->pipe.encoder);
 	if (ret)
 		return ret;
+
+	if (vdp->soc->g1_layer_offset) {
+		ret = gk6323_cvbs_init(vdp, dev);
+		if (ret)
+			return dev_err_probe(dev, ret, "cannot initialize composite output\n");
+	}
 
 	vdp->irq = platform_get_irq(pdev, 0);
 	if (vdp->irq < 0)

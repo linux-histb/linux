@@ -9,8 +9,12 @@
 #include <linux/platform_device.h>
 #include <linux/unaligned.h>
 
+#define GK6323_FEPHY_SELECTOR	0x178
+#define GK6323_FEPHY_CODE	GENMASK(30, 16)
+
 struct mv310_otp {
 	void __iomem *base;
+	void __iomem *fephy;
 	struct mutex lock;
 };
 
@@ -23,7 +27,14 @@ static int mv310_otp_read(void *context, unsigned int offset, void *buf,
 	bool cpu_cell = offset >= 0x44c && offset <= 0x44f && bytes == sizeof(u8);
 	int ret;
 
-	/* Expose only temperature and CPU voltage calibration words. */
+	/* The PHY selector is a shadow register outside the command port. */
+	if (otp->fephy && offset == GK6323_FEPHY_SELECTOR && bytes == sizeof(word)) {
+		word = readl(otp->fephy) & GK6323_FEPHY_CODE;
+		put_unaligned_le32(word, buf);
+		return 0;
+	}
+
+	/* Restrict indirect transactions to the existing calibration cells. */
 	if (!temp_cell && !cpu_cell)
 		return -EINVAL;
 	mutex_lock(&otp->lock);
@@ -86,6 +97,7 @@ static int mv310_otp_probe(struct platform_device *pdev)
 		.reg_read = mv310_otp_read,
 	};
 	struct mv310_otp *otp;
+	struct resource *res;
 
 	otp = devm_kzalloc(&pdev->dev, sizeof(*otp), GFP_KERNEL);
 	if (!otp)
@@ -93,6 +105,14 @@ static int mv310_otp_probe(struct platform_device *pdev)
 	otp->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(otp->base))
 		return PTR_ERR(otp->base);
+	res = platform_get_resource(pdev, IORESOURCE_MEM, 1);
+	if (res && of_device_is_compatible(pdev->dev.of_node, "goke,gk6323v100c-otp")) {
+		if (resource_size(res) != sizeof(u32))
+			return -EINVAL;
+		otp->fephy = devm_ioremap_resource(&pdev->dev, res);
+		if (IS_ERR(otp->fephy))
+			return PTR_ERR(otp->fephy);
+	}
 	mutex_init(&otp->lock);
 	config.priv = otp;
 	return PTR_ERR_OR_ZERO(devm_nvmem_register(&pdev->dev, &config));
@@ -113,5 +133,5 @@ static struct platform_driver mv310_otp_driver = {
 	},
 };
 module_platform_driver(mv310_otp_driver);
-MODULE_DESCRIPTION("Hi3798MV310 read-only temperature calibration OTP");
+MODULE_DESCRIPTION("Hi3798MV310 and GK6323V100C read-only calibration OTP");
 MODULE_LICENSE("GPL");

@@ -44,8 +44,9 @@ config NVMEM_HI3798MV310_OTP
 	depends on OF && HAS_IOMEM
 	help
 	  Read the temperature calibration word and whitelisted CPU voltage
-	  calibration bytes from the OTPv200 controller. Other OTP contents,
-	  including device identifiers and key material, are not exposed.
+	  calibration bytes from the OTPv200 controller. GK6323V100C can
+	  also provide the internal PHY trim selector from a shadow word.
+	  Device identifiers and key material are not exposed.
 
 config NVMEM_APPLE_EFUSES
 	tristate "Apple eFuse support"

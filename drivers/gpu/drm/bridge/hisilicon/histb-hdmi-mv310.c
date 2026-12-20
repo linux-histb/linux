@@ -3,8 +3,7 @@
  * Hi3798MV310 hisiv100 HDMI controller and external HDMI PHY.
  *
  * Unlike CV200, this controller uses native 32-bit registers and an external PHY.
- * Progressive SDR RGB, 8 bpc, including HDMI 2.0 SCDC/scrambling.
- * Deep colour and HDCP are not advertised. PCM uses the native AIP.
+ * GK6323 adds deep colour, YCbCr and static HDR metadata on the same IP.
  */
 #include <linux/bitfield.h>
 #include <linux/clk.h>
@@ -27,6 +26,7 @@
 
 #include <media/cec.h>
 #include "histb-hdmi-audio.h"
+#include "histb-hdmi-hdr.h"
 
 #include <drm/display/drm_hdmi_state_helper.h>
 #include <drm/display/drm_scdc.h>
@@ -68,10 +68,12 @@
 #define MV310_PACK_FIFO_ST	0x1804
 #define MV310_AVI_HEADER		0x1818
 #define MV310_SPD_HEADER		0x1860
+#define GK6323_DRM_HEADER	0x18a8
 #define MV310_VENDOR_HEADER	0x1980
 #define MV310_AVI_CFG		0x19a4
 #define MV310_SPD_CFG		0x19a8
 #define MV310_AUDIO_CFG		0x19ac
+#define GK6323_DRM_CFG		0x19b4
 #define MV310_CP_CFG		0x19b8
 #define MV310_VENDOR_CFG		0x19d0
 #define MV310_AVMIXER		0x1a08
@@ -815,8 +817,13 @@ static enum drm_mode_status mv310_mode_valid(struct drm_bridge *bridge,
 		return MODE_CLOCK_LOW;
 	if (rate > MV310_MAX_TMDS)
 		return MODE_CLOCK_HIGH;
-	if (rate > 340000000 && (!info->is_hdmi || !info->hdmi.scdc.supported ||
-				 !info->hdmi.scdc.scrambling.supported))
+	if (hdmi->gk6323 && drm_mode_is_420_only(info, mode) &&
+	    (mode->clock <= 50000 || (mode->clock > 340000 && mode->clock <= 400000)))
+		return MODE_CLOCK_RANGE;
+	if (rate > 340000000 &&
+	    !(hdmi->gk6323 && rate > 400000000 && drm_mode_is_420(info, mode)) &&
+	    (!info->is_hdmi || !info->hdmi.scdc.supported ||
+	     !info->hdmi.scdc.scrambling.supported))
 		return MODE_CLOCK_HIGH;
 	rounded = clk_round_rate(hdmi->clocks[MV310_PIXEL].clk, rate);
 	if (rounded < 0 || abs_diff((unsigned long)rounded, rate) > rate / 1000)
@@ -828,8 +835,18 @@ static enum drm_mode_status mv310_tmds_valid(const struct drm_bridge *bridge,
 					   const struct drm_display_mode *mode,
 					   unsigned long long rate)
 {
-	return rate >= 25000000 && rate <= MV310_MAX_TMDS ?
-		MODE_OK : MODE_CLOCK_RANGE;
+	unsigned long long pixel = mode->clock * 1000ULL;
+
+	if (rate < 25000000 || rate > MV310_MAX_TMDS)
+		return MODE_CLOCK_RANGE;
+	if (!container_of_const(bridge, struct mv310_hdmi, bridge)->gk6323)
+		return rate == pixel ? MODE_OK : MODE_CLOCK_RANGE;
+	if (mode->clock > 340000 && rate > pixel)
+		return MODE_CLOCK_RANGE;
+	if (rate < pixel &&
+	    (mode->clock <= 50000 || (mode->clock > 340000 && mode->clock <= 400000)))
+		return MODE_CLOCK_RANGE;
+	return MODE_OK;
 }
 
 static int mv310_atomic_check(struct drm_bridge *bridge,
@@ -837,24 +854,71 @@ static int mv310_atomic_check(struct drm_bridge *bridge,
 			      struct drm_crtc_state *crtc_state,
 			      struct drm_connector_state *conn_state)
 {
+	struct drm_connector *connector = conn_state->connector;
+	const struct drm_display_info *info = &connector->display_info;
+	struct drm_atomic_state *state = bridge_state->base.state;
+	const struct drm_display_mode *mode = &crtc_state->adjusted_mode;
+	struct drm_connector_state *old;
+	struct hdmi_avi_infoframe *avi;
+	bool rgb, hdr_rgb;
 	int ret;
 
-	if (mv310_mode_valid(bridge, &conn_state->connector->display_info,
-			     &crtc_state->adjusted_mode) != MODE_OK)
+	if (mv310_mode_valid(bridge, info, mode) != MODE_OK)
 		return -EINVAL;
-	if (conn_state->hdr_output_metadata)
-		return -EINVAL;
-	ret = drm_atomic_helper_connector_hdmi_check(conn_state->connector,
-						     bridge_state->base.state);
+	ret = histb_hdmi_check_metadata(conn_state);
 	if (ret)
 		return ret;
-	if (conn_state->hdmi.output_format != HDMI_COLORSPACE_RGB ||
-	    conn_state->hdmi.output_bpc != 8 ||
-	    conn_state->hdmi.broadcast_rgb == DRM_HDMI_BROADCAST_RGB_LIMITED)
+	ret = drm_atomic_helper_connector_hdmi_check(connector, state);
+	if (ret)
+		return ret;
+
+	rgb = conn_state->hdmi.output_format == HDMI_COLORSPACE_RGB;
+	hdr_rgb = conn_state->colorspace == DRM_MODE_COLORIMETRY_BT2020_RGB;
+	if (!to_mv310(bridge)->gk6323 &&
+	    (!rgb || conn_state->hdmi.output_bpc != 8 || conn_state->hdr_output_metadata))
 		return -EINVAL;
-	conn_state->hdmi.is_limited_range = false;
-	conn_state->hdmi.infoframes.avi.data.avi.quantization_range =
-		HDMI_QUANTIZATION_RANGE_FULL;
+	/* The direct HPLL feed above 340 MHz has no deep-colour divider for
+	 * full-rate samples. 4:2:0 halves the sample rate, needs pixel > 50 MHz
+	 * for CRG TMDS_DIV <= 8 and excludes (340, 400] MHz where HPLL/2 drops
+	 * PHY_REF below 40 MHz and disagrees with the PHY sample post-divider.
+	 */
+	if (mode->clock > 340000 && conn_state->hdmi.tmds_char_rate > mode->clock * 1000ULL)
+		return -EINVAL;
+	if (conn_state->hdmi.output_format == HDMI_COLORSPACE_YUV420 &&
+	    (mode->clock <= 50000 || (mode->clock > 340000 && mode->clock <= 400000)))
+		return -EINVAL;
+	if (conn_state->hdmi.tmds_char_rate > 340000000 &&
+	    (!info->hdmi.scdc.supported || !info->hdmi.scdc.scrambling.supported))
+		return -EINVAL;
+	if (conn_state->hdr_output_metadata &&
+	    (conn_state->hdmi.output_bpc < 10 ||
+	     rgb != hdr_rgb ||
+	     !histb_hdmi_sink_bt2020(connector, rgb)))
+		return -EINVAL;
+
+	/* The packet RAM is written in atomic_enable, including metadata-only commits. */
+	old = drm_atomic_get_old_connector_state(state, connector);
+	if (old && (!drm_connector_atomic_hdr_metadata_equal(old, conn_state) ||
+		    old->colorspace != conn_state->colorspace))
+		crtc_state->mode_changed = true;
+
+	avi = &conn_state->hdmi.infoframes.avi.data.avi;
+	if (rgb) {
+		if (conn_state->hdmi.broadcast_rgb == DRM_HDMI_BROADCAST_RGB_LIMITED)
+			return -EINVAL;
+		conn_state->hdmi.is_limited_range = false;
+		avi->quantization_range = HDMI_QUANTIZATION_RANGE_FULL;
+	} else {
+		conn_state->hdmi.is_limited_range = true;
+		avi->quantization_range = HDMI_QUANTIZATION_RANGE_DEFAULT;
+		avi->ycc_quantization_range = HDMI_YCC_QUANTIZATION_RANGE_LIMITED;
+		avi->colorimetry = mode->vdisplay <= 576 ? HDMI_COLORIMETRY_ITU_601 :
+				   HDMI_COLORIMETRY_ITU_709;
+	}
+	if (conn_state->hdr_output_metadata) {
+		avi->colorimetry = HDMI_COLORIMETRY_EXTENDED;
+		avi->extended_colorimetry = HDMI_EXTENDED_COLORIMETRY_BT2020;
+	}
 	return 0;
 }
 
@@ -869,6 +933,10 @@ static int mv310_packet_registers(enum hdmi_infoframe_type type,
 	case HDMI_INFOFRAME_TYPE_AVI:
 		*header = MV310_AVI_HEADER;
 		*config = MV310_AVI_CFG;
+		return 0;
+	case HDMI_INFOFRAME_TYPE_DRM:
+		*header = GK6323_DRM_HEADER;
+		*config = GK6323_DRM_CFG;
 		return 0;
 	case HDMI_INFOFRAME_TYPE_SPD:
 		*header = MV310_SPD_HEADER;
@@ -973,12 +1041,13 @@ static int mv310_audio_program(void *data, const struct hdmi_codec_params *param
 	return 0;
 }
 
-static int mv310_phy_configure(struct mv310_hdmi *hdmi, unsigned long rate)
+static int mv310_phy_configure(struct mv310_hdmi *hdmi, unsigned long sample,
+			       unsigned long rate, u32 pack)
 {
 	u32 divider, main_clk, main_data, de, cap, term_clk, term, status, cap_enable;
 
-	divider = rate <= 50000000 ? 3 : rate <= 100000000 ? 2 :
-		  rate <= 200000000 ? 1 : 0;
+	divider = sample <= 50000000 ? 3 : sample <= 100000000 ? 2 :
+		  sample <= 200000000 ? 1 : 0;
 	if (hdmi->gk6323) {
 		/* Stock GK6323 analogue table, not the MV310 drive strengths. */
 		main_clk = rate <= 340000000 ? 0x18 : 0x17;
@@ -1016,9 +1085,19 @@ static int mv310_phy_configure(struct mv310_hdmi *hdmi, unsigned long rate)
 		     rate > 340000000 ? 0 : 0x1f << 9);
 	writel(rate > 340000000 ? 0xfffff : 0x01f07c1f,
 	       hdmi->phy + MV310_PHY_CLK_LOW);
-	mv310_update(hdmi->phy, MV310_PHY_FBSSC, GENMASK(27, 0), 0x01640000);
 	writel(0, hdmi->phy + MV310_PHY_FBSTEP);
-	mv310_update(hdmi->phy, MV310_PHY_PLL_TEST, GENMASK(19, 0), 0);
+	if (pack == 2) {
+		/* 36-bit colour requires the feedback divider and a load pulse. */
+		mv310_update(hdmi->phy, MV310_PHY_FBSSC, GENMASK(27, 0),
+			     BIT(27) | 0x5a0000);
+		mv310_update(hdmi->phy, MV310_PHY_FBSSC, BIT(24), BIT(24));
+		mv310_update(hdmi->phy, MV310_PHY_FBSSC, BIT(24), 0);
+		mv310_update(hdmi->phy, MV310_PHY_PLL_TEST, GENMASK(19, 0), 0x30000);
+		mv310_update(hdmi->phy, MV310_PHY_PLL, BIT(19), BIT(19));
+	} else {
+		mv310_update(hdmi->phy, MV310_PHY_FBSSC, GENMASK(27, 0), 0x01640000);
+		mv310_update(hdmi->phy, MV310_PHY_PLL_TEST, GENMASK(19, 0), 0);
+	}
 	mv310_update(hdmi->phy, MV310_PHY_MAIN, GENMASK(29, 0),
 		     main_clk | main_data << 6 | main_data << 12 | main_data << 18);
 	mv310_update(hdmi->phy, MV310_PHY_PRE, GENMASK(17, 0),
@@ -1038,6 +1117,35 @@ static int mv310_phy_configure(struct mv310_hdmi *hdmi, unsigned long rate)
 				  status & BIT(20), 100, 100000);
 }
 
+static void mv310_video_path(struct mv310_hdmi *hdmi, struct drm_connector_state *state,
+			     const struct drm_display_mode *mode, u32 pack)
+{
+	enum hdmi_colorspace fmt = state->hdmi.output_format;
+	bool y422 = fmt == HDMI_COLORSPACE_YUV422;
+	bool y420 = fmt == HDMI_COLORSPACE_YUV420;
+	u32 csc = 0x880, downsample = BIT(3);
+
+	if (fmt != HDMI_COLORSPACE_RGB) {
+		/* Input and output each have a four-bit description. Bit 3
+		 * selects RGB, bit 2 full range and bits 1:0 the matrix.
+		 */
+		u32 matrix = state->hdr_output_metadata ? 2 : mode->vdisplay <= 576;
+
+		csc = BIT(0) | BIT(3) | ((0xc0 | matrix << 4 | matrix) << 4);
+		if (y422 || y420)
+			downsample |= BIT(1) | BIT(0);
+		if (y420)
+			downsample = BIT(2) | BIT(1) | BIT(0);
+	}
+
+	/* 4:2:2 uses its own component multiplexer at the pixel rate. */
+	writel(y422 ? 0xe3 : 0x11, hdmi->core + MV310_VIDEO_DMUX);
+	writel(pack || y422 ? 7 : 4, hdmi->core + MV310_DITHER);
+	writel(csc, hdmi->core + MV310_CSC);
+	writel(downsample, hdmi->core + MV310_DOWNSAMPLE);
+	writel(y420 ? BIT(10) | BIT(0) : 0, hdmi->core + MV310_DATA_ALIGN);
+}
+
 static void mv310_pre_enable(struct drm_bridge *bridge,
 			     struct drm_atomic_state *state)
 {
@@ -1045,7 +1153,8 @@ static void mv310_pre_enable(struct drm_bridge *bridge,
 	struct drm_connector *connector;
 	struct drm_connector_state *conn_state;
 	struct drm_crtc_state *crtc_state;
-	unsigned long rate;
+	unsigned long rate, sample;
+	u32 pack;
 	int ret;
 
 	connector = drm_atomic_get_new_connector_for_encoder(state, bridge->encoder);
@@ -1081,20 +1190,21 @@ static void mv310_pre_enable(struct drm_bridge *bridge,
 	if (ret)
 		goto error;
 	hdmi->pixel_enabled = true;
-	ret = mv310_phy_configure(hdmi, rate);
+	sample = rate;
+	if (conn_state->hdmi.output_format == HDMI_COLORSPACE_YUV420)
+		sample /= 2;
+	rate = conn_state->hdmi.tmds_char_rate;
+	pack = conn_state->hdmi.output_format == HDMI_COLORSPACE_YUV422 ?
+	       0 : (conn_state->hdmi.output_bpc - 8) / 2;
+	ret = mv310_phy_configure(hdmi, sample, rate, pack);
 	if (ret)
 		goto error;
-	/* Native R/G/B lanes feed the HDMI Cr/Y/Cb inputs. */
-	writel(0x11, hdmi->core + MV310_VIDEO_DMUX);
-	writel(4, hdmi->core + MV310_DITHER);
-	writel(0x880, hdmi->core + MV310_CSC);
-	writel(8, hdmi->core + MV310_DOWNSAMPLE);
-	writel(0, hdmi->core + MV310_DATA_ALIGN);
+	mv310_video_path(hdmi, conn_state, &crtc_state->adjusted_mode, pack);
 	mv310_update(hdmi->core, MV310_TIMING_GEN, BIT(0), 0);
 	writel(0, hdmi->core + MV310_VIDEO_BLANK);
 	writel(rate > 340000000 ? BIT(0) | BIT(1) : 0,
 	       hdmi->core + MV310_ENCODER);
-	writel(connector->display_info.is_hdmi ? BIT(0) | BIT(2) : 0,
+	writel(connector->display_info.is_hdmi ? BIT(0) | BIT(2) | (pack ? BIT(1) : 0) : 0,
 	       hdmi->core + MV310_AVMIXER);
 	writel(0, hdmi->core + MV310_AVMUTE);
 	/* Data reset after configuring the video path, minimum 80 us settling. */
@@ -1102,7 +1212,7 @@ static void mv310_pre_enable(struct drm_bridge *bridge,
 	udelay(5);
 	writel(0, hdmi->core + MV310_PWD_RESET);
 	/* Enable clock detection after reset; otherwise the packer stays blank. */
-	writel(BIT(2) | BIT(4), hdmi->core + MV310_PACK_FIFO);
+	writel(BIT(2) | BIT(4) | pack, hdmi->core + MV310_PACK_FIFO);
 	usleep_range(1000, 2000);
 	ret = mv310_scdc_configure(hdmi, &connector->display_info, rate);
 	if (ret)
@@ -1442,6 +1552,13 @@ static int mv310_probe(struct platform_device *pdev)
 	hdmi->bridge.product = hdmi->gk6323 ? "GK6323V100C HDMI" : "Hi3798MV310 HDMI";
 	hdmi->bridge.supported_formats = BIT(HDMI_COLORSPACE_RGB);
 	hdmi->bridge.max_bpc = 8;
+	if (hdmi->gk6323) {
+		hdmi->bridge.supported_formats |= BIT(HDMI_COLORSPACE_YUV444) |
+						  BIT(HDMI_COLORSPACE_YUV422) |
+						  BIT(HDMI_COLORSPACE_YUV420);
+		hdmi->bridge.color_format_property = true;
+		hdmi->bridge.max_bpc = 12;
+	}
 	platform_set_drvdata(pdev, hdmi);
 	ret = devm_drm_bridge_add(dev, &hdmi->bridge);
 	if (ret)
@@ -1449,7 +1566,7 @@ static int mv310_probe(struct platform_device *pdev)
 	ret = histb_audio_register(dev, &hdmi->audio);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to register HDMI codec\n");
-	dev_info(dev, "registered hisiv100 HDMI RGB8 bridge (%s HPD), sink %s\n",
+	dev_info(dev, "registered hisiv100 HDMI bridge (%s HPD), sink %s\n",
 		 hdmi->irq >= 0 ? "AON IRQ" : "polled",
 		 mv310_connected(hdmi) ? "connected" : "disconnected");
 	return 0;

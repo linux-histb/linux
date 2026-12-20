@@ -27,6 +27,8 @@ config DRM_HISI_HISTB_HDMI
 	  adapter and optional remote control input via the RC framework.
 	  CV200 also supports HDR10/HLG signaling for ten-bit BT.2020 RGB
 	  scanout, and HDCP with the optional cipher/MCU resources and licensed
-	  board firmware/key packages. These are not MV310 capabilities.
+	  board firmware/key packages. GK6323 supports 8/10/12 bpc HDMI links,
+	  RGB and YCbCr, and HDR10/HLG signalling for pre-encoded BT.2020
+	  graphics. Link precision is independent of framebuffer precision.
 
 	  If M is selected, the modules are histb-hdmi and histb-hdmi-mv310.

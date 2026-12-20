@@ -3111,8 +3111,22 @@ static int histb_vdp_atomic_check(struct drm_device *drm,
 	new->mixer = (struct histb_vdp_mixer) { .graphics_alpha = 0xff };
 	if (!cs->active)
 		return 0;
-	if (vdp->soc->mv310)
-		return new->hdr ? -EINVAL : 0;
+	if (vdp->soc->mv310) {
+		if (!new->hdr)
+			return 0;
+
+		/* The application supplies the BT.2020 PQ/HLG image. Keep
+		 * SDR overlays out of the direct RGB path on GK6323.
+		 */
+		if (!vdp->soc->g1_layer_offset ||
+		    cs->plane_mask != drm_plane_mask(&vdp->pipe.plane))
+			return -EINVAL;
+		ps = drm_atomic_get_new_plane_state(state, &vdp->pipe.plane);
+		if (!histb_vdp_plane_visible(ps) || ps->alpha != DRM_BLEND_ALPHA_OPAQUE ||
+		    ps->fb->format->format != DRM_FORMAT_XRGB8888)
+			return -EINVAL;
+		return 0;
+	}
 	for (id = 0; id < HISTB_VDP_PLANE_COUNT; id++) {
 		ps = drm_atomic_get_new_plane_state(state, histb_vdp_plane(vdp, id));
 		if (histb_vdp_plane_visible(ps))
@@ -3754,7 +3768,7 @@ static int histb_vdp_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(vdp->connector),
 				     "failed to create connector\n");
 #if IS_REACHABLE(CONFIG_DRM_HISI_HISTB_HDMI)
-	if (!vdp->soc->mv310) {
+	if (!vdp->soc->mv310 || vdp->soc->g1_layer_offset) {
 		ret = histb_hdmi_connector_init(bridge, vdp->connector);
 		if (ret)
 			return ret;

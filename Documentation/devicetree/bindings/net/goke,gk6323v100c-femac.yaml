@@ -58,6 +58,14 @@ properties:
         properties:
           compatible:
             const: ethernet-phy-ieee802.3-c22
+          nvmem-cells:
+            maxItems: 1
+            description: Production code selecting the internal PHY trim adjustment.
+          nvmem-cell-names:
+            const: fephy-trim
+        dependencies:
+          nvmem-cells: [nvmem-cell-names]
+          nvmem-cell-names: [nvmem-cells]
 
 required:
   - compatible

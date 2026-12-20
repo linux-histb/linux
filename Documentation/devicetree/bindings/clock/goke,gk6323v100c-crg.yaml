@@ -14,7 +14,12 @@ description: |
   including the alternate rate table selected by its mode bit. The DW-MSHC
   controller divides that clock. Clock index 0 is the eMMC card interface
   unit (CIU) source clock.
-  CRG163 provides gated SDIO BIU and CIU clocks with its own source tables.
+  CRG39 (SD0) and CRG163 (SDIO1) provide gated BIU and CIU clocks.
+  Each has a two-bit rate selector, two source banks, and independent
+  sample and drive phases. The two ports have different source tables.
+  CRG224 provides the FMC100 clock gate and five source rates.
+  CRG27 gates three I2C controllers and CRG28 gates the SSP controller.
+  Each uses a fixed 100 MHz input and has a separate active-high reset.
   The display clocks cover the VOU and HDMI gates and the HPLL-driven HDMI
   pixel clock. The GPU clock gates the Mali core at the firmware's rate.
 
@@ -52,5 +57,5 @@ required:
   - reg
   - '#clock-cells'
 
-additionalProperties: false
+unevaluatedProperties: false
 ...

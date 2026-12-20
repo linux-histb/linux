@@ -12,7 +12,8 @@ maintainers:
 description: |
   The companion EHCI and OHCI controllers consume one shared PHY. The
   three analog blocks, reference clocks, and resets are initialized as a
-  unit. This binding does not describe board VBUS or USB role switching.
+  unit. An optional switch routes host port zero to the DWC2 device
+  controller. The switch has no control over VBUS.
 
 properties:
   compatible:
@@ -24,6 +25,13 @@ properties:
       - description: Second PHY block at 0xf9866000
       - description: Third PHY block at 0xf9960000
 
+  usb-role-switch:
+    type: boolean
+    description: Allow routing the data pair to the peripheral controller.
+
+  role-switch-default-mode:
+    const: host
+
   '#phy-cells':
     const: 0
 
@@ -34,6 +42,9 @@ properties:
   goke,peri-syscon:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: Peripheral syscon containing USB control at offset 0x12c.
+
+dependencies:
+  role-switch-default-mode: [ usb-role-switch ]
 
 required:
   - compatible

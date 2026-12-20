@@ -12,6 +12,7 @@
 #include <linux/mmc/host.h>
 #include <linux/module.h>
 #include <linux/of_address.h>
+#include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
@@ -40,6 +41,7 @@ struct dw_mci_hi3798mv200_variant {
 
 struct dw_mci_hi3798mv200_priv {
 	struct clk *sample_clk;
+	struct pinctrl *pinctrl;
 	struct clk *drive_clk;
 	struct regmap *crg_reg;
 	u32 sap_dll_offset;
@@ -291,6 +293,10 @@ static const struct dw_mci_hi3798mv200_variant gk6323_variant = {
 	.inherited_ciu = true,
 };
 
+static const struct dw_mci_hi3798mv200_variant gk6323_sd_variant = {
+	.ops = &hi3798mv310_ops,
+};
+
 static const struct dw_mci_drv_data hi3798mv200_data = {
 	.common_caps = MMC_CAP_CMD23,
 	.init = dw_mci_hi3798mv200_init,
@@ -300,6 +306,7 @@ static const struct dw_mci_drv_data hi3798mv200_data = {
 
 static const struct of_device_id dw_mci_hi3798mv200_match[] = {
 	{ .compatible = "goke,gk6323v100c-dw-mshc", .data = &gk6323_variant },
+	{ .compatible = "goke,gk6323v100c-sd-mshc", .data = &gk6323_sd_variant },
 	{ .compatible = "hisilicon,hi3798mv200-dw-mshc", .data = &hi3798mv200_variant },
 	{ .compatible = "hisilicon,hi3798mv310-dw-mshc", .data = &hi3798mv310_variant },
 	{},
@@ -528,9 +535,111 @@ static const struct dw_mci_drv_data gk6323_emmc_data = {
 	.hs400_no_ddr = true,
 };
 
+static int gk6323_sd_init(struct dw_mci *host)
+{
+	struct dw_mci_hi3798mv200_priv *priv;
+	int ret;
+
+	ret = dw_mci_hi3798mv200_init(host);
+	if (ret)
+		return ret;
+
+	priv = host->priv;
+	if (device_property_present(host->dev, "pinctrl-names")) {
+		priv->pinctrl = devm_pinctrl_get(host->dev);
+		if (IS_ERR(priv->pinctrl))
+			return dev_err_probe(host->dev, PTR_ERR(priv->pinctrl),
+					     "cannot acquire SD pads\n");
+	}
+
+	return 0;
+}
+
+static int gk6323_sd_select_pads(struct dw_mci_hi3798mv200_priv *priv, unsigned int timing)
+{
+	static const char * const names[] = {
+		[MMC_TIMING_UHS_SDR12] = "sdr12",
+		[MMC_TIMING_UHS_SDR25] = "sdr25",
+		[MMC_TIMING_UHS_SDR50] = "sdr50",
+		[MMC_TIMING_UHS_SDR104] = "sdr104",
+		[MMC_TIMING_UHS_DDR50] = "ddr50",
+	};
+	const char *name = PINCTRL_STATE_DEFAULT;
+	struct pinctrl_state *state;
+
+	if (!priv->pinctrl)
+		return 0;
+	if (timing < ARRAY_SIZE(names) && names[timing])
+		name = names[timing];
+	state = pinctrl_lookup_state(priv->pinctrl, name);
+	if (IS_ERR(state))
+		return PTR_ERR(state);
+
+	return pinctrl_select_state(priv->pinctrl, state);
+}
+
+/* Called with the card clock stopped, before DW MMC computes CLKDIV. */
+static int gk6323_sd_set_clock(struct dw_mci *host, struct mmc_ios *ios)
+{
+	struct dw_mci_hi3798mv200_priv *priv = host->priv;
+	struct mmc_clk_phase phase = priv->phase_map.phase[ios->timing];
+	bool ddr = ios->timing == MMC_TIMING_UHS_DDR50;
+	long rate;
+	u32 val;
+	int ret;
+
+	/*
+	 * Even the fastest minimum source (50 MHz) fits the 8-bit
+	 * divide-by-2N field at 100 kHz. A boot-time 200 MHz source
+	 * would need a divider of 1000.
+	 */
+	rate = clk_round_rate(host->ciu_clk, ios->clock);
+	if (rate < 0)
+		return rate;
+	if (!rate || rate > (u64)ios->clock * 2 * U8_MAX)
+		return -ERANGE;
+
+	ret = clk_set_rate(host->ciu_clk, rate);
+	if (ret)
+		return ret;
+	host->bus_hz = clk_get_rate(host->ciu_clk);
+
+	ret = gk6323_sd_select_pads(priv, ios->timing);
+	if (ret)
+		return ret;
+
+	ret = regmap_update_bits(priv->crg_reg, priv->sap_dll_offset, GK6323_DLL_DDR,
+				 ddr ? FIELD_PREP(GK6323_DLL_DDR, 1) : 0);
+	if (ret)
+		return ret;
+	if (phase.valid) {
+		ret = clk_set_phase(priv->drive_clk, phase.out_deg);
+		if (ret)
+			return ret;
+		ret = clk_set_phase(priv->sample_clk, phase.in_deg);
+		if (ret)
+			return ret;
+	}
+
+	val = mci_readl(host, ENABLE_SHIFT) & ~SDMMC_ENABLE_PHASE;
+	mci_writel(host, ENABLE_SHIFT, ddr ? val | SDMMC_ENABLE_PHASE : val);
+	mci_writel(host, GPIO, mci_readl(host, GPIO) | SDMMC_GPIO_DTO_FIX_ENABLE);
+	return 0;
+}
+
+static const struct dw_mci_drv_data gk6323_sd_data = {
+	.common_caps = MMC_CAP_CMD23,
+	.init = gk6323_sd_init,
+	.set_clock = gk6323_sd_set_clock,
+	.execute_tuning = dw_mci_hi3798mv200_execute_tuning_mix_mode,
+};
+
 static int dw_mci_hi3798mv200_probe(struct platform_device *pdev)
 {
-	/* Old one-resource DTs and the SDIO port retain the inherited CIU. */
+	if (device_get_match_data(&pdev->dev) == &gk6323_sd_variant)
+		return dw_mci_pltfm_register(pdev, &gk6323_sd_data);
+
+	/* Old one-resource DTs retain the inherited CIU. */
 	if (device_get_match_data(&pdev->dev) == &gk6323_variant &&
 	    platform_get_resource(pdev, IORESOURCE_MEM, 1))
 		return dw_mci_pltfm_register(pdev, &gk6323_emmc_data);

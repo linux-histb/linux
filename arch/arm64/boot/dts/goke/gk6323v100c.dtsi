@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
 #include <dt-bindings/interrupt-controller/arm-gic.h>
 #include <dt-bindings/clock/goke-gk6323v100c.h>
+#include <dt-bindings/pinctrl/goke-gk6323v100c.h>
 #include <dt-bindings/thermal/thermal.h>
 
 / {
@@ -158,6 +159,18 @@
 		clock-frequency = <75000000>;
 	};
 
+	sd0_io: regulator-sd0-io {
+		compatible = "goke,gk6323v100c-sd-io-regulator";
+		hisilicon,peripheral-syscon = <&goke_peri>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&sd0_ldo_pins>;
+		regulator-name = "sd0-io";
+		regulator-settling-time-us = <8000>;
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <3300000>;
+		status = "disabled";
+	};
+
 	soc {
 		compatible = "simple-bus";
 		#address-cells = <2>;
@@ -179,8 +192,142 @@
 		};
 
 		goke_peri: syscon@f8a20000 {
-			compatible = "goke,gk6323v100c-perictrl", "syscon";
+			compatible = "goke,gk6323v100c-perictrl", "syscon", "simple-mfd";
 			reg = <0 0xf8a20000 0 0x848>;
+			#address-cells = <1>;
+			#size-cells = <1>;
+			ranges = <0 0 0xf8a20000 0x848>;
+
+			tianlai: audio-codec@110 {
+				compatible = "goke,gk6323v100c-tianlai-codec",
+					     "hisilicon,hi3798mv310-tianlai-codec";
+				reg = <0x110 0x4>, <0x114 0x4>,
+				      <0x160 0x4>, <0x164 0x4>;
+				clocks = <&goke_crg GK6323_CLK_ADAC>;
+				resets = <&goke_crg 0x114 4>;
+				#sound-dai-cells = <0>;
+				status = "disabled";
+			};
+		};
+
+		/* The eMMC driver owns IOShare offsets 0x00 through 0x3f. */
+		ioshare: pinctrl@f8a21040 {
+			compatible = "goke,gk6323v100c-ioshare", "pinctrl-single";
+			reg = <0 0xf8a21040 0 0xcc>;
+			#pinctrl-cells = <1>;
+			pinctrl-single,register-width = <32>;
+			pinctrl-single,function-mask = <GK6323_PAD_MASK>;
+
+			i2c2_pins: i2c2-pins {
+				pinctrl-single,pins = <
+					GK6323_I2C2_PAD0	GK6323_I2C2_CFG0
+					GK6323_I2C2_PAD1	GK6323_I2C2_CFG1
+				>;
+			};
+
+			/* The SD LDO is available only with IOShare 0xe4 in mode 3. */
+			sd0_ldo_pins: sd0-ldo-pins {
+				pinctrl-single,pins = <GK6323_PAD(0xe4) 0x133>;
+			};
+
+			sd0_default: sd0-default-pins {
+				pinctrl-single,pins = <
+					GK6323_SD0_CLK	GK6323_SD0_CFG(0x1d0)
+					GK6323_SD0_CMD	GK6323_SD0_CFG(0x170)
+					GK6323_SD0_D0	GK6323_SD0_CFG(0x170)
+					GK6323_SD0_D1	GK6323_SD0_CFG(0x170)
+					GK6323_SD0_D2	GK6323_SD0_CFG(0x170)
+					GK6323_SD0_D3	GK6323_SD0_CFG(0x170)
+				>;
+			};
+
+			sd0_sdr25: sd0-sdr25-pins {
+				pinctrl-single,pins = <
+					GK6323_SD0_CLK	GK6323_SD0_CFG(0x1d0)
+					GK6323_SD0_CMD	GK6323_SD0_CFG(0x160)
+					GK6323_SD0_D0	GK6323_SD0_CFG(0x160)
+					GK6323_SD0_D1	GK6323_SD0_CFG(0x160)
+					GK6323_SD0_D2	GK6323_SD0_CFG(0x160)
+					GK6323_SD0_D3	GK6323_SD0_CFG(0x160)
+				>;
+			};
+
+			sd0_sdr50: sd0-sdr50-pins {
+				pinctrl-single,pins = <
+					GK6323_SD0_CLK	GK6323_SD0_CFG(0x040)
+					GK6323_SD0_CMD	GK6323_SD0_CFG(0x160)
+					GK6323_SD0_D0	GK6323_SD0_CFG(0x160)
+					GK6323_SD0_D1	GK6323_SD0_CFG(0x160)
+					GK6323_SD0_D2	GK6323_SD0_CFG(0x160)
+					GK6323_SD0_D3	GK6323_SD0_CFG(0x160)
+				>;
+			};
+
+			sd0_sdr104: sd0-sdr104-pins {
+				pinctrl-single,pins = <
+					GK6323_SD0_CLK	GK6323_SD0_CFG(0x030)
+					GK6323_SD0_CMD	GK6323_SD0_CFG(0x060)
+					GK6323_SD0_D0	GK6323_SD0_CFG(0x060)
+					GK6323_SD0_D1	GK6323_SD0_CFG(0x060)
+					GK6323_SD0_D2	GK6323_SD0_CFG(0x060)
+					GK6323_SD0_D3	GK6323_SD0_CFG(0x060)
+				>;
+			};
+
+			sd0_ddr50: sd0-ddr50-pins {
+				pinctrl-single,pins = <
+					GK6323_SD0_CLK	GK6323_SD0_CFG(0x190)
+					GK6323_SD0_CMD	GK6323_SD0_CFG(0x160)
+					GK6323_SD0_D0	GK6323_SD0_CFG(0x160)
+					GK6323_SD0_D1	GK6323_SD0_CFG(0x160)
+					GK6323_SD0_D2	GK6323_SD0_CFG(0x160)
+					GK6323_SD0_D3	GK6323_SD0_CFG(0x160)
+				>;
+			};
+
+			sdio_default: sdio-default-pins {
+				pinctrl-single,pins = <
+					GK6323_SDIO_CLK	GK6323_SDIO_CFG(0x1d0)
+					GK6323_SDIO_CMD	GK6323_SDIO_CFG(0x160)
+					GK6323_SDIO_D0	GK6323_SDIO_CFG(0x160)
+					GK6323_SDIO_D1	GK6323_SDIO_CFG(0x160)
+					GK6323_SDIO_D2	GK6323_SDIO_CFG(0x160)
+					GK6323_SDIO_D3	GK6323_SDIO_CFG(0x160)
+				>;
+			};
+
+			sdio_sdr50: sdio-sdr50-pins {
+				pinctrl-single,pins = <
+					GK6323_SDIO_CLK	GK6323_SDIO_CFG(0x040)
+					GK6323_SDIO_CMD	GK6323_SDIO_CFG(0x150)
+					GK6323_SDIO_D0	GK6323_SDIO_CFG(0x150)
+					GK6323_SDIO_D1	GK6323_SDIO_CFG(0x150)
+					GK6323_SDIO_D2	GK6323_SDIO_CFG(0x150)
+					GK6323_SDIO_D3	GK6323_SDIO_CFG(0x150)
+				>;
+			};
+
+			sdio_sdr104: sdio-sdr104-pins {
+				pinctrl-single,pins = <
+					GK6323_SDIO_CLK	GK6323_SDIO_CFG(0x0a0)
+					GK6323_SDIO_CMD	GK6323_SDIO_CFG(0x030)
+					GK6323_SDIO_D0	GK6323_SDIO_CFG(0x030)
+					GK6323_SDIO_D1	GK6323_SDIO_CFG(0x030)
+					GK6323_SDIO_D2	GK6323_SDIO_CFG(0x030)
+					GK6323_SDIO_D3	GK6323_SDIO_CFG(0x030)
+				>;
+			};
+
+			sdio_ddr50: sdio-ddr50-pins {
+				pinctrl-single,pins = <
+					GK6323_SDIO_CLK	GK6323_SDIO_CFG(0x190)
+					GK6323_SDIO_CMD	GK6323_SDIO_CFG(0x150)
+					GK6323_SDIO_D0	GK6323_SDIO_CFG(0x150)
+					GK6323_SDIO_D1	GK6323_SDIO_CFG(0x150)
+					GK6323_SDIO_D2	GK6323_SDIO_CFG(0x150)
+					GK6323_SDIO_D3	GK6323_SDIO_CFG(0x150)
+				>;
+			};
 		};
 
 		goke_crg: syscon@f8a22000 {
@@ -194,16 +341,17 @@
 
 		otp: efuse@f8ab0000 {
 			compatible = "goke,gk6323v100c-otp";
-			reg = <0 0xf8ab0000 0 0x24>;
+			reg = <0 0xf8ab0000 0 0x24>, <0 0xf8ab0178 0 4>;
 			#address-cells = <1>;
 			#size-cells = <1>;
+			fephy_trim: phy-trim@178 { reg = <0x178 4>; };
 			temp_calibration: temperature@258 { reg = <0x258 4>; };
 			cpu_1200m_calibration: cpu-1200m@44c { reg = <0x44c 1>; };
 			cpu_800m_calibration: cpu-800m@44e { reg = <0x44e 1>; };
 			gpu_calibration: gpu@44f { reg = <0x44f 1>; };
 		};
 
-		power-controller@f8a2301c {
+		regulator@f8a2301c {
 			compatible = "goke,gk6323v100c-pwm-regulator";
 			reg = <0 0xf8a2301c 0 4>;
 			clocks = <&goke_crg GK6323_CLK_CPU>;
@@ -247,6 +395,32 @@
 			status = "disabled";
 		};
 
+		uart2: serial@f8b02000 {
+			compatible = "arm,pl011", "arm,primecell";
+			reg = <0 0xf8b02000 0 0x1000>;
+			interrupts = <GIC_SPI 51 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&uart_clk>, <&uart_clk>;
+			clock-names = "uartclk", "apb_pclk";
+			status = "disabled";
+		};
+
+		uart3: serial@f8b03000 {
+			compatible = "arm,pl011", "arm,primecell";
+			reg = <0 0xf8b03000 0 0x1000>;
+			interrupts = <GIC_SPI 52 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&uart_clk>, <&uart_clk>;
+			clock-names = "uartclk", "apb_pclk";
+			status = "disabled";
+		};
+
+		keyled: display@f8003000 {
+			compatible = "goke,gk6323v100c-keyled";
+			reg = <0 0xf8003000 0 0x1000>;
+			interrupts = <GIC_SPI 48 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&xtal>;
+			status = "disabled";
+		};
+
 		gpio5: gpio@f8004000 {
 			compatible = "arm,pl061", "arm,primecell";
 			reg = <0 0xf8004000 0 0x1000>;
@@ -261,6 +435,12 @@
 			status = "disabled";
 		};
 
+		rng: rng@f8005200 {
+			compatible = "goke,gk6323v100c-rng";
+			reg = <0 0xf8005200 0 0x100>;
+			status = "disabled";
+		};
+
 		ir: ir@f8001000 {
 			compatible = "goke,gk6323v100c-ir";
 			reg = <0 0xf8001000 0 0x1000>;
@@ -270,12 +450,137 @@
 			status = "disabled";
 		};
 
+		gksp804: timer@f8a29000 {
+			compatible = "goke,gk6323v100c-timer";
+			reg = <0 0xf8a29000 0 0x20>,
+			      <0 0xf8a2a000 0 0x20>,
+			      <0 0xf8a2a020 0 0x20>,
+			      <0 0xf8a2b000 0 0x20>,
+			      <0 0xf8a2b020 0 0x20>;
+			reg-names = "clocksource", "cpu0", "cpu1", "cpu2", "cpu3";
+			interrupts = <GIC_SPI 26 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 59 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 27 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 60 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "cpu0", "cpu1", "cpu2", "cpu3";
+			clocks = <&xtal>;
+			clock-names = "timer";
+			status = "disabled";
+		};
+
 		watchdog: watchdog@f8a2c000 {
 			compatible = "arm,sp805", "arm,primecell";
 			arm,primecell-periphid = <0x141805>;
 			reg = <0 0xf8a2c000 0 0x1000>;
 			clocks = <&xtal>, <&xtal>;
 			clock-names = "wdog_clk", "apb_pclk";
+			status = "disabled";
+		};
+
+		i2c0: i2c@f8b10000 {
+			compatible = "goke,gk6323v100c-i2c";
+			reg = <0 0xf8b10000 0 0x1000>;
+			interrupts = <GIC_SPI 38 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&goke_crg GK6323_CLK_I2C0>;
+			clock-frequency = <400000>;
+			resets = <&goke_crg 0x6c 5>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		i2c1: i2c@f8b11000 {
+			compatible = "goke,gk6323v100c-i2c";
+			reg = <0 0xf8b11000 0 0x1000>;
+			interrupts = <GIC_SPI 39 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&goke_crg GK6323_CLK_I2C1>;
+			clock-frequency = <400000>;
+			resets = <&goke_crg 0x6c 9>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		i2c2: i2c@f8b12000 {
+			compatible = "goke,gk6323v100c-i2c";
+			reg = <0 0xf8b12000 0 0x1000>;
+			interrupts = <GIC_SPI 40 IRQ_TYPE_LEVEL_HIGH>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&i2c2_pins>;
+			clocks = <&goke_crg GK6323_CLK_I2C2>;
+			clock-frequency = <400000>;
+			resets = <&goke_crg 0x6c 13>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		spi0: spi@f8b1a000 {
+			compatible = "arm,pl022", "arm,primecell";
+			reg = <0 0xf8b1a000 0 0x1000>;
+			interrupts = <GIC_SPI 45 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&goke_crg GK6323_CLK_SSP>, <&goke_crg GK6323_CLK_SSP>;
+			clock-names = "sspclk", "apb_pclk";
+			resets = <&goke_crg 0x70 1>;
+			num-cs = <2>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		gpio0: gpio@f8b20000 {
+			compatible = "arm,pl061", "arm,primecell";
+			reg = <0 0xf8b20000 0 0x1000>;
+			interrupts = <GIC_SPI 108 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&xtal>;
+			clock-names = "apb_pclk";
+			gpio-controller;
+			#gpio-cells = <2>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			#address-cells = <0>;
+			status = "disabled";
+		};
+
+		gpio1: gpio@f8b21000 {
+			compatible = "arm,pl061", "arm,primecell";
+			reg = <0 0xf8b21000 0 0x1000>;
+			interrupts = <GIC_SPI 109 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&xtal>;
+			clock-names = "apb_pclk";
+			gpio-controller;
+			#gpio-cells = <2>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			#address-cells = <0>;
+			status = "disabled";
+		};
+
+		gpio2: gpio@f8b22000 {
+			compatible = "arm,pl061", "arm,primecell";
+			reg = <0 0xf8b22000 0 0x1000>;
+			interrupts = <GIC_SPI 110 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&xtal>;
+			clock-names = "apb_pclk";
+			gpio-controller;
+			#gpio-cells = <2>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			#address-cells = <0>;
+			status = "disabled";
+		};
+
+		gpio3: gpio@f8b23000 {
+			compatible = "arm,pl061", "arm,primecell";
+			reg = <0 0xf8b23000 0 0x1000>;
+			interrupts = <GIC_SPI 111 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&xtal>;
+			clock-names = "apb_pclk";
+			gpio-controller;
+			#gpio-cells = <2>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			#address-cells = <0>;
 			status = "disabled";
 		};
 
@@ -290,6 +595,78 @@
 			interrupt-controller;
 			#interrupt-cells = <2>;
 			#address-cells = <0>;
+			status = "disabled";
+		};
+
+		gpio6: gpio@f8b26000 {
+			compatible = "arm,pl061", "arm,primecell";
+			reg = <0 0xf8b26000 0 0x1000>;
+			interrupts = <GIC_SPI 114 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&xtal>;
+			clock-names = "apb_pclk";
+			gpio-controller;
+			#gpio-cells = <2>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			#address-cells = <0>;
+			status = "disabled";
+		};
+
+		gpio7: gpio@f8b27000 {
+			compatible = "arm,pl061", "arm,primecell";
+			reg = <0 0xf8b27000 0 0x1000>;
+			interrupts = <GIC_SPI 115 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&xtal>;
+			clock-names = "apb_pclk";
+			gpio-controller;
+			#gpio-cells = <2>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			#address-cells = <0>;
+			status = "disabled";
+		};
+
+		gpio8: gpio@f8b28000 {
+			compatible = "arm,pl061", "arm,primecell";
+			reg = <0 0xf8b28000 0 0x1000>;
+			interrupts = <GIC_SPI 116 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&xtal>;
+			clock-names = "apb_pclk";
+			gpio-controller;
+			#gpio-cells = <2>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			#address-cells = <0>;
+			status = "disabled";
+		};
+
+		sdmmc0: mmc@f9820000 {
+			compatible = "goke,gk6323v100c-sd-mshc";
+			reg = <0 0xf9820000 0 0x1000>;
+			interrupts = <GIC_SPI 34 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&goke_crg GK6323_CLK_SD0_CIU>,
+				 <&goke_crg GK6323_CLK_SD0_BIU>,
+				 <&goke_crg GK6323_CLK_SD0_SAMPLE>,
+				 <&goke_crg GK6323_CLK_SD0_DRIVE>;
+			clock-names = "ciu", "biu", "ciu-sample", "ciu-drive";
+			resets = <&goke_crg 0x9c 4>;
+			reset-names = "reset";
+			hisilicon,sap-dll-reg = <&goke_crg 0x3a4>;
+			pinctrl-names = "default", "sdr12", "sdr25", "sdr50", "sdr104", "ddr50";
+			pinctrl-0 = <&sd0_default>;
+			pinctrl-1 = <&sd0_sdr25>;
+			pinctrl-2 = <&sd0_sdr25>;
+			pinctrl-3 = <&sd0_sdr50>;
+			pinctrl-4 = <&sd0_sdr104>;
+			pinctrl-5 = <&sd0_ddr50>;
+			clk-phase-legacy = <0 90>;
+			clk-phase-sd-hs = <315 90>;
+			clk-phase-uhs-sdr12 = <180 90>;
+			clk-phase-uhs-sdr25 = <0 90>;
+			clk-phase-uhs-sdr50 = <90 45>;
+			clk-phase-uhs-sdr104 = <225 45>;
+			clk-phase-uhs-ddr50 = <135 45>;
+			vqmmc-supply = <&sd0_io>;
 			status = "disabled";
 		};
 
@@ -330,6 +707,40 @@
 			status = "disabled";
 		};
 
+		tde: blitter@f8c10000 {
+			compatible = "goke,gk6323v100c-tde";
+			reg = <0 0xf8c10000 0 0x10000>;
+			interrupts = <GIC_SPI 91 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&goke_crg GK6323_CLK_TDE_SMMU>,
+				 <&goke_crg GK6323_CLK_TDE_CORE>;
+			clock-names = "smmu", "core";
+			resets = <&goke_crg 0x94 4>, <&goke_crg 0x330 4>;
+			reset-names = "core", "smmu";
+			goke,crg = <&goke_crg>;
+			status = "disabled";
+		};
+
+		udc: usb@f98c0000 {
+			compatible = "goke,gk6323v100c-dwc2";
+			reg = <0 0xf98c0000 0 0x40000>;
+			interrupts = <GIC_SPI 68 IRQ_TYPE_LEVEL_HIGH>;
+			phys = <&usb2_phy>;
+			phy-names = "usb2-phy";
+			dr_mode = "peripheral";
+			status = "disabled";
+		};
+
+		fmc: spi@f9950000 {
+			compatible = "goke,gk6323v100c-fmc";
+			reg = <0 0xf9950000 0 0x100>, <0 0xfe200000 0 0x2176>;
+			reg-names = "control", "memory";
+			interrupts = <GIC_SPI 54 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&goke_crg GK6323_CLK_FMC>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
 		vdec: video-decoder@f8c30000 {
 			compatible = "goke,gk6323v100c-vdec";
 			reg = <0 0xf8c30000 0 0x1000>,
@@ -337,8 +748,9 @@
 			      <0 0xf8c3d000 0 0x1000>;
 			reg-names = "engine", "wrapper", "smmu";
 			interrupts = <GIC_SPI 137 IRQ_TYPE_LEVEL_HIGH>,
-				     <GIC_SPI 149 IRQ_TYPE_LEVEL_HIGH>;
-			interrupt-names = "pxp", "smmu";
+				     <GIC_SPI 149 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 95 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "pxp", "smmu", "mdma";
 			goke,crg = <&goke_crg>;
 			status = "disabled";
 		};
@@ -400,8 +812,12 @@
 			clocks = <&goke_crg GK6323_CLK_VO_BUS>,
 				 <&goke_crg GK6323_CLK_VO_HD>,
 				 <&goke_crg GK6323_CLK_VDP_CFG>,
-				 <&goke_crg GK6323_CLK_VDP_CORE>;
-			clock-names = "bus", "hd", "config", "core";
+				 <&goke_crg GK6323_CLK_VDP_CORE>,
+				 <&goke_crg GK6323_CLK_SDATE>,
+				 <&goke_crg GK6323_CLK_VDAC_REF>,
+				 <&goke_crg GK6323_CLK_VDAC>;
+			clock-names = "bus", "hd", "config", "core", "sdate",
+				      "vdac-ref", "vdac";
 			resets = <&goke_crg 0xd8 29>;
 			reset-names = "vdp";
 			status = "disabled";
@@ -415,6 +831,11 @@
 					vdp_out: endpoint {
 						remote-endpoint = <&hdmi_in>;
 					};
+				};
+
+				port@1 {
+					reg = <1>;
+					cvbs_out: endpoint {};
 				};
 			};
 		};
@@ -436,6 +857,9 @@
 			#sound-dai-cells = <0>;
 			reg = <0 0xf8ce0000 0 0x10000>, <0 0xf8d30000 0 0x1000>;
 			reg-names = "core", "phy";
+			interrupts = <GIC_SPI 88 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 147 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "aon", "cec";
 			clocks = <&goke_crg GK6323_CLK_HDMI_SSC>,
 				 <&goke_crg GK6323_CLK_HDMI_BYPASS>,
 				 <&goke_crg GK6323_CLK_HDMI_OSC>,
@@ -488,6 +912,34 @@
 			mali-supply = <&gpu_supply>;
 			operating-points-v2 = <&gpu_opp_table>;
 			#cooling-cells = <2>;
+			status = "disabled";
+		};
+
+		multicipher: crypto@f9a00000 {
+			compatible = "goke,gk6323v100c-multicipher";
+			reg = <0 0xf9a00000 0 0x4000>;
+			interrupts = <GIC_SPI 75 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&goke_crg GK6323_CLK_MULTICIPHER>;
+			resets = <&goke_crg 0x3c0 4>;
+			status = "disabled";
+		};
+
+		dmx: demux@f9c00000 {
+			compatible = "goke,gk6323v100c-demux";
+			reg = <0 0xf9c00000 0 0x10000>;
+			interrupts = <GIC_SPI 82 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&goke_crg GK6323_CLK_DMX_BUS>,
+				 <&goke_crg GK6323_CLK_DMX_CORE>,
+				 <&goke_crg GK6323_CLK_DMX_REF>,
+				 <&goke_crg GK6323_CLK_TSI0>,
+				 <&goke_crg GK6323_CLK_TSI1>,
+				 <&goke_crg GK6323_CLK_TSI2>,
+				 <&goke_crg GK6323_CLK_TSI3>;
+			clock-names = "bus", "core", "ref", "tsi0", "tsi1", "tsi2", "tsi3";
+			resets = <&goke_crg 0xfc 24>;
+			reset-names = "demux";
+			#address-cells = <1>;
+			#size-cells = <0>;
 			status = "disabled";
 		};
 

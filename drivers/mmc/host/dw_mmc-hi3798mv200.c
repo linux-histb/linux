@@ -14,6 +14,7 @@
 #include <linux/of_address.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
 
@@ -634,6 +635,38 @@ static const struct dw_mci_drv_data gk6323_sd_data = {
 	.execute_tuning = dw_mci_hi3798mv200_execute_tuning_mix_mode,
 };
 
+static int gk6323_emmc_suspend(struct device *dev)
+{
+	struct dw_mci *host = dev_get_drvdata(dev);
+
+	/* Only the eMMC host uses this suspend and retuning sequence. */
+	if (host->drv_data != &gk6323_emmc_data)
+		return 0;
+
+	/* The core allows missing clocks at probe, but resume needs both. */
+	if (IS_ERR(host->biu_clk) || IS_ERR(host->ciu_clk))
+		return -ENODEV;
+
+	return dw_mci_runtime_suspend(dev);
+}
+
+static int gk6323_emmc_resume(struct device *dev)
+{
+	struct dw_mci *host = dev_get_drvdata(dev);
+	int ret;
+
+	if (host->drv_data != &gk6323_emmc_data)
+		return 0;
+
+	ret = dw_mci_runtime_resume(dev);
+	if (!ret)
+		mmc_retune_needed(host->slot->mmc);
+
+	return ret;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(gk6323_emmc_pm_ops, gk6323_emmc_suspend, gk6323_emmc_resume);
+
 static int dw_mci_hi3798mv200_probe(struct platform_device *pdev)
 {
 	if (device_get_match_data(&pdev->dev) == &gk6323_sd_variant)
@@ -659,6 +692,7 @@ static struct platform_driver dw_mci_hi3798mv200_driver = {
 	.driver = {
 		.name = "dwmmc_hi3798mv200",
 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
+		.pm = pm_sleep_ptr(&gk6323_emmc_pm_ops),
 		.of_match_table = dw_mci_hi3798mv200_match,
 	},
 };

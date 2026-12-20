@@ -480,6 +480,16 @@ config SPI_NXP_FLEXSPI
 	  This controller does not support generic SPI messages and only
 	  supports the high-level SPI memory interface.
 
+config SPI_GK6323_FMC
+	tristate "Goke GK6323V100C FMC100 serial flash controller"
+	depends on (ARCH_GOKE || COMPILE_TEST) && OF && HAS_IOMEM
+	depends on SPI_MEM
+	help
+	  Enable the FMC100 command engine for single-bit SPI NOR and
+	  SPI NAND flash. Transfers use the controller data window.
+	  For NAND, use chips with on-die error correction.
+	  To build a module, choose M here.
+
 config SPI_GPIO
 	tristate "GPIO-based bitbanging SPI Master"
 	depends on GPIOLIB || COMPILE_TEST

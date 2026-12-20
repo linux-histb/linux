@@ -10645,6 +10645,7 @@ F:	drivers/media/platform/hisilicon/gk-tde*
 F:	drivers/media/platform/hisilicon/gk-vdec/
 F:	drivers/media/rc/keymaps/rc-cm311.c
 F:	drivers/mmc/core/pwrseq-gk6323.c
+F:	drivers/spi/spi-gk6323-fmc.c
 F:	include/dt-bindings/pinctrl/goke-gk6323v100c.h
 
 GOODIX TOUCHSCREEN

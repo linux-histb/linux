@@ -23,6 +23,8 @@ config DRM_HISI_HISTB_HDMI
 	  provides 2/6/8-channel LPCM and IEC61937/HBR audio through hdmi-codec
 	  when ASoC is enabled, subject to sink capabilities. Board sound links
 	  connect the AIAO CPU DAI to the transmitter's sound DAI.
+	  With a CEC interrupt, the hisiv100 bridge also exposes a CEC
+	  adapter and optional remote control input via the RC framework.
 	  CV200 also supports HDR10/HLG signaling for ten-bit BT.2020 RGB
 	  scanout, and HDCP with the optional cipher/MCU resources and licensed
 	  board firmware/key packages. These are not MV310 capabilities.

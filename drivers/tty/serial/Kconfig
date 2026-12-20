@@ -683,7 +683,8 @@ config SERIAL_RSCI
 	  Say Y if you want to be able to use the RZ/T2H SCI serial port.
 config SERIAL_HI3798CV200_SCI
 	tristate "HiSilicon Hi3798CV200 smart card interface"
-	depends on ARCH_HIX5HD2 || ARCH_HISI || COMPILE_TEST
+	depends on ARCH_HIX5HD2 || ARCH_HISI || ARCH_GOKE || COMPILE_TEST
+	select BITREVERSE
 	select SERIAL_CORE
 	help
 	  This driver supports the ISO/IEC 7816 smart card interface found in

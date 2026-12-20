@@ -10640,6 +10640,7 @@ F:	Documentation/devicetree/bindings/phy/goke,gk6323v100c-usb2-phy.yaml
 F:	Documentation/devicetree/bindings/spi/goke,gk6323v100c-fmc.yaml
 F:	arch/arm64/boot/dts/goke/
 F:	drivers/gpu/drm/bridge/hisilicon/histb-hdmi-hdr.h
+F:	drivers/media/platform/hisilicon/gk-tde*
 F:	drivers/media/platform/hisilicon/gk-vdec/
 F:	include/dt-bindings/pinctrl/goke-gk6323v100c.h
 

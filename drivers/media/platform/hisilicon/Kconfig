@@ -165,3 +165,18 @@ config DVB_HISTB_DMX
 
 	  To compile this driver as a module, choose M here. The module will be
 	  called histb-dmx.
+
+config VIDEO_GK6323_TDE
+	tristate "Goke GK6323V100C two-dimensional graphics engine"
+	depends on V4L_MEM2MEM_DRIVERS && HAS_DMA && OF
+	depends on ARCH_GOKE || COMPILE_TEST
+	select MFD_SYSCON
+	select V4L2_MEM2MEM_DEV
+	select VIDEOBUF2_DMA_CONTIG
+	help
+	  The graphics engine copies, scales and composites RGB images
+	  and can convert the result to limited-range Rec.709 YCbCr.
+	  Jobs are submitted using a V4L2 memory-to-memory video device.
+
+	  To compile this driver as a module, choose M here. The module
+	  will be called gk-tde.

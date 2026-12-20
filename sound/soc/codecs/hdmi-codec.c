@@ -1167,6 +1167,27 @@ static const struct snd_soc_dai_ops hdmi_codec_spdif_dai_ops = {
 	.pcm_new	= hdmi_codec_pcm_new,
 };
 
+/**
+ * hdmi_codec_get_iec958() - snapshot defaults for an upstream S/PDIF encoder
+ * @dai: codec DAI on the playback link
+ * @iec: destination for the channel status
+ *
+ * Return: 0 on success or -ENODEV for a different codec or transport.
+ */
+int hdmi_codec_get_iec958(struct snd_soc_dai *dai, struct snd_aes_iec958 *iec)
+{
+	struct hdmi_codec_priv *hcp;
+
+	if (dai->driver->ops != &hdmi_codec_spdif_dai_ops)
+		return -ENODEV;
+
+	hcp = snd_soc_dai_get_drvdata(dai);
+	guard(mutex)(&hcp->lock);
+	memcpy(iec->status, hcp->iec_status, sizeof(hcp->iec_status));
+	return 0;
+}
+EXPORT_SYMBOL_GPL(hdmi_codec_get_iec958);
+
 static const struct snd_soc_dai_driver hdmi_i2s_dai = {
 	.name = "i2s-hifi",
 	.id = DAI_ID_I2S,
@@ -1313,6 +1334,8 @@ static int hdmi_codec_probe(struct platform_device *pdev)
 
 	if (hcd->spdif) {
 		daidrv[i] = hdmi_spdif_dai;
+		if (hcd->spdif_playback_formats)
+			daidrv[i].playback.formats = hcd->spdif_playback_formats;
 		if (hcd->no_spdif_playback)
 			memset(&daidrv[i].playback, 0,
 			       sizeof(daidrv[i].playback));

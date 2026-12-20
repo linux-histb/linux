@@ -265,6 +265,7 @@ static int histb_audio_register(struct device *dev, struct histb_hdmi_audio *aud
 		.i2s = !audio->spdif,
 		.no_i2s_capture = 1,
 		.spdif = audio->spdif,
+		.spdif_playback_formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S32_LE,
 		.no_spdif_capture = 1,
 		.no_capture_mute = 1,
 		.max_i2s_channels = audio->extended ? 8 : 2,

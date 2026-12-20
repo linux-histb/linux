@@ -10,10 +10,18 @@ maintainers:
 
 allOf:
   - $ref: /schemas/i2c/i2c-controller.yaml#
+  - if:
+      properties:
+        compatible:
+          const: goke,gk6323v100c-i2c
+    then:
+      required:
+        - resets
 
 properties:
   compatible:
     oneOf:
+      - const: goke,gk6323v100c-i2c
       - const: hisilicon,hix5hd2-i2c
       - items:
           - const: hisilicon,hi3798cv200-i2c

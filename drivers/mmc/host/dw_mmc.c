@@ -231,7 +231,7 @@ static void dw_mci_wait_while_busy(struct dw_mci *host, u32 cmd_flags)
 	}
 }
 
-static void mci_send_cmd(struct dw_mci_slot *slot, u32 cmd, u32 arg)
+static int mci_send_cmd(struct dw_mci_slot *slot, u32 cmd, u32 arg)
 {
 	struct dw_mci *host = slot->host;
 	unsigned int cmd_status = 0;
@@ -248,7 +248,10 @@ static void mci_send_cmd(struct dw_mci_slot *slot, u32 cmd, u32 arg)
 		dev_err(&slot->mmc->class_dev,
 			"Timeout sending command (cmd %#x arg %#x status %#x)\n",
 			cmd, arg, cmd_status);
+		return -ETIMEDOUT;
 	}
+
+	return 0;
 }
 
 static u32 dw_mci_prepare_command(struct mmc_host *mmc, struct mmc_command *cmd)
@@ -1039,6 +1042,9 @@ static void dw_mci_ctrl_thld(struct dw_mci *host, struct mmc_data *data)
 	 * CDTHRCTL doesn't exist prior to 240A (in fact that register offset is
 	 * in the FIFO region, so we really shouldn't access it).
 	 */
+	if (host->drv_data && host->drv_data->fixed_threshold)
+		return;
+
 	if (host->verid < DW_MMC_240A ||
 		(host->verid < DW_MMC_280A && data->flags & MMC_DATA_WRITE))
 		return;
@@ -1459,12 +1465,36 @@ static void dw_mci_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 		slot->ctype = SDMMC_CTYPE_1BIT;
 	}
 
+	/* Timing may change without a new card frequency. Latch a fresh
+	 * divider after updating the source, including at the same rate.
+	 */
+	if (drv_data && drv_data->set_clock && ios->clock &&
+	    ios->power_mode == MMC_POWER_ON) {
+		struct dw_mci *host = slot->host;
+
+		host->current_speed = 0;
+		mmc->actual_clock = 0;
+		mci_writel(host, CLKENA, 0);
+		ret = mci_send_cmd(slot, SDMMC_CMD_UPD_CLK | SDMMC_CMD_PRV_DAT_WAIT, 0);
+		if (!ret)
+			ret = drv_data->set_clock(host, ios);
+		if (ret) {
+			unsigned long rate = clk_get_rate(host->ciu_clk);
+
+			dev_err(host->dev, "clock setup failed: %d, restoring card clock\n", ret);
+			if (rate)
+				host->bus_hz = rate;
+			/* Force a fresh divider and CLKENA update below. */
+		}
+	}
+
 	regs = mci_readl(slot->host, UHS_REG);
 
 	/* DDR mode set */
 	if (ios->timing == MMC_TIMING_MMC_DDR52 ||
 	    ios->timing == MMC_TIMING_UHS_DDR50 ||
-	    ios->timing == MMC_TIMING_MMC_HS400)
+	    (ios->timing == MMC_TIMING_MMC_HS400 &&
+	     !(drv_data && drv_data->hs400_no_ddr)))
 		regs |= ((0x1 << slot->id) << 16);
 	else
 		regs &= ~((0x1 << slot->id) << 16);

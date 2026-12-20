@@ -6,6 +6,7 @@
  * Copyright (c) 2018 HiSilicon Technologies Co., Ltd.
  */
 
+#include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/mfd/syscon.h>
 #include <linux/mmc/host.h>
@@ -304,8 +305,236 @@ static const struct of_device_id dw_mci_hi3798mv200_match[] = {
 	{},
 };
 
+#define GK6323_CRG40		0xa0
+#define GK6323_DLL_DDR		GENMASK(3, 2)
+#define GK6323_DLL_ELEMENT	GENMASK(15, 8)
+#define GK6323_DLL_TAPS		GENMASK(7, 0)
+#define GK6323_PAD_MODE		GENMASK(1, 0)
+#define GK6323_PAD_CONFIG	GENMASK(8, 4)
+#define GK6323_PAD_CLK		0x30
+
+struct gk6323_emmc {
+	struct clk *sample;
+	struct clk *drive;
+	struct regmap *crg;
+	void __iomem *pads;
+	u32 dll;
+	u32 boot_phase;
+	u32 boot_element;
+	bool hs400;
+};
+
+static const u8 gk6323_pads[] = {
+	0x10, 0x14, 0x18, 0x1c, 0x20, 0x24, 0x28, 0x2c, GK6323_PAD_CLK, 0x38,
+};
+
+static void gk6323_use_high_speed(struct mmc_host *mmc, const char *reason)
+{
+	dev_warn(mmc_dev(mmc), "%s, falling back to 50 MHz high-speed SDR\n", reason);
+	mmc->caps2 &= ~(MMC_CAP2_HS400_ES | MMC_CAP2_HS400 | MMC_CAP2_HS200);
+	mmc->caps &= ~MMC_CAP_DDR;
+	mmc->caps |= MMC_CAP_MMC_HIGHSPEED;
+	mmc->f_max = min(mmc->f_max, 50000000U);
+}
+
+static int gk6323_emmc_init(struct dw_mci *host)
+{
+	struct device *dev = host->dev;
+	struct platform_device *pdev = to_platform_device(dev);
+	struct device_node *np = dev->of_node;
+	struct gk6323_emmc *priv;
+	struct regmap *sys;
+	struct resource *res;
+	u32 crg, dll, taps, offset, voltage, element;
+	int i;
+
+	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
+	if (!priv)
+		return -ENOMEM;
+
+	priv->pads = devm_platform_get_and_ioremap_resource(pdev, 1, &res);
+	if (IS_ERR(priv->pads))
+		return PTR_ERR(priv->pads);
+	if (resource_size(res) < 0x40)
+		return -EINVAL;
+	priv->sample = devm_clk_get_enabled(dev, "ciu-sample");
+	if (IS_ERR(priv->sample))
+		return dev_err_probe(dev, PTR_ERR(priv->sample), "no sample clock\n");
+	priv->drive = devm_clk_get_enabled(dev, "ciu-drive");
+	if (IS_ERR(priv->drive))
+		return dev_err_probe(dev, PTR_ERR(priv->drive), "no drive clock\n");
+	priv->crg = syscon_regmap_lookup_by_phandle_args(np, "hisilicon,sap-dll-reg",
+							 1, &priv->dll);
+	if (IS_ERR(priv->crg))
+		return PTR_ERR(priv->crg);
+	sys = syscon_regmap_lookup_by_phandle_args(np, "hisilicon,io-voltage-reg",
+						   1, &offset);
+	if (IS_ERR(sys))
+		return PTR_ERR(sys);
+
+	host->priv = priv;
+	priv->hs400 = device_property_read_bool(dev, "mmc-hs400-1_8v");
+	if (!priv->hs400 && !device_property_read_bool(dev, "mmc-hs200-1_8v"))
+		return 0;
+
+	/* Leave boot_element zero until the complete handoff is valid.
+	 * The slot and its DT capabilities are not available until power-on.
+	 */
+	for (i = 0; i < ARRAY_SIZE(gk6323_pads); i++) {
+		u32 val = readl(priv->pads + gk6323_pads[i]);
+
+		if (FIELD_GET(GK6323_PAD_MODE, val) != 2)
+			return 0;
+	}
+
+	if (regmap_read(sys, offset, &voltage) || !(voltage & BIT(0)) ||
+	    regmap_read(priv->crg, GK6323_CRG40, &crg) ||
+	    regmap_read(priv->crg, priv->dll, &dll) ||
+	    regmap_read(priv->crg, priv->dll + 4, &taps))
+		return 0;
+
+	element = FIELD_GET(GK6323_DLL_ELEMENT, dll);
+	taps = FIELD_GET(GK6323_DLL_TAPS, taps) / 8;
+	if ((crg & (BIT(19) | GENMASK(18, 16) | GENMASK(10, 8))) != BIT(17) ||
+	    !(dll & SAP_DLL_CTRL_DLLMODE) || !element || element >= taps)
+		return 0;
+
+	priv->boot_phase = FIELD_GET(GENMASK(14, 12), crg) * 45;
+	priv->boot_element = element;
+	return 0;
+}
+
+static void gk6323_set_pads(struct gk6323_emmc *priv, unsigned int timing)
+{
+	int i;
+
+	/* Keep the mux, pulls and all unrelated pads as set by firmware. */
+	for (i = 0; i < ARRAY_SIZE(gk6323_pads); i++) {
+		u8 off = gk6323_pads[i];
+		u32 val = readl(priv->pads + off);
+		u32 config = 0x1d0;
+
+		if (timing == MMC_TIMING_MMC_HS400)
+			config = 0xa0;
+		else if (timing == MMC_TIMING_MMC_HS200)
+			config = off == GK6323_PAD_CLK ? 0x30 : 0x1b0;
+		writel((val & ~GK6323_PAD_CONFIG) | config, priv->pads + off);
+	}
+}
+
+static int gk6323_set_clock(struct dw_mci *host, struct mmc_ios *ios)
+{
+	struct gk6323_emmc *priv = host->priv;
+	struct mmc_host *mmc = host->slot->mmc;
+	unsigned int timing = ios->timing;
+	unsigned int sample = 315, drive = 135;
+	u32 mask = GK6323_DLL_DDR, value = 0;
+	unsigned long rate;
+	int ret;
+
+	if (!priv->boot_element && (mmc->caps2 & (MMC_CAP2_HS200 | MMC_CAP2_HS400)))
+		gk6323_use_high_speed(mmc, "invalid eMMC boot calibration");
+
+	/* Tune at the final data rate and pad strength, as in prepare_hs400. */
+	if (timing == MMC_TIMING_MMC_HS200 && priv->hs400)
+		timing = MMC_TIMING_MMC_HS400;
+
+	switch (timing) {
+	case MMC_TIMING_LEGACY:
+		rate = 25000000;
+		break;
+	case MMC_TIMING_MMC_HS:
+		rate = 50000000;
+		break;
+	case MMC_TIMING_MMC_DDR52:
+		/* The core returns through DDR52 when retuning HS400. */
+		rate = 50000000;
+		drive = 90;
+		sample = priv->boot_phase;
+		value = FIELD_PREP(GK6323_DLL_DDR, 1);
+		break;
+	case MMC_TIMING_MMC_HS200:
+	case MMC_TIMING_MMC_HS400:
+		rate = timing == MMC_TIMING_MMC_HS400 ? 100000000 : 200000000;
+		drive = 90;
+		sample = priv->boot_phase;
+		mask |= GK6323_DLL_ELEMENT;
+		value = FIELD_PREP(GK6323_DLL_ELEMENT, priv->boot_element);
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	gk6323_set_pads(priv, timing);
+	ret = regmap_update_bits(priv->crg, priv->dll, mask, value);
+	if (ret)
+		return ret;
+	ret = clk_set_rate(host->ciu_clk, rate);
+	if (ret)
+		return ret;
+	host->bus_hz = clk_get_rate(host->ciu_clk);
+	if (host->bus_hz != rate)
+		return -ERANGE;
+	ret = clk_set_phase(priv->drive, drive);
+	if (ret)
+		return ret;
+	ret = clk_set_phase(priv->sample, sample);
+	if (ret)
+		return ret;
+
+	value = mci_readl(host, ENABLE_SHIFT) & ~SDMMC_ENABLE_PHASE;
+	if (ios->timing == MMC_TIMING_MMC_DDR52)
+		value |= SDMMC_ENABLE_PHASE;
+	mci_writel(host, ENABLE_SHIFT, value);
+	value = mci_readl(host, DDR_REG) & ~SDMMC_DDR_HS400;
+	if (ios->timing == MMC_TIMING_MMC_HS400)
+		value |= SDMMC_DDR_HS400;
+	mci_writel(host, DDR_REG, value);
+	mci_writel(host, CDTHRCTL, SDMMC_SET_THLD(512, SDMMC_CARD_RD_THR_EN |
+						  SDMMC_CARD_WR_THR_EN));
+	mci_writel(host, GPIO, mci_readl(host, GPIO) | SDMMC_GPIO_DTO_FIX_ENABLE);
+	return 0;
+}
+
+static int gk6323_switch_voltage(struct mmc_host *mmc, struct mmc_ios *ios)
+{
+	/* SYSCTRL reports the board voltage. There is no SD LDO on MMC0. */
+	return ios->signal_voltage == MMC_SIGNAL_VOLTAGE_180 ? 0 : -EINVAL;
+}
+
+static int gk6323_execute_tuning(struct dw_mci_slot *slot, u32 opcode)
+{
+	int i, ret;
+
+	/* Never accept an inherited tap without checking the tuning pattern. */
+	for (i = 0; i < 3; i++) {
+		ret = mmc_send_tuning(slot->mmc, opcode, NULL);
+		if (ret) {
+			gk6323_use_high_speed(slot->mmc, "CMD21 validation failed");
+			return -EAGAIN;
+		}
+	}
+
+	return 0;
+}
+
+static const struct dw_mci_drv_data gk6323_emmc_data = {
+	.common_caps = MMC_CAP_CMD23,
+	.init = gk6323_emmc_init,
+	.set_clock = gk6323_set_clock,
+	.switch_voltage = gk6323_switch_voltage,
+	.execute_tuning = gk6323_execute_tuning,
+	.fixed_threshold = true,
+	.hs400_no_ddr = true,
+};
+
 static int dw_mci_hi3798mv200_probe(struct platform_device *pdev)
 {
+	/* Old one-resource DTs and the SDIO port retain the inherited CIU. */
+	if (device_get_match_data(&pdev->dev) == &gk6323_variant &&
+	    platform_get_resource(pdev, IORESOURCE_MEM, 1))
+		return dw_mci_pltfm_register(pdev, &gk6323_emmc_data);
+
 	return dw_mci_pltfm_register(pdev, &hi3798mv200_data);
 }
 

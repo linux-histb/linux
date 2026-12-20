@@ -89,6 +89,15 @@ static void histb_rng_v200_init(void __iomem *base, unsigned int depth)
 	writel_relaxed(2 | RNG_V200_DRBG_ENABLE, base + RNG_CTRL);
 }
 
+static void histb_rng_gk6323_init(void __iomem *base, unsigned int depth)
+{
+	u32 ctrl = readl_relaxed(base + RNG_CTRL);
+
+	/* Leave bit 2 and the upper halfword as configured by firmware. */
+	ctrl &= BIT(2) | GENMASK(31, 16);
+	writel_relaxed(ctrl | 2 | RNG_V200_DRBG_ENABLE, base + RNG_CTRL);
+}
+
 static int histb_rng_read(struct hwrng *rng, void *data, size_t max, bool wait)
 {
 	struct histb_rng_priv *priv = container_of(rng, typeof(*priv), rng);
@@ -193,6 +202,12 @@ static const struct histb_rng_data histb_rng_v200_data = {
 	.alarm_mask = RNG_V200_ALARMS,
 };
 
+static const struct histb_rng_data histb_rng_gk6323_data = {
+	.init = histb_rng_gk6323_init,
+	.data_count_mask = RNG_V200_DATA_COUNT,
+	.alarm_mask = RNG_V200_ALARMS,
+};
+
 static int histb_rng_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -235,6 +250,7 @@ static int histb_rng_probe(struct platform_device *pdev)
 }
 
 static const struct of_device_id histb_rng_of_match[] = {
+	{ .compatible = "goke,gk6323v100c-rng", .data = &histb_rng_gk6323_data },
 	{ .compatible = "hisilicon,histb-rng", .data = &histb_rng_v100_data },
 	{ .compatible = "hisilicon,hi3798cv200-rng", .data = &histb_rng_v200_data },
 	{ }

@@ -19,6 +19,9 @@ description:
   the pixel clock divider reset owned by the clock provider.
   CV200 routes G0, G1 and physical G3 through GP0, and V0/V1 through VP0.
   The final mixer orders these two groups; an independent VP1 is not used.
+  On GK6323 an optional composite-video-connector on port 1 selects the
+  integrated SD encoder and DAC 0. The HDMI and composite outputs share
+  the DHD0 timing generator and cannot drive independent modes.
 
 properties:
   compatible:
@@ -40,9 +43,9 @@ properties:
       - description: Video output high-definition clock
       - description: Display processor configuration clock
       - description: Display processor high-definition core clock
-      - description: Primary video plane clock
-      - description: Primary graphics plane clock
-      - description: Video output pixel bypass clock feeding the HDMI interface
+      - description: Primary video plane clock or GK6323 SD encoder clock
+      - description: Primary graphics plane clock or GK6323 DAC reference
+      - description: HDMI pixel bypass clock or GK6323 video DAC channel 0
       - description: Second HD graphics fetch clock (physical G1)
       - description: Third HD graphics fetch clock (physical G3)
       - description: Secondary video fetch clock (V1)
@@ -53,9 +56,9 @@ properties:
       - const: hd
       - const: config
       - const: core
-      - const: video
-      - const: graphics
-      - const: bp
+      - enum: [video, sdate]
+      - enum: [graphics, vdac-ref]
+      - enum: [bp, vdac]
       - const: graphics1
       - const: graphics3
       - const: video1
@@ -75,7 +78,7 @@ properties:
 
       port@1:
         $ref: /schemas/graph.yaml#/properties/port
-        description: Secondary display output
+        description: Secondary display output, composite video on GK6323
 
     required:
       - port@0
@@ -96,9 +99,7 @@ allOf:
   - if:
       properties:
         compatible:
-          enum:
-            - hisilicon,hi3798mv310-vdp
-            - goke,gk6323v100c-vdp
+          const: hisilicon,hi3798mv310-vdp
     then:
       properties:
         clocks:
@@ -108,12 +109,61 @@ allOf:
         ports:
           properties:
             port@1: false
-    else:
+  - if:
+      properties:
+        compatible:
+          const: hisilicon,hi3798cv200-vdp
+    then:
       properties:
         clocks:
           minItems: 10
         clock-names:
-          minItems: 10
+          items:
+            - const: bus
+            - const: hd
+            - const: config
+            - const: core
+            - const: video
+            - const: graphics
+            - const: bp
+            - const: graphics1
+            - const: graphics3
+            - const: video1
+
+  - if:
+      properties:
+        compatible:
+          const: goke,gk6323v100c-vdp
+    then:
+      properties:
+        clocks:
+          maxItems: 7
+        clock-names:
+          minItems: 4
+          items:
+            - const: bus
+            - const: hd
+            - const: config
+            - const: core
+            - const: sdate
+            - const: vdac-ref
+            - const: vdac
+      if:
+        properties:
+          ports:
+            required: [port@1]
+      then:
+        properties:
+          clocks:
+            minItems: 7
+          clock-names:
+            minItems: 7
+      else:
+        properties:
+          clocks:
+            maxItems: 4
+          clock-names:
+            maxItems: 4
 
 additionalProperties: false
 

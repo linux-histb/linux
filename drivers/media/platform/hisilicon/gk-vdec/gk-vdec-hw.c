@@ -113,6 +113,8 @@ static irqreturn_t gk_vdec_smmu_irq(int irq, void *data)
 
 	spin_lock_irqsave(&vdec->irq_lock, flags);
 	vdec->irq_mmu_fault |= fault;
+	if (vdec->mdma_tag)
+		complete(&vdec->mdma_done);
 	writel(GK_MMU_FAULTS, vdec->mmu + GK_MMU_CLEAR);
 	readl(vdec->mmu + GK_MMU_STATUS);
 	if (vdec->irq_active) {
@@ -177,6 +179,95 @@ static void gk_vdec_program_smmu(struct gk_vdec_dev *vdec)
 	writel(GK_MMU_FAULTS, vdec->mmu + GK_MMU_CLEAR);
 	writel(0, vdec->mmu + GK_MMU_MASK);
 	writel(GK_MMU_TRANSLATE, vdec->mmu + GK_MMU_CTRL);
+}
+
+/* MDMA0 shares the VDH wrapper clock, SMMU and submission lock. */
+#define GK_MDMA_START		0x600
+#define GK_MDMA_MSG		0x604
+#define GK_MDMA_CFG		0x608
+#define GK_MDMA_TAG		0x60c
+#define GK_MDMA_CANCEL		0x610
+#define GK_MDMA_MASK		0x614
+#define GK_MDMA_CLEAR		0x618
+#define GK_MDMA_STATUS		0x61c
+#define GK_MDMA_DONE		BIT(0)
+#define GK_MDMA_CANCEL_ACK	BIT(16)
+
+static irqreturn_t gk_vdec_mdma_irq(int irq, void *data)
+{
+	struct gk_vdec_dev *vdec = data;
+	void __iomem *wrap = vdec->wrap;
+	unsigned long flags;
+	u16 tag;
+
+	if (!(readl(wrap + GK_MDMA_STATUS) & GK_MDMA_DONE))
+		return IRQ_NONE;
+
+	spin_lock_irqsave(&vdec->irq_lock, flags);
+	tag = readl(wrap + GK_MDMA_TAG);
+	writel(GK_MDMA_DONE, wrap + GK_MDMA_CLEAR);
+	readl(wrap + GK_MDMA_STATUS);
+	if (vdec->mdma_tag && tag == vdec->mdma_tag)
+		complete(&vdec->mdma_done);
+	spin_unlock_irqrestore(&vdec->irq_lock, flags);
+	return IRQ_HANDLED;
+}
+
+int gk_vdec_hw_mdma(struct gk_vdec_dev *vdec, dma_addr_t msg)
+{
+	void __iomem *wrap = vdec->wrap;
+	unsigned long flags, rem;
+	u32 status;
+	u16 tag;
+	int ret;
+
+	if (vdec->mdma_irq <= 0)
+		return -EOPNOTSUPP;
+	if (!IS_ALIGNED(msg, 16) || !gk_vdec_dma_ok(msg, GK_VDEC_DOWN_SIZE))
+		return -EINVAL;
+
+	mutex_lock(&vdec->hw_lock);
+	ret = gk_vdec_open_clock(vdec);
+	if (ret)
+		goto unlock;
+	gk_vdec_program_smmu(vdec);
+	tag = ++vdec->job_seq;
+	if (!tag)
+		tag = ++vdec->job_seq;
+
+	writel(GK_MDMA_DONE, wrap + GK_MDMA_MASK);
+	writel(GK_MDMA_DONE, wrap + GK_MDMA_CLEAR);
+	synchronize_irq(vdec->mdma_irq);
+	spin_lock_irqsave(&vdec->irq_lock, flags);
+	reinit_completion(&vdec->mdma_done);
+	vdec->mdma_tag = tag;
+	vdec->irq_mmu_fault = 0;
+	spin_unlock_irqrestore(&vdec->irq_lock, flags);
+
+	writel(lower_32_bits(msg) >> 4, wrap + GK_MDMA_MSG);
+	writel(1, wrap + GK_MDMA_CFG);
+	writel(tag, wrap + GK_MDMA_TAG);
+	writel(0, wrap + GK_MDMA_MASK);
+	writel(0, wrap + GK_MDMA_START);
+	writel(1, wrap + GK_MDMA_START);
+
+	rem = wait_for_completion_timeout(&vdec->mdma_done, msecs_to_jiffies(GK_HW_TIMEOUT_MS));
+	writel(GK_MDMA_DONE, wrap + GK_MDMA_MASK);
+	spin_lock_irqsave(&vdec->irq_lock, flags);
+	vdec->mdma_tag = 0;
+	status = vdec->irq_mmu_fault | (readl(vdec->mmu + GK_MMU_STATUS) & GK_MMU_FAULTS);
+	spin_unlock_irqrestore(&vdec->irq_lock, flags);
+	if (!rem || status) {
+		writel(1, wrap + GK_MDMA_CANCEL);
+		if (readl_poll_timeout(wrap + GK_MDMA_STATUS, status, status & GK_MDMA_CANCEL_ACK,
+				       30, 300000))
+			gk_vdec_hw_reset(vdec);
+		ret = rem ? -EIO : -ETIMEDOUT;
+	}
+	writel(GK_MDMA_DONE, wrap + GK_MDMA_CLEAR);
+unlock:
+	mutex_unlock(&vdec->hw_lock);
+	return ret;
 }
 
 static void gk_vdec_hw_cancel(struct gk_vdec_dev *vdec, u32 slot, u16 id)
@@ -377,6 +468,7 @@ int gk_vdec_hw_init(struct gk_vdec_dev *vdec, struct platform_device *pdev)
 	mutex_init(&vdec->hw_lock);
 	spin_lock_init(&vdec->irq_lock);
 	init_completion(&vdec->job_done);
+	init_completion(&vdec->mdma_done);
 
 	vdec->crg = syscon_regmap_lookup_by_phandle(dev->of_node, "goke,crg");
 	if (IS_ERR(vdec->crg))
@@ -412,6 +504,10 @@ int gk_vdec_hw_init(struct gk_vdec_dev *vdec, struct platform_device *pdev)
 		vdec->smmu_irq = platform_get_irq(pdev, 1);
 	if (vdec->smmu_irq < 0)
 		return vdec->smmu_irq;
+
+	vdec->mdma_irq = platform_get_irq_byname_optional(pdev, "mdma");
+	if (vdec->mdma_irq < 0 && vdec->mdma_irq != -ENXIO)
+		return vdec->mdma_irq;
 
 	/* Allocate 2 MiB flat 1:1 SMMU page table (0x00100000..0x7fffffff) */
 	ret = gk_vdec_dma_alloc(vdec, &vdec->smmu_pt, GK_VDEC_SMMU_PT_SIZE, false);
@@ -470,6 +566,15 @@ int gk_vdec_hw_init(struct gk_vdec_dev *vdec, struct platform_device *pdev)
 			       GK_VDEC_NAME "-smmu", vdec);
 	if (ret)
 		goto err_ext;
+
+	if (vdec->mdma_irq > 0) {
+		writel(GK_MDMA_DONE, vdec->wrap + GK_MDMA_MASK);
+		writel(GK_MDMA_DONE, vdec->wrap + GK_MDMA_CLEAR);
+		ret = devm_request_irq(dev, vdec->mdma_irq, gk_vdec_mdma_irq, 0,
+				       GK_VDEC_NAME "-mdma", vdec);
+		if (ret)
+			goto err_ext;
+	}
 
 	gk_vdec_program_smmu(vdec);
 	writel(0, vdec->core + GK_PXP_MASK);

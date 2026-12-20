@@ -511,6 +511,40 @@ static int gk_mpeg4_check_report(struct gk_vdec_ctx *ctx,
 	return -EIO;
 }
 
+/*
+ * MDMA accepts a picture message rather than byte ranges. Only the
+ * uncompressed, 8-bit tiled MPEG-4 layout is used here. Both surfaces
+ * belong to this decoder context and their pitches must match.
+ */
+static int gk_mpeg4_repeat(struct gk_vdec_ctx *ctx, struct gk_vdec_frame_buf *dst,
+			   struct gk_vdec_frame_buf *src)
+{
+	__le32 *msg = ctx->down_msg.cpu;
+	u32 size;
+
+	if (!src || !src->recon_valid || src == dst ||
+	    src->width != dst->width || src->height != dst->height ||
+	    src->pitch != dst->pitch || src->y_bytes != dst->y_bytes ||
+	    src->linear || dst->linear || src->ten_bit || dst->ten_bit)
+		return -EINVAL;
+
+	size = (src->width / 16 - 1) | ((src->height / 16 - 1) << 16);
+	memset(msg, 0, GK_VDEC_DOWN_SIZE);
+	msg[0] = cpu_to_le32(lower_32_bits(src->recon.dma) >> 4);
+	msg[1] = cpu_to_le32(lower_32_bits(src->recon.dma + src->y_bytes) >> 4);
+	msg[2] = cpu_to_le32(lower_32_bits(dst->recon.dma) >> 4);
+	msg[3] = cpu_to_le32(lower_32_bits(dst->recon.dma + dst->y_bytes) >> 4);
+	msg[4] = cpu_to_le32(src->pitch);
+	msg[6] = cpu_to_le32(size);
+	msg[7] = cpu_to_le32(BIT(29));
+	msg[11] = cpu_to_le32(dst->pitch);
+	msg[13] = cpu_to_le32(size);
+
+	gk_vdec_dma_sync_for_device(ctx->vdec, &src->recon);
+	gk_vdec_dma_sync_for_device(ctx->vdec, &dst->recon);
+	return gk_vdec_hw_mdma(ctx->vdec, ctx->down_msg.dma);
+}
+
 static int gk_mpeg4_parse_next(struct gk_vdec_ctx *ctx,
 				       struct gk_vdec_mpeg4 *mp)
 {
@@ -541,9 +575,15 @@ static int gk_mpeg4_parse_next(struct gk_vdec_ctx *ctx,
 			return -EINVAL;
 		mp->parser = parser;
 		mp->au_offset = mp->next_offset;
-		if (!mp->frame.vop.coded ||
-		    mp->frame.vop.coding_type == HISTB_MPEG4_N_VOP)
-			continue;
+		if (!mp->frame.vop.coded) {
+			/* Packed B streams also use uncoded VOPs as placeholders. */
+			if (ctx->vdec->mdma_irq <= 0 || !mp->have_anchor ||
+			    !mp->frame.vol.low_delay || mp->frame.vol.interlaced ||
+			    mp->display.pending)
+				continue;
+			mp->have_au = true;
+			return 1;
+		}
 		ret = histb_mpeg4_validate_stateful_frame(&parser,
 						ctx->bitstream.cpu, mp->au_bytes,
 						&mp->frame);
@@ -816,6 +856,14 @@ void gk_vdec_mpeg4_device_run(struct gk_vdec_ctx *ctx)
 	if (ret)
 		goto source_error;
 	cur = &mp->surface[slot];
+	if (mp->frame.vop.coding_type == HISTB_MPEG4_N_VOP) {
+		/* Keep the predictor and its motion vectors in the original slot. */
+		ret = gk_mpeg4_repeat(ctx, cur, &mp->surface[mp->latest_slot]);
+		if (!ret)
+			gk_mpeg4_queue_output(mp, slot, src->vb2_buf.timestamp,
+					      HISTB_MPEG4_N_VOP, false);
+		goto consumed;
+	}
 	ret = gk_mpeg4_build_msg(ctx, mp, cur, forward, backward);
 	if (!ret) {
 		gk_vdec_dma_sync_for_device(vdec, &cur->recon);
@@ -840,6 +888,7 @@ void gk_vdec_mpeg4_device_run(struct gk_vdec_ctx *ctx)
 		if (!ret && mp->frame.vop.coding_type != HISTB_MPEG4_B_VOP)
 			mp->have_anchor = true;
 	}
+consumed:
 	mp->au_offset = mp->next_offset;
 	mp->have_au = false;
 	if (mp->au_offset >= mp->au_bytes)

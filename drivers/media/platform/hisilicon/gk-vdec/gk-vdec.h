@@ -150,6 +150,7 @@ struct gk_vdec_dev {
 
 	int pxp_irq;
 	int smmu_irq;
+	int mdma_irq;
 
 	struct media_device mdev;
 	struct v4l2_device v4l2_dev;
@@ -160,6 +161,8 @@ struct gk_vdec_dev {
 	struct mutex hw_lock;
 	spinlock_t irq_lock;
 	struct completion job_done;
+	struct completion mdma_done;
+	u16 mdma_tag;
 	u32 irq_pxp_status;
 	u32 irq_reports;
 	u32 irq_mmu_fault;
@@ -313,6 +316,7 @@ static inline u32 gk_vdec_down_get(const void *down, u32 offset)
 int gk_vdec_hw_init(struct gk_vdec_dev *vdec, struct platform_device *pdev);
 void gk_vdec_hw_deinit(struct gk_vdec_dev *vdec);
 int gk_vdec_hw_reset(struct gk_vdec_dev *vdec);
+int gk_vdec_hw_mdma(struct gk_vdec_dev *vdec, dma_addr_t msg);
 int gk_vdec_hw_submit(struct gk_vdec_dev *vdec, dma_addr_t down_dma,
 		      bool inner_ram, struct gk_vdec_hw_result *res);
 

@@ -15,6 +15,7 @@
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/reset.h>
+#include <linux/usb/role.h>
 
 #define MV310_USB2_PORTS		3
 #define MV310_USB2_PORT_STRIDE	0x400
@@ -377,6 +378,7 @@ static int mv310_usb2_probe(struct platform_device *pdev)
 }
 
 /* GK6323 has the same CRG offsets but different analog register windows. */
+#define GK6323_USB2_DEVICE	BIT(28)
 #define GK6323_USB2_CTRL	0xb8
 #define GK6323_USB2_PHY		0xbc
 #define GK6323_USB2_GATES	GENMASK(7, 0)
@@ -497,13 +499,70 @@ static const struct phy_ops gk6323_usb2_ops = {
 	.owner = THIS_MODULE,
 };
 
+/*
+ * The gadget and both host controllers share CRG gates and resets. Only
+ * the data pair on root port zero changes owner. VBUS is board controlled.
+ */
+static int gk6323_usb2_set_role(struct usb_role_switch *sw, enum usb_role role)
+{
+	struct gk6323_usb2_phy *priv = usb_role_switch_get_drvdata(sw);
+
+	/* There is no disconnected position. Default back to the host. */
+	return regmap_update_bits(priv->peripheral, MV310_PERI_USB_CTRL,
+				  GK6323_USB2_DEVICE,
+				  role == USB_ROLE_DEVICE ? GK6323_USB2_DEVICE : 0);
+}
+
+static enum usb_role gk6323_usb2_get_role(struct usb_role_switch *sw)
+{
+	struct gk6323_usb2_phy *priv = usb_role_switch_get_drvdata(sw);
+	unsigned int val;
+
+	if (regmap_read(priv->peripheral, MV310_PERI_USB_CTRL, &val))
+		return USB_ROLE_NONE;
+
+	return val & GK6323_USB2_DEVICE ? USB_ROLE_DEVICE : USB_ROLE_HOST;
+}
+
+static void gk6323_usb2_unregister_role(void *data)
+{
+	struct usb_role_switch *sw = data;
+	struct gk6323_usb2_phy *priv = usb_role_switch_get_drvdata(sw);
+
+	usb_role_switch_unregister(sw);
+	regmap_clear_bits(priv->peripheral, MV310_PERI_USB_CTRL, GK6323_USB2_DEVICE);
+}
+
+static int gk6323_usb2_register_role(struct device *dev, struct gk6323_usb2_phy *priv)
+{
+	struct usb_role_switch_desc desc = {
+		.fwnode = dev_fwnode(dev),
+		.set = gk6323_usb2_set_role,
+		.get = gk6323_usb2_get_role,
+		.allow_userspace_control = true,
+		.driver_data = priv,
+	};
+	struct usb_role_switch *sw;
+	int ret;
+
+	ret = regmap_clear_bits(priv->peripheral, MV310_PERI_USB_CTRL, GK6323_USB2_DEVICE);
+	if (ret || !IS_REACHABLE(CONFIG_USB_ROLE_SWITCH))
+		return ret;
+
+	sw = usb_role_switch_register(dev, &desc);
+	if (IS_ERR(sw))
+		return dev_err_probe(dev, PTR_ERR(sw), "cannot register USB2 role switch\n");
+
+	return devm_add_action_or_reset(dev, gk6323_usb2_unregister_role, sw);
+}
+
 static int gk6323_usb2_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct gk6323_usb2_phy *priv;
 	struct phy_provider *provider;
 	struct phy *phy;
-	int i;
+	int i, ret;
 
 	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
 	if (!priv)
@@ -521,7 +580,13 @@ static int gk6323_usb2_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(priv->peripheral),
 				     "failed to get peripheral syscon\n");
 
-	/* Both host controllers share one PHY core power reference count. */
+	if (device_property_read_bool(dev, "usb-role-switch")) {
+		ret = gk6323_usb2_register_role(dev, priv);
+		if (ret)
+			return ret;
+	}
+
+	/* All three controllers share one PHY core power reference count. */
 	phy = devm_phy_create(dev, NULL, &gk6323_usb2_ops);
 	if (IS_ERR(phy))
 		return dev_err_probe(dev, PTR_ERR(phy), "failed to create USB2 PHY\n");

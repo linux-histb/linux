@@ -25,6 +25,28 @@ static void dwc2_set_bcm_params(struct dwc2_hsotg *hsotg)
 	p->ahbcfg = 0x10;
 }
 
+static void dwc2_set_gk6323_params(struct dwc2_hsotg *hsotg)
+{
+	struct dwc2_core_params *p = &hsotg->params;
+	struct dwc2_hw_params *hw = &hsotg->hw_params;
+	unsigned int i;
+
+	p->otg_caps.hnp_support = false;
+	p->otg_caps.srp_support = false;
+	p->phy_type = DWC2_PHY_TYPE_PARAM_UTMI;
+	p->phy_utmi_width = 8;
+	p->g_dma_desc = false;
+
+	/* Limit the factory FIFO targets to the depths read after reset. */
+	p->g_rx_fifo_size = min_t(u32, hw->rx_fifo_size, 1064);
+	p->g_np_tx_fifo_size = min_t(u32, hw->dev_nperio_tx_fifo_size, 1024);
+	for (i = 1; i < ARRAY_SIZE(p->g_tx_fifo_size); i++)
+		p->g_tx_fifo_size[i] = min(hw->g_tx_fifo_size[i], 256U);
+
+	p->max_transfer_size = min_t(u32, hw->max_transfer_size, 65535);
+	p->max_packet_count = min_t(u16, hw->max_packet_count, 511);
+}
+
 static void dwc2_set_his_params(struct dwc2_hsotg *hsotg)
 {
 	struct dwc2_core_params *p = &hsotg->params;
@@ -305,6 +327,7 @@ static void dwc2_set_stm32mp15_hsotg_params(struct dwc2_hsotg *hsotg)
 
 const struct of_device_id dwc2_of_match_table[] = {
 	{ .compatible = "brcm,bcm2835-usb", .data = dwc2_set_bcm_params },
+	{ .compatible = "goke,gk6323v100c-dwc2", .data = dwc2_set_gk6323_params },
 	{ .compatible = "hisilicon,hi6220-usb", .data = dwc2_set_his_params },
 	{ .compatible = "ingenic,jz4775-otg", .data = dwc2_set_jz4775_params },
 	{ .compatible = "ingenic,jz4780-otg", .data = dwc2_set_jz4775_params },

@@ -1843,11 +1843,11 @@ config REGULATOR_HI3798MV310
 	  also use 1.25 V because GPU voltage characterization is unavailable.
 
 config REGULATOR_HI3798MV310_SD_IO
-	tristate "Hi3798MV310 SD 3.3 V I/O supply"
-	depends on ARCH_HISI_HISTB && OF
+	tristate "Hi3798MV310 and GK6323V100C SD I/O supply"
+	depends on (ARCH_HISI_HISTB || ARCH_GOKE || COMPILE_TEST) && OF
 	select MFD_SYSCON
 	help
-	  Control the SD0 I/O supply through PERI_SD_LDO. This driver
-	  supports 3.3 V signalling; it does not enable UHS voltage switching.
+	  Control the SD0 I/O supply through PERI_SD_LDO. Hi3798MV310
+	  uses 3.3 V signalling. GK6323V100C can also switch to 1.8 V.
 
 endif

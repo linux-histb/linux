@@ -1203,7 +1203,8 @@ static int hisi_femac_sf_init(struct hisi_femac_priv *priv)
 					  (((raw >> 8) & 0x7) << 8) |
 					  ((raw & 0x3f) << 16)) : 0x16030e;
 	of_node_put(trim);
-	if (priv->soc->gk6323 && priv->trim) {
+	/* Resolve fephy-trim before MDIO scan so fw_devlink does not defer FESTA into genphy. */
+	if (priv->soc->gk6323) {
 		ret = gk6323_ld_offset(phy);
 		if (ret < 0) {
 			dev_err_probe(dev, ret, "failed to read FEPHY trim selector\n");

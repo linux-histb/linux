@@ -5,8 +5,12 @@
 #include <linux/types.h>
 #include <linux/videodev2.h>
 
-/* CV200 progressive linear NV12/NV21 input, up to 1920x1088. */
-#define V4L2_CID_HISTB_VPSS_TNR	V4L2_CID_USER_HISTB_VPSS_BASE
+/* Progressive linear NV12/NV21 input, up to 1920x1088 (CV200 & GK6323). */
+#define V4L2_CID_HISTB_VPSS_TNR		V4L2_CID_USER_HISTB_VPSS_BASE
+/* Spatial denoise, deblocking and deringing (GK6323 progressive linear). */
+#define V4L2_CID_HISTB_VPSS_SNR		(V4L2_CID_USER_HISTB_VPSS_BASE + 1)
+/* Motion-compensated de-interlacing on interlaced M2M input (GK6323). */
+#define V4L2_CID_HISTB_VPSS_MCDI	(V4L2_CID_USER_HISTB_VPSS_BASE + 2)
 
 #define HISTB_VPSS_DEI_TOP_FIELD_FIRST 1U
 #define HISTB_VPSS_DEI_MCDI_EN         2U

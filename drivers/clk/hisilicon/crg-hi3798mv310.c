@@ -17,6 +17,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/syscore_ops.h>
 #include <linux/slab.h>
 
 #include "clk.h"
@@ -1040,6 +1041,54 @@ static int gk6323_register_fmc(struct device *dev, void __iomem *base)
 	return PTR_ERR_OR_ZERO(hw);
 }
 
+static const u16 gk6323_crg_pm_regs[] = {
+	0x6c, 0x70, 0x78, 0x7c, 0x84, 0x8c, 0x94, 0x9c,
+	0xa0, 0xb8, 0xbc, 0xcc, 0xd0, 0xd4, 0xd8, 0xf0,
+	0xfc, 0x10c, 0x110, 0x114, 0x118, 0x11c, 0x178,
+	0x28c, 0x32c, 0x330, 0x334, 0x348, 0x34c, 0x380,
+	0x388, 0x39c, 0x3a4, 0x3c0,
+};
+
+struct gk6323_crg_pm {
+	void __iomem *base;
+	struct syscore syscore;
+	u32 saved[ARRAY_SIZE(gk6323_crg_pm_regs)];
+	bool valid;
+};
+
+static int gk6323_crg_syscore_suspend(void *data)
+{
+	struct gk6323_crg_pm *pm = data;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(gk6323_crg_pm_regs); i++)
+		pm->saved[i] = readl(pm->base + gk6323_crg_pm_regs[i]);
+	pm->valid = true;
+	return 0;
+}
+
+static void gk6323_crg_syscore_resume(void *data)
+{
+	struct gk6323_crg_pm *pm = data;
+	unsigned int i;
+
+	if (!pm->valid)
+		return;
+	pm->valid = false;
+	for (i = 0; i < ARRAY_SIZE(gk6323_crg_pm_regs); i++)
+		writel(pm->saved[i], pm->base + gk6323_crg_pm_regs[i]);
+}
+
+static const struct syscore_ops gk6323_crg_syscore_ops = {
+	.suspend = gk6323_crg_syscore_suspend,
+	.resume = gk6323_crg_syscore_resume,
+};
+
+static void gk6323_crg_unregister_syscore(void *data)
+{
+	unregister_syscore(data);
+}
+
 static int gk6323_crg_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1130,7 +1179,24 @@ static int gk6323_crg_probe(struct platform_device *pdev)
 	ret = of_clk_add_provider(dev->of_node, of_clk_src_onecell_get, &data->clk_data);
 	if (ret)
 		return ret;
-	return devm_add_action_or_reset(dev, mv310_del_provider, dev->of_node);
+	ret = devm_add_action_or_reset(dev, mv310_del_provider, dev->of_node);
+	if (ret)
+		return ret;
+
+	{
+		struct gk6323_crg_pm *pm;
+
+		pm = devm_kzalloc(dev, sizeof(*pm), GFP_KERNEL);
+		if (!pm)
+			return -ENOMEM;
+		pm->base = data->base;
+		pm->syscore.ops = &gk6323_crg_syscore_ops;
+		pm->syscore.data = pm;
+		register_syscore(&pm->syscore);
+		return devm_add_action_or_reset(dev,
+						gk6323_crg_unregister_syscore,
+						&pm->syscore);
+	}
 }
 
 static int hi3798mv310_crg_probe(struct platform_device *pdev)

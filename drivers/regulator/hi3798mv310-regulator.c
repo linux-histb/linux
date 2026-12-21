@@ -17,6 +17,7 @@
 #include <linux/pm_opp.h>
 #include <linux/regmap.h>
 #include <linux/regulator/driver.h>
+#include <linux/syscore_ops.h>
 
 #define MV310_MIN_UV 700000
 #define MV310_MAX_UV 1250000
@@ -56,6 +57,9 @@ struct mv310_supply {
 	u32 max_1200m;
 	u8 otp_add_800m;
 	u8 otp_add_1200m;
+	struct syscore syscore;
+	u32 saved_pwm;
+	bool pwm_saved;
 };
 
 static int mv310_load_calibration(struct device *dev,
@@ -388,6 +392,36 @@ static void mv310_unregister_cpufreq_notifier(void *data)
 	cpufreq_unregister_notifier(data, CPUFREQ_POLICY_NOTIFIER);
 }
 
+static int gk6323_supply_syscore_suspend(void *data)
+{
+	struct mv310_supply *s = data;
+
+	s->saved_pwm = readl(s->pwm);
+	s->pwm_saved = true;
+	return 0;
+}
+
+static void gk6323_supply_syscore_resume(void *data)
+{
+	struct mv310_supply *s = data;
+
+	if (!s->pwm_saved)
+		return;
+	s->pwm_saved = false;
+	writel(s->saved_pwm, s->pwm);
+	udelay(200);
+}
+
+static const struct syscore_ops gk6323_supply_syscore_ops = {
+	.suspend = gk6323_supply_syscore_suspend,
+	.resume = gk6323_supply_syscore_resume,
+};
+
+static void gk6323_supply_unregister_syscore(void *data)
+{
+	unregister_syscore(data);
+}
+
 static int mv310_supply_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -457,6 +491,16 @@ static int mv310_supply_probe(struct platform_device *pdev)
 		rdev = devm_regulator_register(dev, &mv310_supplies[i], &config);
 		if (IS_ERR(rdev))
 			return dev_err_probe(dev, PTR_ERR(rdev), "supply %d\n", i);
+	}
+	if (s->gk6323) {
+		s->syscore.ops = &gk6323_supply_syscore_ops;
+		s->syscore.data = s;
+		register_syscore(&s->syscore);
+		ret = devm_add_action_or_reset(dev,
+					       gk6323_supply_unregister_syscore,
+					       &s->syscore);
+		if (ret)
+			return ret;
 	}
 	return 0;
 }

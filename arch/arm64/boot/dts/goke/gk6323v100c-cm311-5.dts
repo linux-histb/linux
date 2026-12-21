@@ -38,10 +38,32 @@
 		};
 	};
 
-	/* The reference firmware exposes 1792 MiB to Linux on this board. */
+	/* Full 2 GiB single-rank LPDDR4 (keep media CMA strictly below 1 GiB). */
 	memory@0 {
 		device_type = "memory";
-		reg = <0 0 0 0x70000000>;
+		reg = <0 0 0 0x80000000>;
+	};
+
+	thermal-zones {
+		soc-thermal {
+			sustainable-power = <2500>;
+
+			trips {
+				soc_hot: passive-hot {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map1 {
+					trip = <&soc_hot>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
 	};
 
 	reserved-memory {

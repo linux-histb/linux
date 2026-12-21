@@ -62,6 +62,7 @@ properties:
       - rc-dvbsky
       - rc-dvico-mce
       - rc-dvico-portable
+      - rc-e900v20d
       - rc-em-terratec
       - rc-empty
       - rc-encore-enltv

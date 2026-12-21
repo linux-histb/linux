@@ -4012,7 +4012,11 @@ static int histb_vdp_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(vdp->connector),
 				     "failed to create connector\n");
 #if IS_REACHABLE(CONFIG_DRM_HISI_HISTB_HDMI)
-	if (!vdp->soc->mv310 || vdp->soc->g1_layer_offset) {
+	if (vdp->soc->g1_layer_offset) {
+		ret = histb_mv310_connector_init(bridge, vdp->connector);
+		if (ret)
+			return ret;
+	} else if (!vdp->soc->mv310) {
 		ret = histb_hdmi_connector_init(bridge, vdp->connector);
 		if (ret)
 			return ret;

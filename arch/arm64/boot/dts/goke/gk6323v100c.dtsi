@@ -864,8 +864,10 @@
 		hdmi: hdmi@f8ce0000 {
 			compatible = "goke,gk6323v100c-hdmi";
 			#sound-dai-cells = <0>;
-			reg = <0 0xf8ce0000 0 0x10000>, <0 0xf8d30000 0 0x1000>;
-			reg-names = "core", "phy";
+			reg = <0 0xf8ce0000 0 0x10000>, <0 0xf8d30000 0 0x1000>,
+			      <0 0xf8cf0000 0 0x8000>, <0 0xf8cf8000 0 0x4000>,
+			      <0 0xf8cfc000 0 0x400>;
+			reg-names = "core", "phy", "pram", "dram", "mcu-cpu";
 			interrupts = <GIC_SPI 88 IRQ_TYPE_LEVEL_HIGH>,
 				     <GIC_SPI 147 IRQ_TYPE_LEVEL_HIGH>;
 			interrupt-names = "aon", "cec";

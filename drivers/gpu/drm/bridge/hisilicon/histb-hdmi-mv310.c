@@ -78,6 +78,9 @@
 #define MV310_VENDOR_CFG		0x19d0
 #define MV310_AVMIXER		0x1a08
 #define MV310_AVMUTE		0x1a0c
+#define MV310_AVMUTE_SET	BIT(0)
+#define MV310_AVMUTE_CLR	BIT(1)
+#define MV310_CP_EN		(BIT(0) | BIT(1))
 #define MV310_ENCODER		0x1a60
 #define MV310_HPD_CFG		0x4020
 #define MV310_HPD_FILTER		0x4024
@@ -1302,6 +1305,11 @@ static void mv310_enable(struct drm_bridge *bridge,
 		     hdmi->gk6323 ? MV310_PHY_DE_PD & ~BIT(5) :
 		     readl(hdmi->phy + MV310_PHY_PRE) & GENMASK(17, 0) ? BIT(5) :
 		     MV310_PHY_DE_PD);
+	if (connector->display_info.is_hdmi) {
+		/* Issue GCP Clear AVMUTE after TMDS stabilizes. */
+		writel(MV310_AVMUTE_CLR, hdmi->core + MV310_AVMUTE);
+		writel(MV310_CP_EN, hdmi->core + MV310_CP_CFG);
+	}
 	ret = histb_audio_enable(&hdmi->audio, connector);
 	if (ret)
 		dev_err(hdmi->dev, "HDMI PCM restore failed: %d\n", ret);
@@ -1316,6 +1324,12 @@ static void mv310_disable(struct drm_bridge *bridge,
 
 	mutex_lock(&hdmi->lock);
 	if (hdmi->powered) {
+		if (hdmi->mode_ready && (readl(hdmi->core + MV310_AVMIXER) & BIT(0))) {
+			/* Signal GCP Set AVMUTE before dropping TMDS output. */
+			writel(MV310_AVMUTE_SET, hdmi->core + MV310_AVMUTE);
+			writel(MV310_CP_EN, hdmi->core + MV310_CP_CFG);
+			usleep_range(50000, 60000);
+		}
 		mv310_phy_off(hdmi);
 		mv310_packets_off(hdmi);
 	}

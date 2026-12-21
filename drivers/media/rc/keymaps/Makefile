@@ -144,4 +144,5 @@ obj-$(CONFIG_RC_MAP) += \
 			rc-xbox-dvd.o \
 			rc-zx-irdec.o
 
-obj-$(CONFIG_IR_HIX5HD2) += rc-cm311.o
+obj-$(CONFIG_RC_MAP_CM311) += rc-cm311.o
+obj-$(CONFIG_RC_MAP_E900V20D) += rc-e900v20d.o

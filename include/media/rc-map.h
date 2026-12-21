@@ -246,6 +246,7 @@ struct rc_map *rc_map_get(const char *name);
 #define RC_MAP_DVBSKY                    "rc-dvbsky"
 #define RC_MAP_DVICO_MCE		 "rc-dvico-mce"
 #define RC_MAP_DVICO_PORTABLE		 "rc-dvico-portable"
+#define RC_MAP_E900V20D         "rc-e900v20d"
 #define RC_MAP_HG680KA                   "rc-hg680ka"
 #define RC_MAP_EMPTY                     "rc-empty"
 #define RC_MAP_EM_TERRATEC               "rc-em-terratec"

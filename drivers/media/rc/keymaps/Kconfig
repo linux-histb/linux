@@ -14,3 +14,21 @@ config RC_MAP
 	   provide the tool and the same RC maps for load from
 	   userspace. Its available at
 		http://git.linuxtv.org/cgit.cgi/v4l-utils.git/
+
+config RC_MAP_CM311
+	tristate "China Mobile CM311-5 NEC remote control map"
+	depends on RC_CORE
+	help
+	  Compile the NEC remote control keymap table for China Mobile
+	  CM311-5 set-top boxes without enabling the full collection of
+	  generic RC_MAP tables. Say M here when building a kernel for
+	  CM311-5 boards.
+
+config RC_MAP_E900V20D
+	tristate "Skyworth E900V20D NEC remote control map"
+	depends on RC_CORE
+	help
+	  Compile the NEC remote control keymap table for Skyworth
+	  E900V20D (5800-2AMBG01) set-top boxes without enabling the
+	  full collection of generic RC_MAP tables. Say M here when
+	  building a kernel for E900V20D boards.

@@ -1514,13 +1514,16 @@ static int hisi_femac_drv_resume(struct platform_device *pdev)
 		int ret;
 
 		ret = hisi_femac_sf_power_on(priv);
-		if (ret)
+		if (ret) {
+			enable_irq(ndev->irq);
 			return ret;
+		}
 		ret = hisi_femac_sf_mdio_reset(priv->mii_bus);
-		if (!ret)
+		if (!ret && ndev->phydev)
 			ret = phy_init_hw(ndev->phydev);
 		if (ret) {
 			hisi_femac_sf_power_off(priv);
+			enable_irq(ndev->irq);
 			return ret;
 		}
 	} else {

@@ -404,12 +404,21 @@ static int gk6323_supply_syscore_suspend(void *data)
 static void gk6323_supply_syscore_resume(void *data)
 {
 	struct mv310_supply *s = data;
+	int cur_uv, saved_uv;
 
 	if (!s->pwm_saved)
 		return;
 	s->pwm_saved = false;
-	writel(s->saved_pwm, s->pwm);
-	udelay(200);
+	cur_uv = mv310_pwm_to_uv(s, readl(s->pwm));
+	saved_uv = mv310_pwm_to_uv(s, s->saved_pwm);
+	/*
+	 * Never drop VDD_CPU below BootROM's boot voltage before cpufreq
+	 * re-synchronizes APLL; only raise if the saved OPP was higher.
+	 */
+	if (saved_uv > 0 && (cur_uv < 0 || saved_uv > cur_uv)) {
+		writel(s->saved_pwm, s->pwm);
+		udelay(200);
+	}
 }
 
 static const struct syscore_ops gk6323_supply_syscore_ops = {

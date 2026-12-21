@@ -639,8 +639,8 @@ static int gk6323_emmc_suspend(struct device *dev)
 {
 	struct dw_mci *host = dev_get_drvdata(dev);
 
-	/* Only the eMMC host uses this suspend and retuning sequence. */
-	if (host->drv_data != &gk6323_emmc_data)
+	if (host->drv_data != &gk6323_emmc_data &&
+	    host->drv_data != &gk6323_sd_data)
 		return 0;
 
 	/* The core allows missing clocks at probe, but resume needs both. */
@@ -655,11 +655,12 @@ static int gk6323_emmc_resume(struct device *dev)
 	struct dw_mci *host = dev_get_drvdata(dev);
 	int ret;
 
-	if (host->drv_data != &gk6323_emmc_data)
+	if (host->drv_data != &gk6323_emmc_data &&
+	    host->drv_data != &gk6323_sd_data)
 		return 0;
 
 	ret = dw_mci_runtime_resume(dev);
-	if (!ret)
+	if (!ret && host->slot && host->slot->mmc)
 		mmc_retune_needed(host->slot->mmc);
 
 	return ret;

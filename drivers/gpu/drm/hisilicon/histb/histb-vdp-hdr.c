@@ -366,9 +366,15 @@ bool histb_vdp_gk6323_color_setup(void __iomem *base, void *coef_cpu,
 		writel(lower_32_bits(coef_dma), base + GK6323_VHDR_SCOEF_ADDR);
 		paraup |= GK6323_PARAUP_VHDR_SCOEF;
 	}
-	writel(degamma ? BIT(0) : 0, base + GK6323_VHDR_DEGMM_CTRL);
+	/*
+	 * VHDR_DEGMM expands 10-bit input to 21-bit linear and VHDR_GMM maps
+	 * 21-bit linear back to 12-bit. Enable both whenever either LUT is
+	 * active (using the identity curve already generated for a NULL side).
+	 * Note: GK6323 VHDR/GHDR LUT hardware is 1D shared-luma.
+	 */
+	writel((degamma || gamma) ? BIT(0) : 0, base + GK6323_VHDR_DEGMM_CTRL);
 	writel(0, base + GK6323_VHDR_TMAP_CTRL);
-	writel(gamma ? BIT(0) : 0, base + GK6323_VHDR_GMM_CTRL);
+	writel((degamma || gamma) ? BIT(0) : 0, base + GK6323_VHDR_GMM_CTRL);
 	writel(0, base + GK6323_VHDR_DITHER_CTRL);
 	writel(0, base + GK6323_VHDR_R2Y_CTRL);
 	writel(BIT(0) | BIT(2), base + GK6323_VHDR_CTRL);
@@ -384,10 +390,14 @@ bool histb_vdp_gk6323_color_setup(void __iomem *base, void *coef_cpu,
 		       base + GK6323_GHDR_GMM_COEF_ADDR);
 		paraup |= GK6323_PARAUP_GHDR_GMM;
 	}
+	/*
+	 * GHDR has no programmable degamma LUT (BIT(1) enables a fixed-function
+	 * sRGB EOTF), so leave degmm_en clear for arbitrary userspace DEGAMMA_LUT.
+	 */
 	writel(0, base + GK6323_GHDR_TMAP_CTRL);
 	writel(gamma ? BIT(0) : 0, base + GK6323_GHDR_GMM_CTRL);
 	writel(0, base + GK6323_GHDR_DITHER_CTRL);
-	writel(BIT(0) | BIT(2) | (degamma ? BIT(1) : 0), base + GK6323_GHDR_CTRL);
+	writel(BIT(0) | BIT(2), base + GK6323_GHDR_CTRL);
 
 	if (!cvbs) {
 		gp0 = readl(base + GK6323_GP0_CTRL);

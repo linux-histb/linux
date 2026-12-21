@@ -602,6 +602,8 @@ static unsigned int mc_pad(u8 *buf, unsigned int used, u64 count,
 
 	buf[used++] = 0x80;
 	memset(buf + used, 0, size - used);
+	if (len_bytes == 16)
+		put_unaligned_be64(count >> 61, buf + size - 16);
 	put_unaligned_be64(count << 3, buf + size - sizeof(u64));
 	return size;
 }
@@ -1189,8 +1191,13 @@ static int mc_resume(struct device *dev)
 	if (!mc->failed) {
 		ret = mc_hw_program(mc);
 		if (ret) {
+			/*
+			 * Keep mc->clk enabled to preserve devm_clk_get_enabled()
+			 * ownership and restart the engine so queued requests
+			 * fail fast with -EIO via mc->failed.
+			 */
 			mc->failed = true;
-			clk_disable_unprepare(mc->clk);
+			crypto_engine_start(mc->engine);
 			return ret;
 		}
 	}

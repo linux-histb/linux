@@ -1075,8 +1075,15 @@ static void gk6323_crg_syscore_resume(void *data)
 	if (!pm->valid)
 		return;
 	pm->valid = false;
-	for (i = 0; i < ARRAY_SIZE(gk6323_crg_pm_regs); i++)
-		writel(pm->saved[i], pm->base + gk6323_crg_pm_regs[i]);
+	for (i = 0; i < ARRAY_SIZE(gk6323_crg_pm_regs); i++) {
+		u16 reg = gk6323_crg_pm_regs[i];
+		u32 val = pm->saved[i];
+
+		/* AIAO skip-divider latches on a 0 -> 1 edge of BIT(17). */
+		if (reg == 0x118 && (val & BIT(17)))
+			writel(val & ~BIT(17), pm->base + reg);
+		writel(val, pm->base + reg);
+	}
 }
 
 static const struct syscore_ops gk6323_crg_syscore_ops = {

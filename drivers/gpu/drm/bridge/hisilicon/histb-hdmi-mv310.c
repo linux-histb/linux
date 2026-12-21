@@ -261,6 +261,10 @@ struct mv310_hdmi {
 	u8 hdcp_type;
 	u8 hdcp_sink_rxid[HDCP_2_2_RECEIVER_ID_LEN];
 	u8 hdcp_rpt_ids[HDCP_2_2_RECEIVER_IDS_MAX_LEN];
+	u8 *hdcp_srm;
+	size_t hdcp_srm_len;
+	bool hdcp_srm_checked;
+	bool hdcp_fw_loaded;
 	bool hdcp_available;
 	bool hdcp_requested;
 	bool hdcp_running;
@@ -594,6 +598,7 @@ static void mv310_power_off(struct mv310_hdmi *hdmi)
 		return;
 	writel(0, hdmi->core + MV310_AON_MASK);
 	WRITE_ONCE(hdmi->powered, false);
+	hdmi->hdcp_fw_loaded = false;
 	mv310_phy_off(hdmi);
 	mv310_packets_off(hdmi);
 	if (hdmi->pixel_enabled) {
@@ -930,6 +935,13 @@ static void gk6323_hdcp_clear_intr(struct mv310_hdmi *hdmi)
 	writel(0, hdmi->mcu + GK6323_MCU_INTR3);
 }
 
+static void gk6323_hdcp_clear_intr0_bit(struct mv310_hdmi *hdmi, u32 bit)
+{
+	u32 val = readl(hdmi->mcu + GK6323_MCU_INTR0);
+
+	writel(val & ~bit, hdmi->mcu + GK6323_MCU_INTR0);
+}
+
 static void gk6323_hdcp_stop_locked(struct mv310_hdmi *hdmi)
 {
 	if (!hdmi->hdcp_available)
@@ -950,45 +962,57 @@ static void gk6323_hdcp_stop_locked(struct mv310_hdmi *hdmi)
 	hdmi->hdcp_enc = false;
 }
 
+static void gk6323_hdcp_cache_srm_unlocked(struct mv310_hdmi *hdmi)
+{
+	const struct firmware *srm = NULL;
+	u8 *copy = NULL;
+	size_t len = 0;
+
+	if (!firmware_request_nowarn(&srm, GK6323_HDCP22_SRM_FW, hdmi->dev)) {
+		copy = devm_kmemdup(hdmi->dev, srm->data, srm->size, GFP_KERNEL);
+		if (copy)
+			len = srm->size;
+		release_firmware(srm);
+	}
+
+	mutex_lock(&hdmi->lock);
+	if (!hdmi->hdcp_srm_checked) {
+		hdmi->hdcp_srm = copy;
+		hdmi->hdcp_srm_len = len;
+		hdmi->hdcp_srm_checked = true;
+		copy = NULL;
+	}
+	mutex_unlock(&hdmi->lock);
+	if (copy)
+		devm_kfree(hdmi->dev, copy);
+}
+
 static int gk6323_hdcp_check_srm(struct mv310_hdmi *hdmi, const u8 *ids,
 				 unsigned int count)
 {
-	const struct firmware *srm = NULL;
-	int ret;
-
-	ret = firmware_request_nowarn(&srm, GK6323_HDCP22_SRM_FW, hdmi->dev);
-	if (ret)
+	if (!hdmi->hdcp_srm || !hdmi->hdcp_srm_len)
 		return 0;
-	ret = histb_hdcp_check_revocation(srm->data, srm->size, ids, count);
-	release_firmware(srm);
-	return ret;
+	return histb_hdcp_check_revocation(hdmi->hdcp_srm, hdmi->hdcp_srm_len,
+					   ids, count);
 }
 
-static int gk6323_hdcp_load_mcu(struct mv310_hdmi *hdmi, u8 ver[4], bool nowarn)
+static int gk6323_hdcp_load_mcu_fw(struct mv310_hdmi *hdmi,
+				   const struct firmware *fw, u8 ver[4])
 {
-	const struct firmware *fw;
-	u32 w0, w1;
 	unsigned int i, retry, ms;
-	int ret;
 
-	ret = nowarn ?
-		firmware_request_nowarn(&fw, GK6323_HDCP22_FW, hdmi->dev) :
-		request_firmware(&fw, GK6323_HDCP22_FW, hdmi->dev);
-	if (ret)
-		return ret;
-	if (fw->size != GK6323_HDCP22_FW_SIZE) {
+	if (fw && fw->size != GK6323_HDCP22_FW_SIZE) {
 		dev_err(hdmi->dev, "HDCP 2.2 firmware size %zu != %u\n",
 			fw->size, GK6323_HDCP22_FW_SIZE);
-		release_firmware(fw);
 		return -EINVAL;
 	}
 
 	mv310_update(hdmi->core, MV310_PWD_RESET, GK6323_RST_MCU,
 		     GK6323_RST_MCU);
 	udelay(10);
-	w0 = get_unaligned_le32(fw->data);
-	w1 = get_unaligned_le32(fw->data + 4);
-	if (readl(hdmi->pram) != w0 || readl(hdmi->pram + 4) != w1) {
+	if (!hdmi->hdcp_fw_loaded) {
+		if (!fw)
+			return -ENOENT;
 		writel(GK6323_MCU_AUTH_STOP, hdmi->mcu + GK6323_MCU_AUTH_CTRL);
 		mv310_update(hdmi->core, GK6323_HDCP_FUN_SEL, BIT(0), 0);
 		for (i = 0; i < GK6323_HDCP22_FW_WORDS; i++) {
@@ -1000,12 +1024,12 @@ static int gk6323_hdcp_load_mcu(struct mv310_hdmi *hdmi, u8 ver[4], bool nowarn)
 					break;
 			}
 			if (retry == 5) {
-				release_firmware(fw);
+				hdmi->hdcp_fw_loaded = false;
 				return -EIO;
 			}
 		}
+		hdmi->hdcp_fw_loaded = true;
 	}
-	release_firmware(fw);
 
 	writel(0, hdmi->mcu + GK6323_MCU_HW_VER(0));
 	writel(1, hdmi->mcu + GK6323_MCU_HW_VER(1));
@@ -1033,13 +1057,14 @@ static int gk6323_hdcp_load_mcu(struct mv310_hdmi *hdmi, u8 ver[4], bool nowarn)
 	return -ETIMEDOUT;
 }
 
-static int gk6323_hdcp_start_locked(struct mv310_hdmi *hdmi, u8 content_type)
+static int gk6323_hdcp_start_locked(struct mv310_hdmi *hdmi,
+				    const struct firmware *fw, u8 content_type)
 {
 	u8 ver[4];
 	int ret;
 
 	gk6323_hdcp_stop_locked(hdmi);
-	ret = gk6323_hdcp_load_mcu(hdmi, ver, false);
+	ret = gk6323_hdcp_load_mcu_fw(hdmi, fw, ver);
 	if (ret) {
 		gk6323_hdcp_stop_locked(hdmi);
 		return ret;
@@ -1104,25 +1129,25 @@ static int gk6323_hdcp_poll_locked(struct mv310_hdmi *hdmi)
 
 	intr0 = readl(hdmi->mcu + GK6323_MCU_INTR0);
 	if (intr0 & GK6323_MCU_INTR_FAIL) {
-		writel(intr0 & ~GK6323_MCU_INTR_FAIL, hdmi->mcu + GK6323_MCU_INTR0);
+		gk6323_hdcp_clear_intr0_bit(hdmi, GK6323_MCU_INTR_FAIL);
 		return -EIO;
 	}
 	if ((intr0 & GK6323_MCU_INTR_RXID) && !hdmi->hdcp_rxid_ok) {
 		ret = gk6323_hdcp_check_sink(hdmi);
-		writel(intr0 & ~GK6323_MCU_INTR_RXID, hdmi->mcu + GK6323_MCU_INTR0);
+		gk6323_hdcp_clear_intr0_bit(hdmi, GK6323_MCU_INTR_RXID);
 		if (ret)
 			return ret;
 		hdmi->hdcp_rxid_ok = true;
 	}
 	if ((intr0 & GK6323_MCU_INTR_RPT) && !hdmi->hdcp_rpt_ok) {
 		ret = gk6323_hdcp_check_repeater(hdmi);
-		writel(intr0 & ~GK6323_MCU_INTR_RPT, hdmi->mcu + GK6323_MCU_INTR0);
+		gk6323_hdcp_clear_intr0_bit(hdmi, GK6323_MCU_INTR_RPT);
 		if (ret)
 			return ret;
 		hdmi->hdcp_rpt_ok = true;
 	}
 	if (intr0 & GK6323_MCU_INTR_DONE) {
-		writel(intr0 & ~GK6323_MCU_INTR_DONE, hdmi->mcu + GK6323_MCU_INTR0);
+		gk6323_hdcp_clear_intr0_bit(hdmi, GK6323_MCU_INTR_DONE);
 		if (!hdmi->hdcp_rxid_ok) {
 			ret = gk6323_hdcp_check_sink(hdmi);
 			if (ret)
@@ -1162,10 +1187,11 @@ static void mv310_hdcp_work(struct work_struct *work)
 {
 	struct mv310_hdmi *hdmi = container_of(to_delayed_work(work),
 					     struct mv310_hdmi, hdcp_work);
+	const struct firmware *fw = NULL;
 	struct drm_connector *connector;
 	struct drm_device *drm;
 	unsigned long delay = msecs_to_jiffies(50);
-	bool retry = false;
+	bool need_fw, need_srm, retry = false;
 	int ret;
 
 	mutex_lock(&hdmi->lock);
@@ -1174,11 +1200,27 @@ static void mv310_hdcp_work(struct work_struct *work)
 		return;
 	}
 	drm = hdmi->bridge.dev;
+	need_fw = hdmi->hdcp_requested && !hdmi->hdcp_fw_loaded;
+	need_srm = hdmi->hdcp_requested && !hdmi->hdcp_srm_checked;
 	mutex_unlock(&hdmi->lock);
 	if (!drm)
 		return;
 
+	/* Perform all firmware filesystem I/O outside DRM modeset locks. */
+	if (need_srm)
+		gk6323_hdcp_cache_srm_unlocked(hdmi);
+	if (need_fw) {
+		ret = request_firmware(&fw, GK6323_HDCP22_FW, hdmi->dev);
+		if (ret) {
+			mutex_lock(&hdmi->lock);
+			mv310_hdcp_queue_locked(hdmi, msecs_to_jiffies(1000));
+			mutex_unlock(&hdmi->lock);
+			return;
+		}
+	}
+
 	if (!ww_mutex_trylock(&drm->mode_config.connection_mutex.mutex, NULL)) {
+		release_firmware(fw);
 		mutex_lock(&hdmi->lock);
 		mv310_hdcp_queue_locked(hdmi, delay);
 		mutex_unlock(&hdmi->lock);
@@ -1187,7 +1229,7 @@ static void mv310_hdcp_work(struct work_struct *work)
 
 	mutex_lock(&hdmi->lock);
 	connector = hdmi->hdcp_connector;
-	if (!connector || hdmi->removing)
+	if (!connector || !connector->state || hdmi->removing)
 		goto unlock;
 	if (!hdmi->hdcp_requested || !hdmi->powered || !hdmi->mode_ready ||
 	    !mv310_connected(hdmi)) {
@@ -1203,7 +1245,7 @@ static void mv310_hdcp_work(struct work_struct *work)
 
 	retry = true;
 	if (!hdmi->hdcp_running) {
-		ret = gk6323_hdcp_start_locked(hdmi,
+		ret = gk6323_hdcp_start_locked(hdmi, fw,
 					       connector->state->hdcp_content_type);
 		if (ret)
 			goto failed;
@@ -1234,6 +1276,7 @@ unlock:
 		mv310_hdcp_queue_locked(hdmi, delay);
 	mutex_unlock(&hdmi->lock);
 	drm_modeset_unlock(&drm->mode_config.connection_mutex);
+	release_firmware(fw);
 }
 
 static void mv310_connector_release(struct drm_device *drm, void *data)
@@ -1849,20 +1892,25 @@ static int mv310_suspend(struct device *dev)
 	struct mv310_hdmi *hdmi = dev_get_drvdata(dev);
 	bool abort;
 
+	struct drm_connector *connector;
+	struct drm_device *drm;
+
 	mutex_lock(&hdmi->lock);
 	hdmi->hdcp_requested = false;
+	hdmi->hdcp_fw_loaded = false;
 	gk6323_hdcp_stop_locked(hdmi);
+	connector = hdmi->hdcp_connector;
+	drm = hdmi->bridge.dev;
 	mutex_unlock(&hdmi->lock);
 	cancel_delayed_work_sync(&hdmi->hdcp_work);
-	if (hdmi->hdcp_connector && hdmi->bridge.dev) {
-		struct drm_device *drm = hdmi->bridge.dev;
-
+	if (connector && drm) {
 		if (!drm_modeset_lock(&drm->mode_config.connection_mutex,
 				      NULL)) {
-			if (hdmi->hdcp_connector->state->content_protection ==
+			if (connector->state &&
+			    connector->state->content_protection ==
 			    DRM_MODE_CONTENT_PROTECTION_ENABLED)
 				drm_hdcp_update_content_protection(
-					hdmi->hdcp_connector,
+					connector,
 					DRM_MODE_CONTENT_PROTECTION_DESIRED);
 			drm_modeset_unlock(&drm->mode_config.connection_mutex);
 		}
@@ -2088,15 +2136,18 @@ static int mv310_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to register HDMI codec\n");
 	if (hdmi->hdcp_available) {
+		const struct firmware *fw = NULL;
 		u8 ver[4];
 
-		mutex_lock(&hdmi->lock);
-		if (!gk6323_hdcp_load_mcu(hdmi, ver, true)) {
-			dev_info(dev, "HDCP 2.2 MCU v%u.%u.%u.%u verified\n",
-				 ver[0], ver[1], ver[2], ver[3]);
+		if (!firmware_request_nowarn(&fw, GK6323_HDCP22_FW, dev)) {
+			mutex_lock(&hdmi->lock);
+			if (!gk6323_hdcp_load_mcu_fw(hdmi, fw, ver))
+				dev_info(dev, "HDCP 2.2 MCU v%u.%u.%u.%u verified\n",
+					 ver[0], ver[1], ver[2], ver[3]);
 			gk6323_hdcp_stop_locked(hdmi);
+			mutex_unlock(&hdmi->lock);
+			release_firmware(fw);
 		}
-		mutex_unlock(&hdmi->lock);
 	}
 	dev_info(dev, "registered hisiv100 HDMI bridge (%s HPD), sink %s\n",
 		 hdmi->irq >= 0 ? "AON IRQ" : "polled",

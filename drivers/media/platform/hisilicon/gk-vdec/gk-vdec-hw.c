@@ -48,9 +48,37 @@
 
 /* VDH wrapper registers (0xf8c3a000) */
 #define GK_WRAP_CLOCK		0x0004
+#define GK_WRAP_CLOCK_MASK	0x3fffU
+#define GK_WRAP_CLOCK_VAL	0x2aaaU
 #define GK_WRAP_REQ		0x000c
 #define GK_WRAP_ACK		0x0014
 #define GK_WRAP_RESET_VDH	BIT(1)
+
+/* MDMA0 registers (0xf8c3a600) */
+#define GK_MDMA_START		0x0600
+#define GK_MDMA_MSG		0x0604
+#define GK_MDMA_CFG		0x0608
+#define GK_MDMA_TAG		0x060c
+#define GK_MDMA_CANCEL		0x0610
+#define GK_MDMA_MASK		0x0614
+#define GK_MDMA_CLEAR		0x0618
+#define GK_MDMA_STATUS		0x061c
+#define GK_MDMA_DONE		BIT(0)
+#define GK_MDMA_CANCEL_ACK	BIT(16)
+
+/*
+ * GK6323V100C VC-1 Bit-Plane Decoder (BPD) at wrapper + 0x700 (0xf8c3a700),
+ * verified against factory bpd_open / bpd_process / bpd_cancel.
+ */
+#define GK_BPD_OFF		0x0700U
+#define GK_BPD_START		0x00U
+#define GK_BPD_CFG(n)		(0x04U + (n) * 4U)
+#define GK_BPD_INT_MASK		0x34U
+#define GK_BPD_STATE		0x40U
+#define GK_BPD_OUT0		0x50U
+#define GK_BPD_OUT1		0x54U
+#define GK_BPD_CANCEL		0x58U
+#define GK_BPD_INT_CLR		0x5cU
 
 /* CRG register (0xf8a22000 + 0x78) */
 #define GK_CRG_VDH_CLK		0x0078
@@ -137,20 +165,31 @@ static int gk_vdec_open_clock(struct gk_vdec_dev *vdec)
 		return ret;
 
 	val = readl(vdec->wrap + GK_WRAP_CLOCK);
-	val = (val & ~0x3fffU) | 0x2aaaU;
+	val = (val & ~GK_WRAP_CLOCK_MASK) | GK_WRAP_CLOCK_VAL;
 	writel(val, vdec->wrap + GK_WRAP_CLOCK);
+	return 0;
+}
+
+static int gk_vdec_ensure_clock(struct gk_vdec_dev *vdec)
+{
+	if ((readl(vdec->wrap + GK_WRAP_CLOCK) & GK_WRAP_CLOCK_MASK) !=
+	    GK_WRAP_CLOCK_VAL)
+		return gk_vdec_open_clock(vdec);
 	return 0;
 }
 
 int gk_vdec_hw_reset(struct gk_vdec_dev *vdec)
 {
-	u32 bsp_mask = readl(vdec->core + GK_BSP_MASK);
-	u32 pxp_mask = readl(vdec->core + GK_PXP_MASK);
+	u32 bsp_mask, pxp_mask;
 	u32 req, ack;
-	int rise, fall;
+	int rise, fall, ret;
 
-	if (!(readl(vdec->wrap + GK_WRAP_CLOCK) & 3U))
-		gk_vdec_open_clock(vdec);
+	ret = gk_vdec_ensure_clock(vdec);
+	if (ret)
+		return ret;
+
+	bsp_mask = readl(vdec->core + GK_BSP_MASK);
+	pxp_mask = readl(vdec->core + GK_PXP_MASK);
 
 	req = readl(vdec->wrap + GK_WRAP_REQ);
 	writel(req | GK_WRAP_RESET_VDH, vdec->wrap + GK_WRAP_REQ);
@@ -165,6 +204,10 @@ int gk_vdec_hw_reset(struct gk_vdec_dev *vdec)
 			rise, fall, ack);
 		return rise ?: fall;
 	}
+
+	ret = gk_vdec_ensure_clock(vdec);
+	if (ret)
+		return ret;
 
 	writel(bsp_mask, vdec->core + GK_BSP_MASK);
 	writel(pxp_mask, vdec->core + GK_PXP_MASK);
@@ -182,17 +225,6 @@ static void gk_vdec_program_smmu(struct gk_vdec_dev *vdec)
 }
 
 /* MDMA0 shares the VDH wrapper clock, SMMU and submission lock. */
-#define GK_MDMA_START		0x600
-#define GK_MDMA_MSG		0x604
-#define GK_MDMA_CFG		0x608
-#define GK_MDMA_TAG		0x60c
-#define GK_MDMA_CANCEL		0x610
-#define GK_MDMA_MASK		0x614
-#define GK_MDMA_CLEAR		0x618
-#define GK_MDMA_STATUS		0x61c
-#define GK_MDMA_DONE		BIT(0)
-#define GK_MDMA_CANCEL_ACK	BIT(16)
-
 static irqreturn_t gk_vdec_mdma_irq(int irq, void *data)
 {
 	struct gk_vdec_dev *vdec = data;
@@ -227,7 +259,11 @@ int gk_vdec_hw_mdma(struct gk_vdec_dev *vdec, dma_addr_t msg)
 		return -EINVAL;
 
 	mutex_lock(&vdec->hw_lock);
-	ret = gk_vdec_open_clock(vdec);
+	if (vdec->suspended) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+	ret = gk_vdec_ensure_clock(vdec);
 	if (ret)
 		goto unlock;
 	gk_vdec_program_smmu(vdec);
@@ -303,8 +339,15 @@ int gk_vdec_hw_submit(struct gk_vdec_dev *vdec, dma_addr_t down_dma,
 		return -EINVAL;
 
 	mutex_lock(&vdec->hw_lock);
+	if (vdec->suspended) {
+		ret = -EBUSY;
+		goto unlock;
+	}
 
-	/* Ensure SMMU stays programmed (in case of prior reset/power state) */
+	/* Ensure wrapper clock gate (0xf8c3a004[13:0] = 0x2aaa) and SMMU stay programmed */
+	ret = gk_vdec_ensure_clock(vdec);
+	if (ret)
+		goto unlock;
 	if (readl(vdec->mmu + GK_MMU_CTRL) != GK_MMU_TRANSLATE ||
 	    readl(vdec->mmu + GK_MMU_ROOT) != lower_32_bits(vdec->smmu_pt.dma))
 		gk_vdec_program_smmu(vdec);
@@ -394,23 +437,10 @@ int gk_vdec_hw_submit(struct gk_vdec_dev *vdec, dma_addr_t down_dma,
 	else
 		atomic64_inc(&vdec->jobs_err);
 
+unlock:
 	mutex_unlock(&vdec->hw_lock);
 	return ret;
 }
-
-/*
- * GK6323V100C VC-1 Bit-Plane Decoder (BPD) at wrapper + 0x700 (0xf8c3a700),
- * verified against factory bpd_open / bpd_process / bpd_cancel.
- */
-#define GK_BPD_OFF		0x700U
-#define GK_BPD_START		0x00U
-#define GK_BPD_CFG(n)		(0x04U + (n) * 4U)
-#define GK_BPD_INT_MASK		0x34U
-#define GK_BPD_STATE		0x40U
-#define GK_BPD_OUT0		0x50U
-#define GK_BPD_OUT1		0x54U
-#define GK_BPD_CANCEL		0x58U
-#define GK_BPD_INT_CLR		0x5cU
 
 int gk_vdec_hw_run_bpd(struct gk_vdec_dev *vdec, const u32 cfg[12],
 		       u32 *state, u32 *out0, u32 *out1)
@@ -421,9 +451,16 @@ int gk_vdec_hw_run_bpd(struct gk_vdec_dev *vdec, const u32 cfg[12],
 	int ret;
 
 	mutex_lock(&vdec->hw_lock);
+	if (vdec->suspended) {
+		mutex_unlock(&vdec->hw_lock);
+		return -EBUSY;
+	}
 
-	if (!(readl(vdec->wrap + GK_WRAP_CLOCK) & 3U))
-		gk_vdec_open_clock(vdec);
+	ret = gk_vdec_ensure_clock(vdec);
+	if (ret) {
+		mutex_unlock(&vdec->hw_lock);
+		return ret;
+	}
 	if (readl(vdec->mmu + GK_MMU_CTRL) != GK_MMU_TRANSLATE ||
 	    readl(vdec->mmu + GK_MMU_ROOT) != lower_32_bits(vdec->smmu_pt.dma))
 		gk_vdec_program_smmu(vdec);
@@ -595,13 +632,96 @@ err_pt:
 	return ret;
 }
 
+int gk_vdec_hw_suspend(struct gk_vdec_dev *vdec)
+{
+	void __iomem *bpd = vdec->wrap + GK_BPD_OFF;
+
+	mutex_lock(&vdec->hw_lock);
+	if (vdec->suspended) {
+		mutex_unlock(&vdec->hw_lock);
+		return 0;
+	}
+	vdec->suspended = true;
+
+	writel(1, vdec->core + GK_BSP_MASK);
+	writel(1, vdec->core + GK_BSP_CLEAR);
+	writel(7, vdec->core + GK_PXP_MASK);
+	writel(7, vdec->core + GK_PXP_CLEAR);
+	writel(GK_MMU_FAULTS, vdec->mmu + GK_MMU_MASK);
+	writel(GK_MMU_FAULTS, vdec->mmu + GK_MMU_CLEAR);
+	writel(0xffffffffU, bpd + GK_BPD_INT_MASK);
+	writel(0xffffffffU, bpd + GK_BPD_INT_CLR);
+	if (vdec->mdma_irq > 0) {
+		writel(GK_MDMA_DONE, vdec->wrap + GK_MDMA_MASK);
+		writel(GK_MDMA_DONE, vdec->wrap + GK_MDMA_CLEAR);
+	}
+
+	disable_irq(vdec->pxp_irq);
+	disable_irq(vdec->smmu_irq);
+	if (vdec->mdma_irq > 0)
+		disable_irq(vdec->mdma_irq);
+
+	mutex_unlock(&vdec->hw_lock);
+	return 0;
+}
+
+int gk_vdec_hw_resume(struct gk_vdec_dev *vdec)
+{
+	void __iomem *bpd = vdec->wrap + GK_BPD_OFF;
+	int ret;
+
+	mutex_lock(&vdec->hw_lock);
+	if (!vdec->suspended) {
+		mutex_unlock(&vdec->hw_lock);
+		return 0;
+	}
+
+	/* Unconditionally restore CRG 0x78 and wrapper clock gate 0xf8c3a004 = 0x2aaa */
+	ret = gk_vdec_open_clock(vdec);
+	if (!ret)
+		ret = gk_vdec_hw_reset(vdec);
+	if (!ret)
+		ret = gk_vdec_open_clock(vdec);
+	if (ret) {
+		dev_err(vdec->dev, "VDH resume clock/reset restore failed: %d\n",
+			ret);
+		mutex_unlock(&vdec->hw_lock);
+		return ret;
+	}
+
+	writel(1, vdec->core + GK_BSP_MASK);
+	writel(1, vdec->core + GK_BSP_CLEAR);
+	writel(7, vdec->core + GK_PXP_MASK);
+	writel(7, vdec->core + GK_PXP_CLEAR);
+	writel(0xffffffffU, bpd + GK_BPD_INT_MASK);
+	writel(0xffffffffU, bpd + GK_BPD_INT_CLR);
+	if (vdec->mdma_irq > 0) {
+		writel(GK_MDMA_DONE, vdec->wrap + GK_MDMA_MASK);
+		writel(GK_MDMA_DONE, vdec->wrap + GK_MDMA_CLEAR);
+	}
+
+	gk_vdec_program_smmu(vdec);
+	writel(0, vdec->core + GK_PXP_MASK);
+
+	vdec->suspended = false;
+	enable_irq(vdec->pxp_irq);
+	enable_irq(vdec->smmu_irq);
+	if (vdec->mdma_irq > 0)
+		enable_irq(vdec->mdma_irq);
+
+	mutex_unlock(&vdec->hw_lock);
+	return 0;
+}
+
 void gk_vdec_hw_deinit(struct gk_vdec_dev *vdec)
 {
 	mutex_lock(&vdec->hw_lock);
-	writel(7, vdec->core + GK_PXP_MASK);
-	writel(GK_MMU_FAULTS, vdec->mmu + GK_MMU_MASK);
-	gk_vdec_hw_reset(vdec);
-	writel(0, vdec->mmu + GK_MMU_CTRL);
+	if (!vdec->suspended) {
+		writel(7, vdec->core + GK_PXP_MASK);
+		writel(GK_MMU_FAULTS, vdec->mmu + GK_MMU_MASK);
+		gk_vdec_hw_reset(vdec);
+		writel(0, vdec->mmu + GK_MMU_CTRL);
+	}
 	mutex_unlock(&vdec->hw_lock);
 
 	gk_vdec_dma_free(vdec, &vdec->ext_mem);

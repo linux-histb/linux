@@ -37,6 +37,12 @@
 #define INTMS_SYMBRCV		(BIT(24) | BIT(8))
 #define INTMS_TIMEOUT		(BIT(25) | BIT(9))
 #define INTMS_OVERFLOW		(BIT(26) | BIT(10))
+#define INTMS_SYMBRCV_MASKED	BIT(24)
+#define INTMS_TIMEOUT_MASKED	BIT(25)
+#define INTMS_OVERFLOW_MASKED	BIT(26)
+#define INTMS_HW_RCV		BIT(16)
+#define INTMS_HW_MASK		GENMASK(19, 16)
+#define INT_CLR_HW_SHIFT	16
 #define INT_CLR_OVERFLOW	BIT(18)
 #define INT_CLR_TIMEOUT		BIT(17)
 #define INT_CLR_RCV		BIT(16)
@@ -285,11 +291,14 @@ static irqreturn_t hix5hd2_ir_rx_interrupt(int irq, void *data)
 	u32 irq_clear = 0;
 	u32 irq_sr, i;
 	struct hix5hd2_ir_priv *priv = data;
+	u32 mask_ovf = priv->socdata->irq_mask ? INTMS_OVERFLOW_MASKED : INTMS_OVERFLOW;
+	u32 mask_rcv = priv->socdata->irq_mask ? INTMS_SYMBRCV_MASKED : INTMS_SYMBRCV;
+	u32 mask_to = priv->socdata->irq_mask ? INTMS_TIMEOUT_MASKED : INTMS_TIMEOUT;
 	bool events = false;
 	bool handled = false;
 
 	irq_sr = readl(priv->base + IR_INTS);
-	if (irq_sr & INTMS_OVERFLOW) {
+	if (irq_sr & mask_ovf) {
 		handled = true;
 		events = true;
 		/*
@@ -307,7 +316,7 @@ static irqreturn_t hix5hd2_ir_rx_interrupt(int irq, void *data)
 				     IR_CFG_INT_THRESHOLD);
 	}
 
-	if ((irq_sr & INTMS_SYMBRCV) || (irq_sr & INTMS_TIMEOUT)) {
+	if ((irq_sr & mask_rcv) || (irq_sr & mask_to)) {
 		struct ir_raw_event ev = {};
 
 		handled = true;
@@ -335,16 +344,24 @@ static irqreturn_t hix5hd2_ir_rx_interrupt(int irq, void *data)
 		}
 
 		/* A timeout can arrive after the last FIFO symbol was drained. */
-		if ((irq_sr & INTMS_TIMEOUT) && !priv->rdev->idle) {
+		if ((irq_sr & mask_to) && !priv->rdev->idle) {
 			ev.duration = priv->rdev->timeout;
 			ev.pulse = false;
 			ir_raw_event_store_with_filter(priv->rdev, &ev);
 		}
 
-		if (irq_sr & INTMS_SYMBRCV)
+		if (irq_sr & mask_rcv)
 			irq_clear |= INT_CLR_RCV;
-		if (irq_sr & INTMS_TIMEOUT)
+		if (irq_sr & mask_to)
 			irq_clear |= INT_CLR_TIMEOUT;
+	}
+
+	/* Clear spurious hardware-decode status bits without masking raw IR. */
+	if (priv->socdata->irq_mask && (irq_sr & INTMS_HW_MASK)) {
+		if (irq_sr & INTMS_HW_RCV)
+			readl(priv->base + IR_DATAL);
+		irq_clear |= (irq_sr & INTMS_HW_MASK) >> INT_CLR_HW_SHIFT;
+		handled = true;
 	}
 
 	if (!handled) {

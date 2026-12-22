@@ -11,6 +11,7 @@
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/property.h>
 #include <linux/string.h>
 
@@ -31,6 +32,7 @@ struct histb_rng_data {
 	u32 data_count_mask;
 	u32 alarm_mask;
 	bool has_depth;
+	bool gk6323;
 };
 
 struct histb_rng_priv {
@@ -102,32 +104,45 @@ static int histb_rng_read(struct hwrng *rng, void *data, size_t max, bool wait)
 {
 	struct histb_rng_priv *priv = container_of(rng, typeof(*priv), rng);
 	void __iomem *base = priv->base;
+	unsigned int max_tries = priv->data->gk6323 ? 64 : 1;
+
+	if (priv->data->gk6323 &&
+	    !(readl_relaxed(base + RNG_CTRL) & RNG_V200_DRBG_ENABLE))
+		priv->data->init(base, 144);
 
 	max = min_t(size_t, max, INT_MAX);
 	for (size_t i = 0; i < max; i += sizeof(u32)) {
-		u32 stat = readl_relaxed(base + RNG_STAT);
-		int ret;
-		u32 value;
+		unsigned int try;
+		u32 value = 0;
 
-		if (stat & priv->data->alarm_mask) {
-			dev_err_ratelimited(priv->dev, "hardware alarm: %#x\n",
-					    stat & priv->data->alarm_mask);
-			return -EIO;
-		}
+		for (try = 0; try < max_tries; try++) {
+			u32 stat = readl_relaxed(base + RNG_STAT);
+			int ret;
 
-		if (!(stat & priv->data->data_count_mask)) {
-			if (!wait)
-				return i;
-			ret = histb_rng_wait(priv);
-			if (ret) {
-				if (ret == -EIO)
-					return ret;
-				pr_err("failed to generate random number, generated %zu\n",
-				       i);
-				return i ? (int)i : -ETIMEDOUT;
+			if (stat & priv->data->alarm_mask) {
+				dev_err_ratelimited(priv->dev, "hardware alarm: %#x\n",
+						    stat & priv->data->alarm_mask);
+				return -EIO;
 			}
+
+			if (!(stat & priv->data->data_count_mask)) {
+				if (!wait)
+					return i;
+				ret = histb_rng_wait(priv);
+				if (ret) {
+					if (ret == -EIO)
+						return ret;
+					pr_err("failed to generate random number, generated %zu\n",
+					       i);
+					return i ? (int)i : -ETIMEDOUT;
+				}
+			}
+			value = readl_relaxed(base + RNG_NUMBER);
+			if (!priv->data->gk6323 || (value != 0 && value != ~0U))
+				break;
 		}
-		value = readl_relaxed(base + RNG_NUMBER);
+		if (try == max_tries)
+			return i ? (int)i : -EIO;
 		memcpy(data + i, &value, min_t(size_t, sizeof(value), max - i));
 	}
 
@@ -206,6 +221,7 @@ static const struct histb_rng_data histb_rng_gk6323_data = {
 	.init = histb_rng_gk6323_init,
 	.data_count_mask = RNG_V200_DATA_COUNT,
 	.alarm_mask = RNG_V200_ALARMS,
+	.gk6323 = true,
 };
 
 static int histb_rng_probe(struct platform_device *pdev)
@@ -257,12 +273,23 @@ static const struct of_device_id histb_rng_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, histb_rng_of_match);
 
+static int histb_rng_resume(struct device *dev)
+{
+	struct histb_rng_priv *priv = dev_get_drvdata(dev);
+
+	priv->data->init(priv->base, 144);
+	return histb_rng_wait(priv);
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(histb_rng_pm_ops, NULL, histb_rng_resume);
+
 static struct platform_driver histb_rng_driver = {
 	.probe = histb_rng_probe,
 	.driver = {
 		.name = "histb-rng",
 		.of_match_table = histb_rng_of_match,
 		.dev_groups = histb_rng_groups,
+		.pm = pm_sleep_ptr(&histb_rng_pm_ops),
 	},
 };
 

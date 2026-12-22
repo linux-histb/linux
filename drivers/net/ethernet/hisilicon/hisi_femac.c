@@ -917,6 +917,38 @@ static int gk6323_ld_offset(struct device_node *phy)
 	return 5;
 }
 
+static int gk6323_fephy_otp_trim(struct device_node *phy, u32 *trim)
+{
+	struct nvmem_cell *cell;
+	size_t len;
+	void *buf;
+	u32 raw;
+
+	if (!IS_ENABLED(CONFIG_NVMEM) ||
+	    of_property_match_string(phy, "nvmem-cell-names", "fephy-otp") < 0)
+		return 0;
+
+	cell = of_nvmem_cell_get(phy, "fephy-otp");
+	if (IS_ERR(cell))
+		return PTR_ERR(cell);
+
+	buf = nvmem_cell_read(cell, &len);
+	nvmem_cell_put(cell);
+	if (IS_ERR(buf))
+		return PTR_ERR(buf);
+	if (len != sizeof(raw)) {
+		kfree(buf);
+		return -EINVAL;
+	}
+	raw = get_unaligned_le32(buf);
+	kfree(buf);
+
+	*trim = raw ? (((raw >> 11) & 0x1f) |
+		       (((raw >> 8) & 0x7) << 8) |
+		       ((raw & 0x3f) << 16)) : 0x16030e;
+	return 1;
+}
+
 static int hisi_femac_festa_trim(struct hisi_femac_priv *priv)
 {
 	static const u16 masks[] = { 0x1f, 0x7, 0x3f };
@@ -1203,8 +1235,15 @@ static int hisi_femac_sf_init(struct hisi_femac_priv *priv)
 					  (((raw >> 8) & 0x7) << 8) |
 					  ((raw & 0x3f) << 16)) : 0x16030e;
 	of_node_put(trim);
-	/* Resolve fephy-trim before MDIO scan so fw_devlink does not defer FESTA into genphy. */
+	/* Resolve FEPHY OTP trim before MDIO scan so fw_devlink does not defer FESTA. */
 	if (priv->soc->gk6323) {
+		if (!priv->trim) {
+			ret = gk6323_fephy_otp_trim(phy, &priv->trim);
+			if (ret < 0) {
+				dev_err_probe(dev, ret, "failed to read FEPHY OTP trim\n");
+				goto put_nodes;
+			}
+		}
 		ret = gk6323_ld_offset(phy);
 		if (ret < 0) {
 			dev_err_probe(dev, ret, "failed to read FEPHY trim selector\n");

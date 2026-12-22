@@ -7,6 +7,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/spi/spi-mem.h>
 
 #define FMC_CFG			0x00
@@ -38,6 +39,8 @@
 #define FMC_OP_WRITE		BIT(5)
 #define FMC_OP_READ		BIT(2)
 #define FMC_OP_START		BIT(0)
+#define FMC_LP_CTRL		0x48
+#define FMC_LP_AUTO_GATE	GENMASK(3, 0)
 #define FMC_ECC_OFFSET		0x70
 
 struct gk6323_fmc {
@@ -171,6 +174,7 @@ static int gk6323_fmc_probe(struct platform_device *pdev)
 	fmc->clk = devm_clk_get(dev, NULL);
 	if (IS_ERR(fmc->clk))
 		return dev_err_probe(dev, PTR_ERR(fmc->clk), "cannot get FMC clock\n");
+	platform_set_drvdata(pdev, fmc);
 	ret = clk_prepare_enable(fmc->clk);
 	if (ret)
 		return ret;
@@ -178,6 +182,7 @@ static int gk6323_fmc_probe(struct platform_device *pdev)
 	writel(0, fmc->base + FMC_INT_EN);
 	writel(FMC_INTERRUPTS, fmc->base + FMC_INT_CLR);
 	writel(0x6f, fmc->base + FMC_TIMING);
+	writel(FMC_LP_AUTO_GATE, fmc->base + FMC_LP_CTRL);
 	clk_disable_unprepare(fmc->clk);
 
 	ctlr->dev.of_node = dev->of_node;
@@ -190,6 +195,24 @@ static int gk6323_fmc_probe(struct platform_device *pdev)
 	return devm_spi_register_controller(dev, ctlr);
 }
 
+static int gk6323_fmc_resume(struct device *dev)
+{
+	struct gk6323_fmc *fmc = dev_get_drvdata(dev);
+	int ret;
+
+	ret = clk_prepare_enable(fmc->clk);
+	if (ret)
+		return ret;
+	writel(0, fmc->base + FMC_INT_EN);
+	writel(FMC_INTERRUPTS, fmc->base + FMC_INT_CLR);
+	writel(0x6f, fmc->base + FMC_TIMING);
+	writel(FMC_LP_AUTO_GATE, fmc->base + FMC_LP_CTRL);
+	clk_disable_unprepare(fmc->clk);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(gk6323_fmc_pm_ops, NULL, gk6323_fmc_resume);
+
 static const struct of_device_id gk6323_fmc_match[] = {
 	{ .compatible = "goke,gk6323v100c-fmc" },
 	{ }
@@ -201,6 +224,7 @@ static struct platform_driver gk6323_fmc_driver = {
 	.driver = {
 		.name = "gk6323-fmc",
 		.of_match_table = gk6323_fmc_match,
+		.pm = pm_sleep_ptr(&gk6323_fmc_pm_ops),
 	},
 };
 module_platform_driver(gk6323_fmc_driver);

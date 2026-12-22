@@ -167,6 +167,7 @@ struct gk_vdec_dev {
 	u32 irq_reports;
 	u32 irq_mmu_fault;
 	bool irq_active;
+	bool suspended;
 	u16 job_seq;
 
 	/* Shared local SMMU page table & fault sinks */
@@ -315,6 +316,8 @@ static inline u32 gk_vdec_down_get(const void *down, u32 offset)
 /* Hardware engine interface (gk-vdec-hw.c) */
 int gk_vdec_hw_init(struct gk_vdec_dev *vdec, struct platform_device *pdev);
 void gk_vdec_hw_deinit(struct gk_vdec_dev *vdec);
+int gk_vdec_hw_suspend(struct gk_vdec_dev *vdec);
+int gk_vdec_hw_resume(struct gk_vdec_dev *vdec);
 int gk_vdec_hw_reset(struct gk_vdec_dev *vdec);
 int gk_vdec_hw_mdma(struct gk_vdec_dev *vdec, dma_addr_t msg);
 int gk_vdec_hw_submit(struct gk_vdec_dev *vdec, dma_addr_t down_dma,

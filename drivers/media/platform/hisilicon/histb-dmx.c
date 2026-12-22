@@ -64,8 +64,11 @@
 #define HISTB_OQ_IRQ_THRESHOLD		1
 
 #define GK6323_DMX_POWER		0x0a30
+#define GK6323_DMX_CLK_DVB		BIT(14)
 #define GK6323_DMX_POWER_MASK		(GENMASK(9, 0) | GENMASK(15, 14) | GENMASK(25, 24))
 #define GK6323_DMX_POWER_DEFAULT	(GENMASK(2, 1) | GENMASK(25, 24))
+#define GK6323_DMX_RAM_CLK_AUTO0	0x0a38
+#define GK6323_DMX_RAM_CLK_AUTO1	0xc158
 
 #define HISTB_TS_INTERFACE(port)	(0x1100 + (port) * 0x100)
 #define HISTB_TS_DUMMY_FORCE(port)	(0x11d0 + (port) * 0x100)
@@ -2836,9 +2839,19 @@ static int histb_dmx_hw_initialize(struct histb_dmx *dmx)
 	if (ret)
 		return ret;
 
-	if (dmx->soc->has_power_control)
+	if (dmx->soc->has_power_control) {
+		u32 pwr = GK6323_DMX_POWER_DEFAULT;
+
+		for (port = 0; port < HISTB_DMX_MAX_INPUTS; port++)
+			if (dmx->inputs[port].dmx) {
+				pwr |= GK6323_DMX_CLK_DVB;
+				break;
+			}
 		histb_dmx_update_bits(dmx, GK6323_DMX_POWER, GK6323_DMX_POWER_MASK,
-				      GK6323_DMX_POWER_DEFAULT);
+				      pwr);
+		histb_dmx_update_bits(dmx, GK6323_DMX_RAM_CLK_AUTO0, BIT(0), BIT(0));
+		histb_dmx_update_bits(dmx, GK6323_DMX_RAM_CLK_AUTO1, BIT(15), BIT(15));
+	}
 
 	/* Do not inherit Fastboot interrupt ownership across the reset handoff. */
 	histb_dmx_mask_all_interrupts(dmx);

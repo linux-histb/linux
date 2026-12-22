@@ -196,6 +196,7 @@ struct hi3798cv200_aiao {
 	struct reset_control *reset;
 	/* One clock/reset lifetime for the controller, independent of opens. */
 	bool powered;
+	bool hdmi_multichannel;
 	int irq;
 	unsigned int spdif_pad;
 	/* Protects ownership, mixer defaults and shared register updates. */
@@ -684,7 +685,7 @@ static int hi3798cv200_aiao_hw_params(struct snd_soc_component *component,
 	if (spdif && channels != 2)
 		return -EINVAL;
 	if (!spdif && channels != 2 &&
-	    (!stream->hdmi || stream->tx_channel != 3 ||
+	    (!stream->hdmi || !aiao->hdmi_multichannel ||
 	     (channels != 6 && channels != 8)))
 		return -EINVAL;
 	if (!IS_ALIGNED(runtime->dma_addr, AIAO_BUFFER_ALIGN) ||
@@ -763,7 +764,8 @@ static int hi3798cv200_aiao_hw_params(struct snd_soc_component *component,
 	config->spdif = spdif;
 	config->frame_bytes = hw_channels * sample_bytes;
 	config->hdmi_bypass = !spdif && stream->hdmi &&
-			      stream->tx_channel == 3;
+			      (stream->tx_channel == 3 ||
+			       (aiao->hdmi_multichannel && channels > 2));
 	if (spdif)
 		aiao_build_cs(aiao, substream, config, config->cs);
 	config->dsp_ctrl = aiao_dsp_ctrl_value(config);
@@ -1283,7 +1285,7 @@ static int hi3798cv200_aiao_dai_startup(struct snd_pcm_substream *substream,
 {
 	struct hi3798cv200_aiao *aiao = snd_soc_dai_get_drvdata(dai);
 
-	if (dai->id == 1 && aiao->streams[1].tx_channel == 3)
+	if (dai->id == 1 && aiao->hdmi_multichannel)
 		return snd_pcm_hw_constraint_list(substream->runtime, 0,
 					       SNDRV_PCM_HW_PARAM_CHANNELS,
 					       &aiao_hdmi_channel_list);
@@ -1577,6 +1579,7 @@ static int hi3798cv200_aiao_probe(struct platform_device *pdev)
 	hdmi->hdmi = true;
 	hdmi->tx_channel = mv310_like ? 2 : 3;
 	hdmi->top_irq = BIT(16 + hdmi->tx_channel);
+	aiao->hdmi_multichannel = !mv310_like || gk6323;
 
 	spdif->spdif = true;
 	spdif->tx_channel = 1;

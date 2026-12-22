@@ -10,6 +10,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <media/v4l2-event.h>
@@ -1737,6 +1738,28 @@ static struct attribute *gk_vdec_attrs[] = {
 };
 ATTRIBUTE_GROUPS(gk_vdec);
 
+static int gk_vdec_suspend(struct device *dev)
+{
+	struct gk_vdec_dev *vdec = dev_get_drvdata(dev);
+
+	v4l2_m2m_suspend(vdec->m2m_dev);
+	return gk_vdec_hw_suspend(vdec);
+}
+
+static int gk_vdec_resume(struct device *dev)
+{
+	struct gk_vdec_dev *vdec = dev_get_drvdata(dev);
+	int ret;
+
+	ret = gk_vdec_hw_resume(vdec);
+	if (!ret)
+		v4l2_m2m_resume(vdec->m2m_dev);
+	return ret;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(gk_vdec_pm_ops, gk_vdec_suspend,
+				gk_vdec_resume);
+
 static const struct of_device_id gk_vdec_dt_ids[] = {
 	{ .compatible = "goke,gk6323v100c-vdec" },
 	{ /* sentinel */ }
@@ -1750,6 +1773,7 @@ static struct platform_driver gk_vdec_driver = {
 		.name		= GK_VDEC_NAME,
 		.of_match_table	= gk_vdec_dt_ids,
 		.dev_groups	= gk_vdec_groups,
+		.pm		= pm_sleep_ptr(&gk_vdec_pm_ops),
 	},
 };
 module_platform_driver(gk_vdec_driver);

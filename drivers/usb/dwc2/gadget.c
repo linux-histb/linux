@@ -5153,6 +5153,30 @@ int dwc2_hsotg_suspend(struct dwc2_hsotg *hsotg)
 	return 0;
 }
 
+void dwc2_hsotg_power_loss_recover(struct dwc2_hsotg *hsotg)
+{
+	unsigned long flags;
+	int ep;
+
+	spin_lock_irqsave(&hsotg->lock, flags);
+	if (hsotg->driver) {
+		dwc2_hsotg_disconnect(hsotg);
+		hsotg->gadget.speed = USB_SPEED_UNKNOWN;
+	}
+	hsotg->bus_suspended = false;
+	hsotg->lx_state = DWC2_L0;
+	spin_unlock_irqrestore(&hsotg->lock, flags);
+
+	if (hsotg->driver) {
+		for (ep = 1; ep < hsotg->num_of_eps; ep++) {
+			if (hsotg->eps_in[ep])
+				dwc2_hsotg_ep_disable_lock(&hsotg->eps_in[ep]->ep);
+			if (hsotg->eps_out[ep])
+				dwc2_hsotg_ep_disable_lock(&hsotg->eps_out[ep]->ep);
+		}
+	}
+}
+
 int dwc2_hsotg_resume(struct dwc2_hsotg *hsotg)
 {
 	unsigned long flags;

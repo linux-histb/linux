@@ -730,6 +730,7 @@ static int dwc2_restore_critical_registers(struct dwc2_hsotg *hsotg)
 static int __maybe_unused dwc2_resume(struct device *dev)
 {
 	struct dwc2_hsotg *dwc2 = dev_get_drvdata(dev);
+	bool power_lost = false;
 	int ret = 0;
 
 	if (!dwc2->ll_hw_enabled)
@@ -749,6 +750,7 @@ static int __maybe_unused dwc2_resume(struct device *dev)
 	 * registers must be restored.
 	 */
 	if (!(dwc2_readl(dwc2, GUSBCFG) & GUSBCFG_TOUTCAL_MASK)) {
+		power_lost = true;
 		ret = dwc2_restore_critical_registers(dwc2);
 		if (ret)
 			return ret;
@@ -786,8 +788,18 @@ static int __maybe_unused dwc2_resume(struct device *dev)
 		dwc2_drd_resume(dwc2);
 	}
 
-	if (dwc2_is_device_mode(dwc2))
+	if (dwc2_is_device_mode(dwc2)) {
+		/*
+		 * After full controller power loss without hibernation/PPD
+		 * (e.g. true S3), a gadget that entered DWC2_L2 before suspend
+		 * skipped disconnect/EP teardown and would otherwise skip
+		 * re-init in dwc2_hsotg_resume().
+		 */
+		if (power_lost && dwc2->lx_state == DWC2_L2 &&
+		    !dwc2->hibernated && !dwc2->in_ppd)
+			dwc2_hsotg_power_loss_recover(dwc2);
 		ret = dwc2_hsotg_resume(dwc2);
+	}
 
 	return ret;
 }

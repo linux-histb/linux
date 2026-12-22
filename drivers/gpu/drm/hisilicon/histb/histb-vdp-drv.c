@@ -14,6 +14,7 @@
 #include <linux/dma-fence.h>
 #include <linux/dma-map-ops.h>
 #include <linux/dma-mapping.h>
+#include <linux/hdmi.h>
 #include <linux/interrupt.h>
 #include <linux/iopoll.h>
 #include <linux/io.h>
@@ -246,7 +247,7 @@
 #define HISTB_VDP_DHD0_VBLANK		BIT(0)
 #define HISTB_VDP_DHD0_UNDERFLOW	BIT(3)
 #define HISTB_VDP_MASTER_ERRORS		GENMASK(31, 30)
-#define HISTB_VDP_ERROR_IRQS		(HISTB_VDP_DHD0_UNDERFLOW | HISTB_VDP_MASTER_ERRORS)
+#define GK6323_DHD0_UNDERFLOW		BIT(29)
 
 #define HISTB_VDP_G0_IFMT		GENMASK(7, 0)
 #define HISTB_VDP_G0_BITEXT		GENMASK(9, 8)
@@ -386,6 +387,9 @@
 #define MV310_MST_OUTSTANDING		0x8000
 #define MV310_MST_CTRL			0x8004
 #define MV310_MST_RCHN_PRIO0		0x8010
+#define GK6323_MST_BUS_ERR_CLR		0x8040
+#define GK6323_MST_BUS_ERR_STA		0x8044
+#define GK6323_SMMU_SCR			0xe000
 #define MV310_GFX_DTV_MODE		0x8980
 #define MV310_GFX_READ_CTRL		0x8a00
 #define MV310_GFX_MAC_CTRL		0x8a04
@@ -476,7 +480,8 @@
 #define GK6323_V0_CSC_CLIP_MAX		0xb084
 #define GK6323_VDAC_LINK		0x0104
 #define GK6323_VDAC_CTRL		0x0120
-#define GK6323_VDAC0			0x0130
+/* Stock rotated VDAC channel map: dac0=0x0134, dac1=0x0138, dac2=0x013c, dac3=0x0130. */
+#define GK6323_VDAC0			0x0134
 #define GK6323_VDAC_DRIVE		0x0150
 #define GK6323_SDATE_CTRL		0xce00
 #define GK6323_SDATE_CHROMA		0xce04
@@ -495,9 +500,6 @@
 #define GK6323_VIDEO_COUNT		2
 #define GK6323_VIDEO_LAYER_STRIDE	0x1000
 #define GK6323_VIDEO_FDR_STRIDE		0x200
-#define GK6323_V0_FETCH_ALIGN		256
-#define GK6323_V0_HD_WIDTH		1280
-#define GK6323_V0_HD_HEIGHT		720
 
 #define MV310_CBM_BKG1			0x0200
 #define MV310_CBM_MIX1			0x0208
@@ -553,6 +555,7 @@ struct histb_vdp_zme {
 	dma_addr_t dma;
 	u32 src_width, src_height, dst_width, dst_height;
 	u8 bank;
+	bool is_420;
 	bool valid;
 };
 
@@ -566,7 +569,9 @@ struct histb_vdp_crtc_state {
 	struct drm_crtc_state base;
 	struct histb_vdp_mixer mixer;
 	u32 plane_updates;
+	enum histb_vdp_hdr_eotf hdr_eotf;
 	bool hdr;
+	bool gk_gfx_sdr_to_hdr;
 	bool inputs_failed;
 };
 
@@ -590,6 +595,8 @@ struct histb_vdp_soc_data {
 	u32 g0_upd;
 	u32 gp0_upd;
 	u32 dhd0_ctrl;
+	u32 dhd0_underflow_irq;
+	u32 master_error_irqs;
 	u32 max_width;
 	u32 max_height;
 	u32 g1_layer_offset;
@@ -604,6 +611,8 @@ static const struct histb_vdp_soc_data histb_cv200_data = {
 	.g0_upd = HISTB_VDP_G0_UPD,
 	.gp0_upd = HISTB_VDP_GP0_UPD,
 	.dhd0_ctrl = HISTB_VDP_DHD0_CTRL,
+	.dhd0_underflow_irq = HISTB_VDP_DHD0_UNDERFLOW,
+	.master_error_irqs = HISTB_VDP_MASTER_ERRORS,
 	.max_width = HISTB_VDP_MAX_WIDTH,
 	.max_height = HISTB_VDP_MAX_HEIGHT,
 	.num_planes = HISTB_VDP_PLANE_COUNT,
@@ -614,6 +623,8 @@ static const struct histb_vdp_soc_data histb_mv310_data = {
 	.g0_upd = MV310_G0_UPD,
 	.gp0_upd = MV310_GP0_UPD,
 	.dhd0_ctrl = MV310_DHD0_CTRL,
+	.dhd0_underflow_irq = HISTB_VDP_DHD0_UNDERFLOW,
+	.master_error_irqs = HISTB_VDP_MASTER_ERRORS,
 	/* BSP 98mv310/vdp_mac_define.c declares GFX0 capacity as 4096x2160. */
 	.max_width = HISTB_VDP_MAX_WIDTH,
 	.max_height = HISTB_VDP_MAX_HEIGHT,
@@ -626,6 +637,8 @@ static const struct histb_vdp_soc_data histb_gk6323_data = {
 	.g0_upd = MV310_G0_UPD,
 	.gp0_upd = MV310_GP0_UPD,
 	.dhd0_ctrl = MV310_DHD0_CTRL,
+	.dhd0_underflow_irq = GK6323_DHD0_UNDERFLOW,
+	.master_error_irqs = 0,
 	.max_width = HISTB_VDP_MAX_WIDTH,
 	.max_height = HISTB_VDP_MAX_HEIGHT,
 	/* Factory GFBG HAL: G1 control at 0x5800, FDR at 0x8c00. */
@@ -734,6 +747,7 @@ struct histb_vdp {
 	unsigned int num_planes;
 	unsigned int close_delay_us;
 	struct reset_control *reset;
+	struct reset_control *div_reset;
 	/* Serializes register snapshots against reset and clock removal. */
 	struct mutex power_lock;
 	atomic64_t underflows;
@@ -775,6 +789,22 @@ static const u32 histb_vdp_v0_formats[] = {
 	DRM_FORMAT_NV21,
 };
 
+static const u32 histb_gk6323_v0_formats[] = {
+	DRM_FORMAT_NV12,
+	DRM_FORMAT_NV21,
+	DRM_FORMAT_NV16,
+	DRM_FORMAT_NV61,
+	DRM_FORMAT_NV15,
+	DRM_FORMAT_P010,
+};
+
+static const u32 histb_gk6323_v1_formats[] = {
+	DRM_FORMAT_NV12,
+	DRM_FORMAT_NV21,
+	DRM_FORMAT_NV16,
+	DRM_FORMAT_NV61,
+};
+
 static const u32 histb_vdp_hdr_formats[] = {
 	DRM_FORMAT_NV12,
 	DRM_FORMAT_NV21,
@@ -793,6 +823,28 @@ static const u64 histb_vdp_v0_modifiers[] = {
 static inline struct histb_vdp *to_histb_vdp(struct drm_device *drm)
 {
 	return container_of(drm, struct histb_vdp, drm);
+}
+
+static u32 histb_vdp_error_irqs(const struct histb_vdp *vdp)
+{
+	return vdp->soc->dhd0_underflow_irq | vdp->soc->master_error_irqs;
+}
+
+static enum histb_vdp_hdr_eotf
+histb_vdp_parse_hdr_eotf(const struct drm_property_blob *blob)
+{
+	const struct hdr_output_metadata *meta;
+
+	if (!blob || blob->length < sizeof(*meta))
+		return HISTB_VDP_HDR_NONE;
+	meta = blob->data;
+	if (meta->metadata_type != HDMI_STATIC_METADATA_TYPE1)
+		return HISTB_VDP_HDR_NONE;
+	if (meta->hdmi_metadata_type1.eotf == HDMI_EOTF_SMPTE_ST2084)
+		return HISTB_VDP_HDR_PQ;
+	if (meta->hdmi_metadata_type1.eotf == HDMI_EOTF_BT_2100_HLG)
+		return HISTB_VDP_HDR_HLG;
+	return HISTB_VDP_HDR_NONE;
 }
 
 static struct histb_vdp_crtc_state *
@@ -1199,10 +1251,10 @@ static void histb_vdp_program_split_gfx(struct histb_vdp *vdp, unsigned int id,
 	writel(0, vdp->base + MV310_GFX_NADDR_L + fdr);
 	writel(fb->pitches[0] / HISTB_VDP_G0_STRIDE_UNIT,
 	       vdp->base + MV310_GFX_STRIDE + fdr);
-	if (id) {
+	if (vdp->soc->g1_layer_offset) {
 		u32 reg = GK6323_GFX_HEAD_STRIDE + fdr;
 
-		/* Factory GFBG SetLayerStride also sets head_stride to 1. */
+		/* Factory GFBG SetLayerStride sets head_stride to 1 on G0 and G1. */
 		writel((readl(vdp->base + reg) & ~GENMASK(15, 0)) | 1,
 		       vdp->base + reg);
 	}
@@ -1251,6 +1303,8 @@ histb_vdp_duplicate_crtc_state(struct drm_simple_display_pipe *pipe)
 	__drm_atomic_helper_crtc_duplicate_state(&pipe->crtc, &state->base);
 	state->mixer = old->mixer;
 	state->hdr = old->hdr;
+	state->hdr_eotf = old->hdr_eotf;
+	state->gk_gfx_sdr_to_hdr = old->gk_gfx_sdr_to_hdr;
 	return &state->base;
 }
 
@@ -1797,10 +1851,9 @@ static int histb_vdp_program_video(struct histb_vdp *vdp, unsigned int id,
 	return 0;
 }
 
-static void histb_gk6323_v0_scaler(struct histb_vdp *vdp, u32 size)
+static void histb_gk6323_v0_ifir_init(struct histb_vdp *vdp)
 {
 	static const s16 ifir[] = {-7, 12, -17, 25, -38, 58, -105, 328};
-	u32 dma = lower_32_bits(vdp->zme[0].dma);
 	void __iomem *base = vdp->base;
 	unsigned int i;
 
@@ -1812,10 +1865,30 @@ static void histb_gk6323_v0_scaler(struct histb_vdp *vdp, u32 size)
 	for (i = 0; i < ARRAY_SIZE(ifir); i += 2)
 		writel((ifir[i] & 0x3ff) | ((ifir[i + 1] & 0x3ff) << 16),
 		       base + GK6323_V0_IFIR_COEF + i * 2);
+}
 
-	/* Unity luma still needs ZME1 for 4:2:0 -> 4:2:2. Channels 0/2
-	 * fetch horizontal coefficients, 1/3 vertical; the tap image has
-	 * the same 12x10-bit records as CV200, but different MMIO/trigger bits.
+static void histb_gk6323_v0_zme(struct histb_vdp *vdp, u32 sw, u32 sh,
+				u32 dw, u32 dh, bool is_420)
+{
+	struct histb_vdp_zme *zme = &vdp->zme[0];
+	void __iomem *base = vdp->base;
+	u32 hratio, vratio, hsp, vsp, dma;
+
+	if (zme->valid && zme->src_width == sw && zme->src_height == sh &&
+	    zme->dst_width == dw && zme->dst_height == dh &&
+	    zme->is_420 == is_420)
+		return;
+
+	zme->bank ^= 1;
+	histb_vdp_cv200_build_zme((u8 *)zme->cpu +
+				  zme->bank * HISTB_VDP_CV200_ZME_SIZE,
+				  sw, sh, dw, dh);
+	dma = lower_32_bits(zme->dma + zme->bank * HISTB_VDP_CV200_ZME_SIZE);
+
+	/*
+	 * ZME1 scales luma/chroma and converts 4:2:0 -> 4:2:2 when is_420.
+	 * Channels 0/2 fetch horizontal coefficients, 1/3 vertical; the tap
+	 * image matches CV200's 12x10-bit records with GK6323 MMIO/trigger bits.
 	 */
 	dma_wmb();
 	writel(dma, base + GK6323_V0_HLCOEFAD);
@@ -1823,29 +1896,43 @@ static void histb_gk6323_v0_scaler(struct histb_vdp *vdp, u32 size)
 	writel(dma + 512, base + GK6323_V0_VLCOEFAD);
 	writel(dma + 768, base + GK6323_V0_VCCOEFAD);
 	writel(GENMASK(3, 0), base + GK6323_VID_PARAUP);
-	writel(BIT(31) | BIT(30) | BIT(26) | BIT(25) | BIT(24) | BIT(20),
-	       base + GK6323_V0_ZME_HSP);
-	writel(BIT(31) | BIT(30) | BIT(24) | BIT(23) | BIT(19), base + GK6323_V0_ZME_VSP);
-	writel(BIT(12), base + GK6323_V0_ZME_VSR);
+
+	hratio = div_u64((u64)(sw / 2) << 20, dw) * 2;
+	vratio = div_u64((u64)sh << 12, dh);
+	hsp = hratio | BIT(31) | BIT(30) | BIT(26) | BIT(25) | BIT(24);
+	vsp = FIELD_PREP(GENMASK(20, 19), is_420 ? 1 : 0) |
+	      BIT(31) | BIT(30) | BIT(24) | BIT(23);
+
+	writel(hsp, base + GK6323_V0_ZME_HSP);
+	writel(vsp, base + GK6323_V0_ZME_VSP);
+	writel(vratio, base + GK6323_V0_ZME_VSR);
 	writel(0, base + GK6323_V0_ZME_HLOFFSET);
 	writel(0, base + GK6323_V0_ZME_HCOFFSET);
-	writel((u16)-512, base + GK6323_V0_ZME_VOFFSET);
-	writel((u16)-512, base + GK6323_V0_ZME_VBOFFSET);
-	writel(size, base + GK6323_V0_ZME_ORESO);
+	writel(is_420 ? (u16)-512 : 0, base + GK6323_V0_ZME_VOFFSET);
+	writel(is_420 ? (u16)-512 : 0, base + GK6323_V0_ZME_VBOFFSET);
+	writel(MV310_SIZE(dw, dh), base + GK6323_V0_ZME_ORESO);
+
+	zme->src_width = sw;
+	zme->src_height = sh;
+	zme->dst_width = dw;
+	zme->dst_height = dh;
+	zme->is_420 = is_420;
+	zme->valid = true;
 }
 
 static void histb_gk6323_video_csc(struct histb_vdp *vdp, unsigned int id,
 				   enum drm_color_encoding encoding,
 				   enum drm_color_range range)
 {
+	/* Stock 10-bit Q12 limited-range matrices (g_y2r_m33_{601,709,2020}_l). */
 	static const s16 lim_601[9] = {
-		4768, 0, 6537, 4768, -1605, -3330, 4768, 8262, 0,
+		4784, 0, 6557, 4784, -1610, -3340, 4784, 8279, 0,
 	};
 	static const s16 lim_709[9] = {
-		4768, 0, 7344, 4768, -872, -2188, 4768, 8664, 0,
+		4784, 0, 7365, 4784, -876, -2190, 4784, 8678, 0,
 	};
 	static const s16 lim_2020[9] = {
-		4768, 0, 6876, 4768, -768, -2664, 4768, 8772, 0,
+		4784, 0, 6896, 4784, -770, -2672, 4784, 8799, 0,
 	};
 	static const s16 full_601[9] = {
 		4096, 0, 5743, 4096, -1410, -2925, 4096, 7258, 0,
@@ -1887,12 +1974,8 @@ static void histb_gk6323_video_setup(struct histb_vdp *vdp, unsigned int id,
 	void __iomem *layer = base + id * GK6323_VIDEO_LAYER_STRIDE;
 	unsigned int i;
 
-	/* Unlike V0, V1 expands 4:2:0 in its FDR and IFIR path. */
-	writel(BIT(4) | BIT(0) | (id ? BIT(13) : 0), fdr + GK6323_FDR_V0_READ);
 	writel(BIT(31), fdr + GK6323_FDR_V0_MAC);
-	writel(BIT(1) | BIT(0), fdr + GK6323_FDR_V0_BYPASS);
-	writel(2, fdr + GK6323_FDR_V0_SRC_INFO);
-	writel(0, fdr + GK6323_FDR_V0_SRC_CROP);
+	writel(GENMASK(3, 0), fdr + GK6323_FDR_V0_BYPASS);
 	writel(0, fdr + GK6323_FDR_V0_Y_ADDR_H);
 	writel(0, fdr + GK6323_FDR_V0_C_ADDR_H);
 	if (id) {
@@ -1902,7 +1985,7 @@ static void histb_gk6323_video_setup(struct histb_vdp *vdp, unsigned int id,
 		for (i = 1; i < 4; i++)
 			writel(0, base + GK6323_V1_IFIR_COEF + i * 4);
 	} else {
-		histb_gk6323_v0_scaler(vdp, MV310_SIZE(vdp->display_width, vdp->display_height));
+		histb_gk6323_v0_ifir_init(vdp);
 	}
 
 	histb_gk6323_video_csc(vdp, id, ps->color_encoding, ps->color_range);
@@ -2012,9 +2095,23 @@ static bool histb_gk6323_video_retire(struct histb_vdp *vdp)
 	return true;
 }
 
-static void histb_gk6323_program_video(struct histb_vdp *vdp, unsigned int id,
+static u64 histb_gk6323_video_base_addr(struct drm_framebuffer *fb,
+					unsigned int index)
+{
+	if (fb->format->format == DRM_FORMAT_P010) {
+		const struct histb_vdp_p010_fb *packed =
+			container_of(fb, struct histb_vdp_p010_fb, base);
+
+		return (u64)packed->dma + packed->bank * packed->size +
+		       (index ? (u64)packed->pitch * fb->height : 0);
+	}
+	return (u64)drm_fb_dma_get_gem_obj(fb, index)->dma_addr + fb->offsets[index];
+}
+
+static int histb_gk6323_program_video(struct histb_vdp *vdp, unsigned int id,
 				      struct drm_plane_state *ps,
-				      const struct drm_plane_state *old)
+				      const struct drm_plane_state *old,
+				      bool copy)
 {
 	struct drm_framebuffer *fb = histb_vdp_plane_visible(ps) ? ps->fb : NULL;
 	void __iomem *layer = vdp->base + id * GK6323_VIDEO_LAYER_STRIDE;
@@ -2024,14 +2121,21 @@ static void histb_gk6323_program_video(struct histb_vdp *vdp, unsigned int id,
 			   old->color_range != ps->color_range;
 	bool unchanged = fb && histb_vdp_plane_config_unchanged(old, ps) &&
 			 old->fb->pitches[1] == fb->pitches[1] && !csc_changed;
+	bool need_p010 = fb && copy && fb->format->format == DRM_FORMAT_P010;
+	int ret;
 
 	if (!histb_gk6323_video_retire(vdp)) {
 		drm_err(&vdp->drm, "video latch pending; retaining scanout buffers\n");
-		return;
+		return -EBUSY;
 	}
-	if (fb == vdp->gk_video[id].active && (!fb || (!id && !csc_changed) || unchanged))
-		return;
+	if (fb == vdp->gk_video[id].active && (!fb || (unchanged && !need_p010)))
+		return 0;
 	if (fb) {
+		if (need_p010) {
+			ret = histb_vdp_copy_p010(ps);
+			if (ret)
+				return ret;
+		}
 		drm_framebuffer_get(fb);
 		if (!vdp->gk_video[id].active)
 			histb_gk6323_video_setup(vdp, id, ps);
@@ -2039,27 +2143,49 @@ static void histb_gk6323_program_video(struct histb_vdp *vdp, unsigned int id,
 			histb_gk6323_video_csc(vdp, id, ps->color_encoding,
 					       ps->color_range);
 		if (!vdp->gk_video[id].active || !unchanged) {
+			u32 sx = ps->src.x1 >> 16;
+			u32 sy = ps->src.y1 >> 16;
+			u32 sw = drm_rect_width(&ps->src) >> 16;
+			u32 sh = drm_rect_height(&ps->src) >> 16;
+			u32 dw = drm_rect_width(&ps->dst);
+			u32 dh = drm_rect_height(&ps->dst);
 			u32 first = MV310_POS(ps->dst.x1, ps->dst.y1);
 			u32 last = MV310_POS(ps->dst.x2 - 1, ps->dst.y2 - 1);
-			u32 size = MV310_SIZE(fb->width, fb->height);
+			u32 pitch = histb_vdp_video_pitch(fb, 0);
+			u32 cpitch = histb_vdp_video_pitch(fb, 1);
+			bool is_420 = fb->format->vsub == 2;
+			bool uv_order = fb->format->format != DRM_FORMAT_NV21 &&
+					fb->format->format != DRM_FORMAT_NV61;
+			u32 src_info = (is_420 ? 2 : 3) |
+				       (histb_vdp_ten_bit(fb) ? BIT(8) : 0);
 
-			writel(size, fdr + GK6323_FDR_V0_SRC_RESO);
-			writel(size, fdr + GK6323_FDR_V0_IRESO);
+			/* Unlike V0, V1 expands 4:2:0 in its FDR and IFIR path. */
+			writel(BIT(4) | BIT(0) | (id && is_420 ? BIT(13) : 0),
+			       fdr + GK6323_FDR_V0_READ);
+			writel(src_info, fdr + GK6323_FDR_V0_SRC_INFO);
+			writel(MV310_SIZE(fb->width, fb->height),
+			       fdr + GK6323_FDR_V0_SRC_RESO);
+			writel(MV310_POS(sx, sy), fdr + GK6323_FDR_V0_SRC_CROP);
+			writel(MV310_SIZE(sw, sh), fdr + GK6323_FDR_V0_IRESO);
 			writel(first, layer + GK6323_V0_DFPOS);
 			writel(last, layer + GK6323_V0_DLPOS);
 			writel(first, layer + GK6323_V0_VFPOS);
 			writel(last, layer + GK6323_V0_VLPOS);
-			writel(fb->format->format == DRM_FORMAT_NV12 ? BIT(4) : 0,
-			       fdr + GK6323_FDR_V0_CHROMA);
-			writel(fb->pitches[0] | fb->pitches[1] << 16, fdr + GK6323_FDR_V0_STRIDE);
+			writel(uv_order ? BIT(4) : 0, fdr + GK6323_FDR_V0_CHROMA);
+			writel(pitch | (cpitch << 16), fdr + GK6323_FDR_V0_STRIDE);
+			if (!id)
+				histb_gk6323_v0_zme(vdp, sw, sh, dw, dh, is_420);
 		}
-		writel(lower_32_bits(histb_vdp_plane_address(ps, 0)), fdr + GK6323_FDR_V0_Y_ADDR_L);
-		writel(lower_32_bits(histb_vdp_plane_address(ps, 1)), fdr + GK6323_FDR_V0_C_ADDR_L);
+		writel(lower_32_bits(histb_gk6323_video_base_addr(fb, 0)),
+		       fdr + GK6323_FDR_V0_Y_ADDR_L);
+		writel(lower_32_bits(histb_gk6323_video_base_addr(fb, 1)),
+		       fdr + GK6323_FDR_V0_C_ADDR_L);
 		ctrl |= BIT(31);
 	}
 	writel(ctrl, layer + GK6323_V0_CTRL);
 	vdp->gk_video[id].next = fb;
 	vdp->gk_video_staged |= BIT(id);
+	return 0;
 }
 
 static void histb_gk6323_flush_video(struct histb_vdp *vdp)
@@ -2099,11 +2225,10 @@ static void histb_vdp_plane_atomic_update(struct drm_plane *plane,
 	/* A modeset already programmed every input before enabling scanout. */
 	if (!vdp->powered || drm_atomic_crtc_needs_modeset(crtc_state))
 		return;
-	if (vdp->soc->g1_layer_offset && id >= GK6323_V0_PLANE) {
-		histb_gk6323_program_video(vdp, id - GK6323_V0_PLANE, ps, old);
-		return;
-	}
-	if (id < HISTB_VDP_GFX_COUNT)
+	if (vdp->soc->g1_layer_offset && id >= GK6323_V0_PLANE)
+		ret = histb_gk6323_program_video(vdp, id - GK6323_V0_PLANE,
+						 ps, old, copy);
+	else if (id < HISTB_VDP_GFX_COUNT)
 		ret = histb_vdp_program_gfx(vdp, id, ps, old, &cs->mixer, copy);
 	else
 		ret = histb_vdp_program_video(vdp, id - HISTB_VDP_GFX_COUNT,
@@ -2202,40 +2327,87 @@ static bool histb_gk6323_direct_import(struct drm_gem_dma_object *obj, size_t en
 	return false;
 }
 
-static int histb_gk6323_check_video(struct drm_plane_state *ps,
-				   struct drm_crtc_state *cs, unsigned int id)
+static int histb_gk6323_check_video(struct histb_vdp *vdp,
+				    struct drm_plane_state *ps,
+				    struct drm_crtc_state *cs, unsigned int id)
 {
 	const struct drm_display_mode *mode = &cs->adjusted_mode;
 	struct drm_framebuffer *fb = ps->fb;
-	u32 pitch = ALIGN(fb->width, GK6323_V0_FETCH_ALIGN);
+	const struct drm_format_info *fmt = fb->format;
+	u32 sx, sw, sh, dw, dh;
 	unsigned int i;
 	int ret;
 
-	ret = drm_atomic_helper_check_plane_state(ps, cs, DRM_PLANE_NO_SCALING,
-						  DRM_PLANE_NO_SCALING, id != 0, true);
+	/* V0 has ZME1 hardware scaling; V1 has no ZME in silicon. */
+	ret = drm_atomic_helper_check_plane_state(ps, cs,
+						  id ? DRM_PLANE_NO_SCALING : 1 << 14,
+						  id ? DRM_PLANE_NO_SCALING : 4 << 16,
+						  true, true);
 	if (ret || !ps->visible)
 		return ret;
-	if (mode->hdisplay != GK6323_V0_HD_WIDTH || mode->vdisplay != GK6323_V0_HD_HEIGHT ||
-	    mode->clock != 74250 || mode->htotal != 1650 || mode->vtotal != 750 ||
+	if (mode->hdisplay > vdp->soc->max_width ||
+	    mode->vdisplay > vdp->soc->max_height || mode->clock > 594000 ||
 	    (mode->flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_3D_MASK)) ||
-	    (fb->flags & DRM_MODE_FB_INTERLACED) || ((fb->width | fb->height) & 1) ||
-	    fb->width > mode->hdisplay || fb->height > mode->vdisplay ||
-	    ((ps->crtc_x | ps->crtc_y) & 1) || ps->src.x1 || ps->src.y1 ||
-	    ps->src.x2 != (fb->width << 16) || ps->src.y2 != (fb->height << 16))
+	    (fb->flags & DRM_MODE_FB_INTERLACED) ||
+	    ((fb->width | fb->height) & 1))
+		return -EINVAL;
+	if ((ps->src.x1 | ps->src.y1 | drm_rect_width(&ps->src) |
+	     drm_rect_height(&ps->src)) & ((2 << 16) - 1))
 		return -EINVAL;
 
-	/* Whole aligned lines leave no short final burst at a DMA span end.
-	 * Bypass consumes the native bus address, not a VDP IOVA or a shadow.
-	 */
-	for (i = 0; i < 2; i++) {
+	sx = ps->src.x1 >> 16;
+	sw = drm_rect_width(&ps->src) >> 16;
+	sh = drm_rect_height(&ps->src) >> 16;
+	dw = drm_rect_width(&ps->dst);
+	dh = drm_rect_height(&ps->dst);
+	if (sw < 2 || sh < 2 || dw < 2 || dh < 2 ||
+	    ((ps->dst.x1 | ps->dst.y1 | dw | dh) & 1))
+		return -EINVAL;
+	if (histb_vdp_ten_bit(fb) && (id || (sx & 3)))
+		return -EINVAL;
+	if (!id) {
+		u64 hratio = div_u64((u64)(sw / 2) << 20, dw) * 2;
+		u64 vratio = div_u64((u64)sh << 12, dh);
+
+		if (!hratio || hratio > GENMASK(23, 0) ||
+		    !vratio || vratio > GENMASK(15, 0))
+			return -EINVAL;
+	}
+
+	if (fmt->format == DRM_FORMAT_P010) {
+		struct histb_vdp_p010_fb *packed =
+			container_of(fb, struct histb_vdp_p010_fb, base);
+		u64 end;
+
+		if (!packed->packed || !packed->dma ||
+		    !IS_ALIGNED(packed->dma, HISTB_VDP_V0_STRIDE_UNIT) ||
+		    !IS_ALIGNED(packed->pitch, HISTB_VDP_V0_STRIDE_UNIT) ||
+		    packed->pitch > U16_MAX ||
+		    check_add_overflow((u64)packed->dma,
+				       (u64)2 * packed->size - 1, &end) ||
+		    end > U32_MAX)
+			return -EINVAL;
+		return 0;
+	}
+
+	/* Bypass consumes the native bus address, not a VDP IOVA or a shadow. */
+	for (i = 0; i < fmt->num_planes; i++) {
 		struct drm_gem_dma_object *obj = drm_fb_dma_get_gem_obj(fb, i);
-		u32 span = pitch * (i ? fb->height / 2 : fb->height);
+		u32 pitch = fb->pitches[i];
+		u32 min_pitch = drm_format_info_min_pitch(fmt, i,
+				drm_format_info_plane_width(fmt, fb->width, i));
+		u32 rows = drm_format_info_plane_height(fmt, fb->height, i);
+		u64 span = (u64)(rows - 1) * pitch + min_pitch;
 		u64 end = (u64)fb->offsets[i] + span;
 		u64 addr;
 
-		if (!obj || fb->pitches[i] != pitch || end > obj->base.size ||
-		    check_add_overflow((u64)obj->dma_addr, (u64)fb->offsets[i], &addr) ||
-		    !addr || !IS_ALIGNED(addr, GK6323_V0_FETCH_ALIGN) ||
+		if (!obj || to_histb_vdp_shadow_object(&obj->base) ||
+		    !IS_ALIGNED(pitch, HISTB_VDP_V0_STRIDE_UNIT) ||
+		    pitch < min_pitch || pitch > U16_MAX ||
+		    end > obj->base.size ||
+		    check_add_overflow((u64)obj->dma_addr,
+				       (u64)fb->offsets[i], &addr) ||
+		    !addr || !IS_ALIGNED(addr, HISTB_VDP_V0_STRIDE_UNIT) ||
 		    addr > U32_MAX - (span - 1))
 			return -EINVAL;
 		if (obj->base.import_attach && !histb_gk6323_direct_import(obj, end))
@@ -2263,7 +2435,7 @@ static int histb_vdp_overlay_check(struct drm_plane *plane,
 	if (IS_ERR(cs))
 		return PTR_ERR(cs);
 	if (vdp->soc->g1_layer_offset && id >= GK6323_V0_PLANE)
-		return histb_gk6323_check_video(ps, cs, id - GK6323_V0_PLANE);
+		return histb_gk6323_check_video(vdp, ps, cs, id - GK6323_V0_PLANE);
 	if (vdp->soc->g1_layer_offset)
 		return histb_gk6323_check_g1(ps, cs);
 	ret = drm_atomic_helper_check_plane_state(ps, cs,
@@ -2360,6 +2532,40 @@ static const struct drm_plane_helper_funcs histb_vdp_overlay_helper_funcs = {
 	.atomic_update = histb_vdp_plane_atomic_update,
 };
 
+static int histb_gk6323_v0_begin_fb_access(struct drm_plane *plane,
+					   struct drm_plane_state *state)
+{
+	struct drm_shadow_plane_state *shadow = to_drm_shadow_plane_state(state);
+	int ret;
+
+	/* Only P010 needs CPU packing into its NV15 shadow bank. */
+	if (!state->fb || state->fb->format->format != DRM_FORMAT_P010)
+		return 0;
+	ret = drm_gem_begin_shadow_fb_access(plane, state);
+	if (ret)
+		return ret;
+	if (shadow->data[0].is_iomem || shadow->data[1].is_iomem) {
+		drm_gem_end_shadow_fb_access(plane, state);
+		return -EOPNOTSUPP;
+	}
+	return 0;
+}
+
+static void histb_gk6323_v0_end_fb_access(struct drm_plane *plane,
+					  struct drm_plane_state *state)
+{
+	if (state->fb && state->fb->format->format == DRM_FORMAT_P010)
+		drm_gem_end_shadow_fb_access(plane, state);
+}
+
+static const struct drm_plane_helper_funcs histb_gk6323_v0_helper_funcs = {
+	.prepare_fb = drm_gem_plane_helper_prepare_fb,
+	.begin_fb_access = histb_gk6323_v0_begin_fb_access,
+	.end_fb_access = histb_gk6323_v0_end_fb_access,
+	.atomic_check = histb_vdp_overlay_check,
+	.atomic_update = histb_vdp_plane_atomic_update,
+};
+
 static const struct drm_plane_helper_funcs histb_gk6323_overlay_helper_funcs = {
 	.prepare_fb = drm_gem_plane_helper_prepare_fb,
 	.atomic_check = histb_vdp_overlay_check,
@@ -2394,11 +2600,10 @@ static int histb_vdp_commit_inputs(struct histb_vdp *vdp,
 
 		if (!ps)
 			continue;
-		if (vdp->soc->g1_layer_offset && id >= GK6323_V0_PLANE) {
-			histb_gk6323_program_video(vdp, id - GK6323_V0_PLANE, ps, NULL);
-			continue;
-		}
-		if (id < HISTB_VDP_GFX_COUNT)
+		if (vdp->soc->g1_layer_offset && id >= GK6323_V0_PLANE)
+			ret = histb_gk6323_program_video(vdp, id - GK6323_V0_PLANE,
+							 ps, NULL, true);
+		else if (id < HISTB_VDP_GFX_COUNT)
 			ret = histb_vdp_program_gfx(vdp, id, ps, NULL, &cs->mixer, true);
 		else
 			ret = histb_vdp_program_video(vdp, id - HISTB_VDP_GFX_COUNT,
@@ -2559,9 +2764,10 @@ static void gk6323_cvbs_program(struct histb_vdp *vdp, bool pal)
 	writel(0, base + GK6323_GDM_MIN);
 	writel(1023, base + GK6323_GDM_MAX);
 	writel(BIT(0), base + GK6323_GDM_CTRL);
+	/* Bits 24:17 of GP0_CTRL are RAZ on GK6323; clear only progressive flags. */
 	gk6323_cvbs_update(base, MV310_GP0_CTRL,
-			   MV310_GP0_READ_PROGRESSIVE | MV310_GP0_UPDATE_PROGRESSIVE |
-			   GENMASK(24, 17), BIT(21) | BIT(24) | GENMASK(18, 17));
+			   MV310_GP0_READ_PROGRESSIVE | MV310_GP0_UPDATE_PROGRESSIVE,
+			   0);
 	gk6323_cvbs_update(base, MV310_GP0_ZME_VINFO, BIT(18), 0);
 	writel(1, base + MV310_GP0_UPD);
 
@@ -2571,6 +2777,10 @@ static void gk6323_cvbs_program(struct histb_vdp *vdp, bool pal)
 	gk6323_cvbs_update(base, GK6323_SDATE_CHROMA, GENMASK(31, 29), 0);
 	writel(0xba, base + GK6323_SDATE_DELAY);
 	gk6323_cvbs_update(base, GK6323_SDATE_ORDER, 0x777777, 0x653421);
+	/* Stock vdp_vdac_reset prelude before configuring VDAC link/drive/ctrl. */
+	writel(0, base + GK6323_VDAC_CTRL);
+	usleep_range(1000, 1500);
+	writel(0, base + GK6323_VDAC_LINK);
 	gk6323_cvbs_update(base, GK6323_VDAC_LINK, GENMASK(3, 0), 0);
 	gk6323_cvbs_update(base, GK6323_VDAC_DRIVE, GENMASK(15, 0), 0x4100);
 	gk6323_cvbs_update(base, GK6323_VDAC_CTRL, GENMASK(22, 0), BIT(22) | 8);
@@ -2649,10 +2859,15 @@ static void histb_mv310_program_timing(struct histb_vdp *vdp,
 	       vdp->base + MV310_MIXG0_MIX);
 	writel(0, vdp->base + MV310_CBM_BKG1);
 	writel(2, vdp->base + MV310_CBM_MIX1);
-	/* VDP_GP_ORDER_NULL: direct RGB, bypass both ZME and CSC/HDR. */
-	writel(0xff | FIELD_PREP(MV310_GP0_MUX1, 3) |
-	       FIELD_PREP(MV310_GP0_MUX2, 2) |
-	       FIELD_PREP(MV310_GP0_BOUT, 1) |
+	/*
+	 * VDP_GP_ORDER_NULL: direct RGB, bypass both ZME and CSC/HDR.
+	 * Bits 24:17 are RAZ on GK6323; retain order-mux writes for MV310.
+	 */
+	writel(0xff |
+	       (vdp->soc->g1_layer_offset ? 0 :
+		FIELD_PREP(MV310_GP0_MUX1, 3) |
+		FIELD_PREP(MV310_GP0_MUX2, 2) |
+		FIELD_PREP(MV310_GP0_BOUT, 1)) |
 	       MV310_GP0_UPDATE_PROGRESSIVE | MV310_GP0_READ_PROGRESSIVE |
 	       MV310_GP0_ENABLE, vdp->base + MV310_GP0_CTRL);
 	writel(MV310_SIZE(mode->hdisplay, mode->vdisplay),
@@ -2814,7 +3029,7 @@ static int histb_vdp_enable_vblank(struct drm_simple_display_pipe *pipe)
 	if (vdp->powered)
 		writel(readl(vdp->base + HISTB_VDP_VOINTMSK) |
 		       HISTB_VDP_DHD0_VBLANK |
-		       HISTB_VDP_ERROR_IRQS,
+		       histb_vdp_error_irqs(vdp),
 		       vdp->base + HISTB_VDP_VOINTMSK);
 	spin_unlock_irqrestore(&vdp->irq_lock, flags);
 
@@ -2854,16 +3069,30 @@ static int histb_vdp_resources_enable(struct histb_vdp *vdp)
 	if (vdp->resources_enabled)
 		return 0;
 
-	ret = clk_bulk_prepare_enable(vdp->num_clks, vdp->clks);
+	/* Stock deasserts the secondary divider reset before enabling clocks. */
+	ret = reset_control_deassert(vdp->div_reset);
 	if (ret)
 		return ret;
+	if (vdp->div_reset) {
+		/* Ensure divider reset deassert completes before gating clocks on. */
+		mb();
+		usleep_range(10, 20);
+	}
+
+	ret = clk_bulk_prepare_enable(vdp->num_clks, vdp->clks);
+	if (ret) {
+		reset_control_assert(vdp->div_reset);
+		return ret;
+	}
 
 	/* Start from a deterministic hardware state, independent of firmware. */
 	ret = reset_control_assert(vdp->reset);
 	if (ret) {
 		clk_bulk_disable_unprepare(vdp->num_clks, vdp->clks);
+		reset_control_assert(vdp->div_reset);
 		return ret;
 	}
+	/* Ensure reset assertion is visible before polling VDPVERSION. */
 	mb();
 	udelay(10);
 	ret = histb_vdp_wait_reset_finished(vdp);
@@ -2873,6 +3102,7 @@ static int histb_vdp_resources_enable(struct histb_vdp *vdp)
 			readl(vdp->base + HISTB_VDP_VERSION1),
 			readl(vdp->base + HISTB_VDP_VERSION2));
 		clk_bulk_disable_unprepare(vdp->num_clks, vdp->clks);
+		reset_control_assert(vdp->div_reset);
 		return ret;
 	}
 	if (vdp->soc->g1_layer_offset)
@@ -2881,14 +3111,23 @@ static int histb_vdp_resources_enable(struct histb_vdp *vdp)
 	ret = reset_control_deassert(vdp->reset);
 	if (ret) {
 		clk_bulk_disable_unprepare(vdp->num_clks, vdp->clks);
+		reset_control_assert(vdp->div_reset);
 		return ret;
 	}
+	/* Ensure reset deassert settles before touching VDP MMIO registers. */
 	mb();
 	udelay(10);
 
 	vdp->resources_enabled = true;
 	vdp->zme[0].valid = false;
 	vdp->zme[1].valid = false;
+	if (vdp->soc->g1_layer_offset) {
+		/* Explicitly enforce VDP SMMU global bypass and clear AXI errors. */
+		writel(readl(vdp->base + GK6323_SMMU_SCR) | BIT(0),
+		       vdp->base + GK6323_SMMU_SCR);
+		writel(BIT(0), vdp->base + GK6323_MST_BUS_ERR_CLR);
+		writel(0, vdp->base + GK6323_MST_BUS_ERR_CLR);
+	}
 	/* Only CV200's BSP specifies this SRAM low-power value. */
 	if (!vdp->soc->mv310)
 		writel(HISTB_VDP_VOLOWPOWER_DEFAULT,
@@ -2916,6 +3155,7 @@ static void histb_vdp_resources_disable(struct histb_vdp *vdp)
 			histb_gk6323_video_release(vdp);
 	}
 	clk_bulk_disable_unprepare(vdp->num_clks, vdp->clks);
+	reset_control_assert(vdp->div_reset);
 	vdp->resources_enabled = false;
 }
 
@@ -2935,13 +3175,6 @@ static void histb_vdp_crtc_atomic_enable(struct drm_crtc *crtc,
 	unsigned long flags;
 	int ret;
 
-	if (tv) {
-		ret = clk_set_rate(vdp->clks[1].clk, 13500000);
-		if (ret) {
-			drm_err(&vdp->drm, "cannot set TV pixel clock: %d\n", ret);
-			return;
-		}
-	}
 	vdp->display_width = crtc_state->adjusted_mode.hdisplay;
 	vdp->display_height = crtc_state->adjusted_mode.vdisplay;
 	memset(vdp->video_enabled, 0, sizeof(vdp->video_enabled));
@@ -2951,6 +3184,14 @@ static void histb_vdp_crtc_atomic_enable(struct drm_crtc *crtc,
 			ERR_PTR(ret));
 		return;
 	}
+	if (tv) {
+		ret = clk_set_rate(vdp->clks[1].clk, 13500000);
+		if (ret) {
+			drm_err(&vdp->drm, "cannot set TV pixel clock: %d\n", ret);
+			histb_vdp_resources_disable(vdp);
+			return;
+		}
+	}
 
 	/* Cache the active period before a later commit replaces the CRTC mode. */
 	vdp->close_delay_us = DIV_ROUND_UP_ULL(
@@ -2959,10 +3200,10 @@ static void histb_vdp_crtc_atomic_enable(struct drm_crtc *crtc,
 		(u64)crtc_state->adjusted_mode.clock * 99);
 
 	/* Preserve the vblank request cached before the register clock started. */
-	writel(HISTB_VDP_ERROR_IRQS |
+	writel(histb_vdp_error_irqs(vdp) |
 	       (vdp->vblank_enabled ? HISTB_VDP_DHD0_VBLANK : 0),
 	       vdp->base + HISTB_VDP_VOINTMSK);
-	writel(~0, vdp->base + HISTB_VDP_VOMSKINTSTA);
+	writel(~0U, vdp->base + HISTB_VDP_VOMSKINTSTA);
 	if (vdp->soc->mv310) {
 		if (tv) {
 			ret = clk_bulk_prepare_enable(ARRAY_SIZE(vdp->cvbs->clocks),
@@ -3018,12 +3259,15 @@ program_plane:
 		return;
 	}
 	histb_vdp_flush_inputs(vdp, &to_histb_vdp_crtc_state(crtc_state)->mixer, NULL);
-	if (vdp->soc->g1_layer_offset && vdp->gk_hdr_coef)
+	if (vdp->soc->g1_layer_offset && vdp->gk_hdr_coef) {
+		struct histb_vdp_crtc_state *cs = to_histb_vdp_crtc_state(crtc_state);
+
 		vdp->gk_hdr_active = histb_vdp_gk6323_color_setup(
 			vdp->base, vdp->gk_hdr_coef, vdp->gk_hdr_coef_dma,
 			crtc_state,
 			histb_gk6323_video_active(vdp) | vdp->gk_video_pending,
-			tv);
+			tv, cs->hdr_eotf, cs->gk_gfx_sdr_to_hdr);
+	}
 	if (vdp->soc->mv310) {
 		/* Latch G0/GP0 before the separate DHD interface-enable request. */
 		histb_vdp_dhd0_stage(vdp, HISTB_VDP_DHD0_ENABLE, 0);
@@ -3034,7 +3278,7 @@ program_plane:
 	spin_lock_irqsave(&vdp->irq_lock, flags);
 	vdp->powered = true;
 	if (vdp->vblank_enabled)
-		writel(HISTB_VDP_DHD0_VBLANK | HISTB_VDP_ERROR_IRQS,
+		writel(HISTB_VDP_DHD0_VBLANK | histb_vdp_error_irqs(vdp),
 		       vdp->base + HISTB_VDP_VOINTMSK);
 	spin_unlock_irqrestore(&vdp->irq_lock, flags);
 
@@ -3053,7 +3297,6 @@ static void histb_vdp_pipe_disable(struct drm_simple_display_pipe *pipe)
 	unsigned long flags;
 	unsigned int i;
 	u8 video_planes = histb_gk6323_video_active(vdp) | vdp->gk_video_pending;
-	bool reset_video = false;
 
 	if (!vdp->powered)
 		return;
@@ -3065,8 +3308,6 @@ static void histb_vdp_pipe_disable(struct drm_simple_display_pipe *pipe)
 		histb_gk6323_video_latch(vdp, video_planes, 0);
 		if (histb_gk6323_video_wait(vdp))
 			histb_gk6323_video_release(vdp);
-		else
-			reset_video = true;
 	}
 	/* Stop the core from queueing vblank work before the pipe goes away. */
 	drm_crtc_vblank_off(crtc);
@@ -3085,8 +3326,7 @@ static void histb_vdp_pipe_disable(struct drm_simple_display_pipe *pipe)
 		histb_vdp_gfx_disable(vdp, 1);
 	spin_lock_irqsave(&vdp->irq_lock, flags);
 	writel(0, vdp->base + HISTB_VDP_VOINTMSK);
-	writel(HISTB_VDP_DHD0_VBLANK,
-	       vdp->base + HISTB_VDP_VOMSKINTSTA);
+	writel(~0U, vdp->base + HISTB_VDP_VOMSKINTSTA);
 	writel(readl(vdp->base + vdp->soc->g0_ctrl) &
 	       ~HISTB_VDP_G0_ENABLE, vdp->base + vdp->soc->g0_ctrl);
 	if (vdp->soc->mv310) {
@@ -3117,8 +3357,16 @@ static void histb_vdp_pipe_disable(struct drm_simple_display_pipe *pipe)
 	spin_unlock_irqrestore(&vdp->irq_lock, flags);
 	vdp->gk_hdr_active = false;
 	gk6323_cvbs_off(vdp);
-	if (reset_video)
-		histb_vdp_resources_disable(vdp);
+}
+
+static void histb_vdp_crtc_atomic_disable(struct drm_crtc *crtc,
+					  struct drm_atomic_state *state)
+{
+	struct histb_vdp *vdp = to_histb_vdp(crtc->dev);
+
+	/* Runs after bridge post_disable has gated the shared HDMI pixel clock. */
+	histb_vdp_pipe_disable(&vdp->pipe);
+	histb_vdp_resources_disable(vdp);
 }
 
 static void histb_vdp_encoder_atomic_disable(struct drm_encoder *encoder,
@@ -3341,14 +3589,21 @@ static int histb_vdp_atomic_check(struct drm_device *drm,
 	new->plane_updates = updates;
 	new->inputs_failed = false;
 	connector = drm_atomic_get_new_connector_state(state, vdp->connector);
-	if (connector)
+	if (connector) {
 		new->hdr = connector->crtc && connector->hdr_output_metadata;
-	if (new->hdr != to_histb_vdp_crtc_state(crtc->state)->hdr)
+		new->hdr_eotf = new->hdr ?
+			histb_vdp_parse_hdr_eotf(connector->hdr_output_metadata) :
+			HISTB_VDP_HDR_NONE;
+	}
+	if (new->hdr != to_histb_vdp_crtc_state(crtc->state)->hdr ||
+	    new->hdr_eotf != to_histb_vdp_crtc_state(crtc->state)->hdr_eotf)
 		cs->mode_changed = true;
 	if (cs->active && READ_ONCE(vdp->gk_video_fault))
 		cs->mode_changed = true;
-	if (!vdp->soc->mv310) {
-		/* GP0/VP0 constraints need an atomic snapshot of all affected inputs. */
+	if (!vdp->soc->mv310 ||
+	    (vdp->soc->g1_layer_offset &&
+	     (new->hdr || to_histb_vdp_crtc_state(crtc->state)->hdr))) {
+		/* GP0/VP0 and GK6323 HDR coexistence need all active inputs. */
 		ret = drm_atomic_add_affected_planes(state, crtc);
 		if (ret)
 			return ret;
@@ -3357,6 +3612,7 @@ static int histb_vdp_atomic_check(struct drm_device *drm,
 	if (ret)
 		return ret;
 	new->mixer = (struct histb_vdp_mixer) { .graphics_alpha = 0xff };
+	new->gk_gfx_sdr_to_hdr = false;
 	if (!cs->active)
 		return 0;
 	if (cs->adjusted_mode.flags & DRM_MODE_FLAG_INTERLACE) {
@@ -3367,19 +3623,57 @@ static int histb_vdp_atomic_check(struct drm_device *drm,
 		return 0;
 	}
 	if (vdp->soc->mv310) {
+		struct drm_plane_state *g0_ps, *g1_ps, *v0_ps, *v1_ps;
+		bool g0_vis, g1_vis, v0_vis, v1_vis;
+
 		if (!new->hdr)
 			return 0;
+		if (!vdp->soc->g1_layer_offset)
+			return -EINVAL;
 
-		/* The application supplies the BT.2020 PQ/HLG image. Keep
-		 * SDR overlays out of the direct RGB path on GK6323.
+		g0_ps = drm_atomic_get_new_plane_state(state, histb_vdp_plane(vdp, 0));
+		g1_ps = drm_atomic_get_new_plane_state(state, histb_vdp_plane(vdp, 1));
+		v0_ps = vdp->num_planes > GK6323_V0_PLANE ?
+			drm_atomic_get_new_plane_state(state,
+						       histb_vdp_plane(vdp, GK6323_V0_PLANE)) :
+			NULL;
+		v1_ps = vdp->num_planes > GK6323_V0_PLANE + 1 ?
+			drm_atomic_get_new_plane_state(state,
+						       histb_vdp_plane(vdp, GK6323_V0_PLANE + 1)) :
+			NULL;
+		g0_vis = histb_vdp_plane_visible(g0_ps);
+		g1_vis = histb_vdp_plane_visible(g1_ps);
+		v0_vis = histb_vdp_plane_visible(v0_ps);
+		v1_vis = histb_vdp_plane_visible(v1_ps);
+
+		/* V1 is an 8-bit SDR-only overlay and cannot join HDR video. */
+		if (v1_vis)
+			return -EINVAL;
+		if (v0_vis) {
+			/*
+			 * V0 carries HDR10/HLG video directly; any visible
+			 * graphics plane is SDR OSD converted by GHDR.
+			 */
+			if (g0_vis || g1_vis) {
+				if (new->hdr_eotf == HISTB_VDP_HDR_NONE)
+					return -EINVAL;
+				new->gk_gfx_sdr_to_hdr = true;
+			}
+			return 0;
+		}
+		if (!g0_vis && !g1_vis)
+			return 0;
+		/*
+		 * Preserve direct pass-through for a lone opaque XRGB8888 G0
+		 * surface carrying pre-encoded PQ/HLG; convert other SDR
+		 * graphics configurations via GHDR.
 		 */
-		if (!vdp->soc->g1_layer_offset ||
-		    cs->plane_mask != drm_plane_mask(&vdp->pipe.plane))
+		if (g0_vis && !g1_vis && g0_ps->alpha == DRM_BLEND_ALPHA_OPAQUE &&
+		    g0_ps->fb->format->format == DRM_FORMAT_XRGB8888)
+			return 0;
+		if (new->hdr_eotf == HISTB_VDP_HDR_NONE)
 			return -EINVAL;
-		ps = drm_atomic_get_new_plane_state(state, &vdp->pipe.plane);
-		if (!histb_vdp_plane_visible(ps) || ps->alpha != DRM_BLEND_ALPHA_OPAQUE ||
-		    ps->fb->format->format != DRM_FORMAT_XRGB8888)
-			return -EINVAL;
+		new->gk_gfx_sdr_to_hdr = true;
 		return 0;
 	}
 	for (id = 0; id < HISTB_VDP_PLANE_COUNT; id++) {
@@ -3488,7 +3782,8 @@ histb_vdp_fb_create(struct drm_device *drm, struct drm_file *file,
 		return ERR_PTR(-EINVAL);
 	if (mode_cmd->pixel_format != DRM_FORMAT_P010)
 		return drm_gem_fb_create(drm, file, info, mode_cmd);
-	if (vdp->soc->mv310 || (mode_cmd->width | mode_cmd->height) & 1 ||
+	if ((vdp->soc->mv310 && !vdp->soc->g1_layer_offset) ||
+	    (mode_cmd->width | mode_cmd->height) & 1 ||
 	    mode_cmd->modifier[0] != DRM_FORMAT_MOD_LINEAR ||
 	    mode_cmd->modifier[1] != DRM_FORMAT_MOD_LINEAR)
 		return ERR_PTR(-EINVAL);
@@ -3534,12 +3829,15 @@ static void histb_vdp_print_regs(struct drm_printer *p, struct histb_vdp *vdp)
 		   readl(vdp->base + vdp->soc->dhd0_ctrl),
 		   readl(vdp->base + HISTB_VDP_VOINTSTA),
 		   readl(vdp->base + HISTB_VDP_VOINTMSK));
-	if (vdp->soc->g1_layer_offset)
-		drm_printf(p, "VDP g1=%08x src=%08x stride=%08x mixg0=%08x\n",
+	if (vdp->soc->g1_layer_offset) {
+		drm_printf(p, "VDP g1=%08x src=%08x stride=%08x mixg0=%08x smmu=%08x err=%08x\n",
 			   readl(vdp->base + vdp->soc->g0_ctrl + vdp->soc->g1_layer_offset),
 			   readl(vdp->base + MV310_GFX_SRC_INFO + vdp->soc->g1_fdr_offset),
 			   readl(vdp->base + MV310_GFX_STRIDE + vdp->soc->g1_fdr_offset),
-			   readl(vdp->base + MV310_MIXG0_MIX));
+			   readl(vdp->base + MV310_MIXG0_MIX),
+			   readl(vdp->base + GK6323_SMMU_SCR),
+			   readl(vdp->base + GK6323_MST_BUS_ERR_STA));
+	}
 	if (vdp->soc->g1_layer_offset && vdp->num_planes > GK6323_V0_PLANE)
 		drm_printf(p, "VDP v0=%08x vp0=%08x fdr=%08x stride=%08x bypass=%08x csc=%08x mixv0=%08x cbm=%08x\n",
 			   readl(vdp->base + GK6323_V0_CTRL), readl(vdp->base + GK6323_VP0_CTRL),
@@ -3640,13 +3938,17 @@ static void histb_vdp_atomic_commit_tail(struct drm_atomic_state *state)
 			histb_vdp_latch_gp0(vdp);
 		}
 		if (vdp->soc->g1_layer_offset && vdp->gk_hdr_coef &&
-		    new_state->color_mgmt_changed)
+		    (new_state->color_mgmt_changed ||
+		     cs->gk_gfx_sdr_to_hdr != old->gk_gfx_sdr_to_hdr ||
+		     cs->hdr_eotf != old->hdr_eotf ||
+		     (vdp->gk_hdr_active && cs->plane_updates)))
 			vdp->gk_hdr_active = histb_vdp_gk6323_color_setup(
 				vdp->base, vdp->gk_hdr_coef,
 				vdp->gk_hdr_coef_dma, new_state,
 				histb_gk6323_video_active(vdp) |
 				vdp->gk_video_pending,
-				vdp->cvbs && vdp->cvbs->enabled);
+				vdp->cvbs && vdp->cvbs->enabled,
+				cs->hdr_eotf, cs->gk_gfx_sdr_to_hdr);
 	}
 	if (vdp->powered && vdp->gk_video_pending) {
 		video_settled = histb_gk6323_video_retire(vdp);
@@ -3753,11 +4055,24 @@ static irqreturn_t histb_vdp_irq(int irq, void *data)
 
 	/* Acknowledge every enabled source before running the vblank callbacks. */
 	writel(status, vdp->base + HISTB_VDP_VOMSKINTSTA);
-	if (status & HISTB_VDP_DHD0_UNDERFLOW) {
+	if (status & vdp->soc->dhd0_underflow_irq) {
 		atomic64_inc(&vdp->underflows);
 		dev_warn_ratelimited(vdp->drm.dev, "DHD0 underflow\n");
+		if (vdp->soc->g1_layer_offset) {
+			u32 mst_err = readl(vdp->base + GK6323_MST_BUS_ERR_STA) &
+				      GENMASK(5, 0);
+
+			if (mst_err) {
+				atomic64_inc(&vdp->master_errors);
+				drm_err_ratelimited(&vdp->drm,
+						    "VDP AXI master bus error: %02x\n",
+						    mst_err);
+				writel(BIT(0), vdp->base + GK6323_MST_BUS_ERR_CLR);
+				writel(0, vdp->base + GK6323_MST_BUS_ERR_CLR);
+			}
+		}
 	}
-	if (status & HISTB_VDP_MASTER_ERRORS) {
+	if (status & vdp->soc->master_error_irqs) {
 		atomic64_inc(&vdp->master_errors);
 		drm_err_ratelimited(&vdp->drm, "VDP master error IRQ: %08x\n", status);
 	}
@@ -3936,6 +4251,10 @@ static int histb_vdp_probe(struct platform_device *pdev)
 	if (IS_ERR(vdp->reset))
 		return dev_err_probe(dev, PTR_ERR(vdp->reset),
 				     "failed to get VDP reset\n");
+	vdp->div_reset = devm_reset_control_get_optional_exclusive(dev, "div");
+	if (IS_ERR(vdp->div_reset))
+		return dev_err_probe(dev, PTR_ERR(vdp->div_reset),
+				     "failed to get VDP divider reset\n");
 
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 	if (ret)
@@ -3945,16 +4264,13 @@ static int histb_vdp_probe(struct platform_device *pdev)
 	/* V0's split FDR is deliberately used in physical-bypass mode only. */
 	if (vdp->soc->g1_layer_offset && !get_dma_ops(dev) && !device_iommu_mapped(dev)) {
 		struct histb_vdp_zme *zme = &vdp->zme[0];
+		size_t size = 2 * HISTB_VDP_CV200_ZME_SIZE;
 
-		zme->cpu = dmam_alloc_coherent(dev, HISTB_VDP_CV200_ZME_SIZE,
-					      &zme->dma, GFP_KERNEL);
+		zme->cpu = dmam_alloc_coherent(dev, size, &zme->dma, GFP_KERNEL);
 		if (!zme->cpu)
 			return -ENOMEM;
-		if (!IS_ALIGNED(zme->dma, 16) ||
-		    zme->dma > U32_MAX - (HISTB_VDP_CV200_ZME_SIZE - 1))
+		if (!IS_ALIGNED(zme->dma, 16) || zme->dma > U32_MAX - (size - 1))
 			return dev_err_probe(dev, -EINVAL, "invalid V0 coefficient DMA range\n");
-		histb_vdp_cv200_build_zme(zme->cpu, GK6323_V0_HD_WIDTH, GK6323_V0_HD_HEIGHT,
-					 GK6323_V0_HD_WIDTH, GK6323_V0_HD_HEIGHT);
 		vdp->num_planes += GK6323_VIDEO_COUNT;
 	}
 	if (vdp->soc->g1_layer_offset) {
@@ -4020,6 +4336,7 @@ static int histb_vdp_probe(struct platform_device *pdev)
 	vdp->crtc_helper_funcs = *vdp->pipe.crtc.helper_private;
 	vdp->crtc_helper_funcs.atomic_check = histb_vdp_crtc_atomic_check;
 	vdp->crtc_helper_funcs.atomic_enable = histb_vdp_crtc_atomic_enable;
+	vdp->crtc_helper_funcs.atomic_disable = histb_vdp_crtc_atomic_disable;
 	drm_crtc_helper_add(&vdp->pipe.crtc, &vdp->crtc_helper_funcs);
 	if (vdp->soc->g1_layer_offset)
 		drm_crtc_enable_color_mgmt(&vdp->pipe.crtc,
@@ -4049,9 +4366,13 @@ static int histb_vdp_probe(struct platform_device *pdev)
 			const char *name = names[i - 1];
 
 			if (vdp->soc->g1_layer_offset && i >= GK6323_V0_PLANE) {
-				formats = histb_vdp_v0_formats;
-				count = ARRAY_SIZE(histb_vdp_v0_formats);
-				name = i == GK6323_V0_PLANE ? "v0" : "v1";
+				bool is_v0 = i == GK6323_V0_PLANE;
+
+				formats = is_v0 ? histb_gk6323_v0_formats :
+					  histb_gk6323_v1_formats;
+				count = is_v0 ? ARRAY_SIZE(histb_gk6323_v0_formats) :
+					ARRAY_SIZE(histb_gk6323_v1_formats);
+				name = is_v0 ? "v0" : "v1";
 			} else if (vdp->soc->g1_layer_offset) {
 				formats = histb_gk6323_g1_formats;
 				count = ARRAY_SIZE(histb_gk6323_g1_formats);
@@ -4065,8 +4386,11 @@ static int histb_vdp_probe(struct platform_device *pdev)
 					       DRM_PLANE_TYPE_OVERLAY, "%s", name);
 			if (ret)
 				return ret;
-			drm_plane_helper_add(&overlay->plane, vdp->soc->g1_layer_offset ?
-					     &histb_gk6323_overlay_helper_funcs :
+			drm_plane_helper_add(&overlay->plane,
+					     vdp->soc->g1_layer_offset ?
+					     (i == GK6323_V0_PLANE ?
+					      &histb_gk6323_v0_helper_funcs :
+					      &histb_gk6323_overlay_helper_funcs) :
 					     &histb_vdp_overlay_helper_funcs);
 			ret = histb_vdp_plane_properties(vdp, &overlay->plane, i);
 			if (ret)

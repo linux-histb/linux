@@ -35,8 +35,10 @@
 #define TDE_BUSY		0x4000
 #define TDE_SMMU		0xf000
 #define TDE_SMMU_BYPASS		BIT(0)
+#define TDE_INT_DONE		BIT(0)
+#define TDE_INT_TIMEOUT		BIT(1)
 #define TDE_INT_ERROR		BIT(2)
-#define TDE_IRQS		GENMASK(2, 0)
+#define TDE_IRQS		(TDE_INT_DONE | TDE_INT_TIMEOUT | TDE_INT_ERROR)
 #define TDE_CRG_STATUS		0x174
 #define TDE_RESET_OK		BIT(5)
 
@@ -50,6 +52,7 @@
 #define TDE_DST_BYPASS		GENMASK(28, 27)
 #define TDE_BYPASS		0x1fc
 #define TDE_CSC			0x230
+#define TDE_CSC_MUX		0x2b0
 #define TDE_HSCALE		0x280
 #define TDE_VSCALE		0x28c
 #define TDE_ALU			0x300
@@ -166,6 +169,7 @@ static void tde_rgb_to_yuv(struct gk_tde_dev *tde)
 	static const s16 matrix[] = { 188, 629, 63, -103, -347, 450, 450, -409, -41, 0 };
 	unsigned int i;
 
+	tde_put(tde, TDE_CSC_MUX, BIT(0));
 	tde_put(tde, TDE_CSC, BIT(31));
 	tde_put(tde, TDE_CSC + 8, 512 | 512 << 16);
 	tde_put(tde, TDE_CSC + 12, 64);
@@ -179,10 +183,13 @@ static void tde_surface(struct gk_tde_dev *tde, u32 base, u32 flags,
 {
 	u32 format = 0;
 
+	/*
+	 * ICSC outputs (R=Y, G=U, B=V, A=A), so dst_fmt=0 with argb_order=0
+	 * writes little-endian [V, U, Y, A] for V4L2_PIX_FMT_VUYA32 (stock
+	 * argb_order=23 produces vendor [Y, U, A, V] for HI_TDE2_COLOR_FMT_AYCbCr8888).
+	 */
 	if (fmt->pixelformat == V4L2_PIX_FMT_RGB565)
 		format = 6;
-	else if (fmt->pixelformat == V4L2_PIX_FMT_VUYA32)
-		format = 12 | (23 << 6);
 	tde_put(tde, base, TDE_ENABLE | flags | format);
 	tde_put(tde, base + 4, lower_32_bits(address));
 	tde_put(tde, base + 12, fmt->bytesperline);
@@ -255,8 +262,16 @@ static int tde_reset(struct gk_tde_dev *tde)
 	ret = reset_control_assert(tde->smmu_reset);
 	if (ret)
 		return ret;
-	return regmap_read_poll_timeout(tde->crg, TDE_CRG_STATUS, val,
-					val & TDE_RESET_OK, 10, 100000);
+	ret = regmap_read_poll_timeout(tde->crg, TDE_CRG_STATUS, val,
+				       val & TDE_RESET_OK, 10, 100000);
+	if (ret)
+		return ret;
+	/*
+	 * Stock tde_hal_set_clock writes 0xffffffff to TDE_BASE (0xf8c10000)
+	 * while reset is asserted and polls for zero before gating clocks off.
+	 */
+	writel(0xffffffff, tde->regs + TDE_SRC1);
+	return readl_poll_timeout(tde->regs + TDE_SRC1, val, !val, 100, 10000);
 }
 
 static int tde_execute(struct gk_tde_ctx *ctx)
@@ -290,12 +305,21 @@ static int tde_execute(struct gk_tde_ctx *ctx)
 				 READ_ONCE(ctx->aborting) || READ_ONCE(tde->removing),
 				 msecs_to_jiffies(500));
 	disable_irq(tde->irq);
-	if (!ret)
+	if (!ret) {
+		tde_reset(tde);
 		return -ETIMEDOUT;
+	}
 	if (READ_ONCE(ctx->aborting) || READ_ONCE(tde->removing))
 		return -ECANCELED;
-	if (atomic_read(&tde->status) & TDE_INT_ERROR)
+	val = atomic_read(&tde->status);
+	if (val & TDE_INT_ERROR) {
+		tde_reset(tde);
 		return -EIO;
+	}
+	if ((val & TDE_INT_TIMEOUT) || !(val & TDE_INT_DONE)) {
+		tde_reset(tde);
+		return -ETIMEDOUT;
+	}
 
 	return readl_poll_timeout(base + TDE_BUSY, val, !(val & BIT(0)), 10, 100000);
 }

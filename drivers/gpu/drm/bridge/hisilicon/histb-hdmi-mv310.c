@@ -16,6 +16,7 @@
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/nvmem-consumer.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
@@ -46,6 +47,7 @@
 #include <drm/drm_print.h>
 
 #define MV310_PWD_RESET		0x0010
+#define MV310_PWD_DATA_RESETS	(BIT(3) | GENMASK(8, 6))
 #define MV310_SCDC_CTRL		0x0014
 #define MV310_DDC_RDATA		0x0038
 #define MV310_DDC_WDATA		0x003c
@@ -58,6 +60,8 @@
 #define MV310_PWD_INTR_MASK	0x0108
 #define MV310_TIMING_GEN		0x0800
 #define MV310_VIDEO_BLANK	0x0830
+#define MV310_TPG_CTRL		0x0840
+#define MV310_TPG_PAT		0x0850
 #define MV310_DITHER		0x08ec
 #define MV310_CSC		0x0934
 #define MV310_DOWNSAMPLE		0x0980
@@ -140,8 +144,13 @@
 #define MV310_AON_MASK		0x4030
 #define MV310_AON_INTR		0x4034
 #define MV310_DDC_CTRL		0x4040
+#define MV310_DDC_MAN_EN	BIT(1)
 #define MV310_DDC_AON_STATE	0x4054
 #define MV310_DDC_MANUAL		0x405c
+#define MV310_DDC_SCL_ST	BIT(0)
+#define MV310_DDC_SDA_ST	BIT(1)
+#define MV310_DDC_SCL_OEN	BIT(2)
+#define MV310_DDC_SDA_OEN	BIT(3)
 
 #define MV310_CEC_INTR_NACK	BIT(6)
 #define MV310_CEC_INTR_DONE	BIT(11)
@@ -206,6 +215,8 @@
 #define MV310_SYS_CTRL		0x48
 #define MV310_SYS_GATES		(BIT(19) | BIT(21) | BIT(22))
 #define MV310_SYS_RESETS		(BIT(20) | BIT(23) | BIT(24))
+#define GK6323_SYS_HDMI_TRIM	0x5c
+#define GK6323_SYS_HDMI_TRIM_MASK GENMASK(11, 8)
 #define MV310_TMDS		5
 #define MV310_PIXEL		6
 #define MV310_PERI_AUDIO_MUX	0x8b0
@@ -243,10 +254,13 @@ struct mv310_hdmi {
 	u32 saved_mux;
 	u32 saved_sysctrl;
 	u32 saved_audio_mux;
+	u32 io_trim;
 	u32 tmds_khz;
 	int irq;
 	int last_status;
 	bool gk6323;
+	bool has_io_trim;
+	bool scdc_active;
 	bool powered;
 	bool pixel_enabled;
 	bool mode_ready;
@@ -516,6 +530,13 @@ static void mv310_hw_init(struct mv310_hdmi *hdmi)
 	writel(BIT(0), hdmi->core + MV310_PWD_RESET);
 	udelay(5);
 	writel(0, hdmi->core + MV310_PWD_RESET);
+	if (hdmi->gk6323) {
+		mv310_update(hdmi->core, MV310_PWD_RESET,
+			     GK6323_RST_MCU | GK6323_RST_HDCP2X,
+			     GK6323_RST_MCU | GK6323_RST_HDCP2X);
+		writel(0, hdmi->core + MV310_TPG_PAT);
+		mv310_update(hdmi->core, MV310_TPG_CTRL, GENMASK(16, 0), BIT(0));
+	}
 	mv310_packets_off(hdmi);
 	mv310_phy_off(hdmi);
 }
@@ -561,6 +582,13 @@ static int mv310_power_on(struct mv310_hdmi *hdmi)
 	if (ret)
 		goto assert_resets;
 	usleep_range(1000, 2000);
+	if (hdmi->has_io_trim) {
+		ret = regmap_update_bits(hdmi->sysctrl, GK6323_SYS_HDMI_TRIM,
+					 GK6323_SYS_HDMI_TRIM_MASK,
+					 hdmi->io_trim);
+		if (ret)
+			goto assert_resets;
+	}
 	mv310_hw_init(hdmi);
 	WRITE_ONCE(hdmi->powered, true);
 	return 0;
@@ -745,6 +773,45 @@ static int mv310_ddc_error(struct mv310_hdmi *hdmi)
 	return 0;
 }
 
+/* Clock out up to 30 SCL pulses + STOP if a sink holds DDC SDA low. */
+static int mv310_ddc_recover(struct mv310_hdmi *hdmi)
+{
+	u32 idle = MV310_DDC_SCL_ST | MV310_DDC_SDA_ST;
+	unsigned int i;
+
+	if ((readl(hdmi->core + MV310_DDC_MANUAL) & idle) == idle)
+		return 0;
+
+	mv310_update(hdmi->core, MV310_DDC_CTRL, MV310_DDC_MAN_EN,
+		     MV310_DDC_MAN_EN);
+	for (i = 0; i < 30; i++) {
+		if (readl(hdmi->core + MV310_DDC_MANUAL) & MV310_DDC_SDA_ST)
+			break;
+		mv310_update(hdmi->core, MV310_DDC_MANUAL,
+			     MV310_DDC_SCL_OEN | MV310_DDC_SDA_OEN,
+			     MV310_DDC_SDA_OEN);
+		udelay(5);
+		mv310_update(hdmi->core, MV310_DDC_MANUAL,
+			     MV310_DDC_SCL_OEN | MV310_DDC_SDA_OEN,
+			     MV310_DDC_SCL_OEN | MV310_DDC_SDA_OEN);
+		udelay(5);
+	}
+	/* Issue an I2C STOP condition (SDA low->high while SCL is high). */
+	mv310_update(hdmi->core, MV310_DDC_MANUAL,
+		     MV310_DDC_SCL_OEN | MV310_DDC_SDA_OEN, 0);
+	udelay(5);
+	mv310_update(hdmi->core, MV310_DDC_MANUAL,
+		     MV310_DDC_SCL_OEN | MV310_DDC_SDA_OEN, MV310_DDC_SCL_OEN);
+	udelay(5);
+	mv310_update(hdmi->core, MV310_DDC_MANUAL,
+		     MV310_DDC_SCL_OEN | MV310_DDC_SDA_OEN,
+		     MV310_DDC_SCL_OEN | MV310_DDC_SDA_OEN);
+	udelay(5);
+	mv310_update(hdmi->core, MV310_DDC_CTRL, MV310_DDC_MAN_EN, 0);
+
+	return (readl(hdmi->core + MV310_DDC_MANUAL) & idle) == idle ? 0 : -ETIMEDOUT;
+}
+
 /* Called under lock; EDID reads and SCDC byte transfers share arbitration. */
 static int mv310_ddc_transfer(struct mv310_hdmi *hdmi, u8 slave, u8 offset,
 			      u8 segment, u8 *buffer, size_t length, bool write)
@@ -763,7 +830,9 @@ static int mv310_ddc_transfer(struct mv310_hdmi *hdmi, u8 slave, u8 offset,
 	if (ret)
 		goto release;
 	ret = readl_poll_timeout(hdmi->core + MV310_DDC_MANUAL, status,
-				 (status & 3) == 3, 100, MV310_DDC_TIMEOUT_US);
+				 (status & 3) == 3, 100, 10000);
+	if (ret)
+		ret = mv310_ddc_recover(hdmi);
 	if (ret)
 		goto abort;
 	ret = readl_poll_timeout(hdmi->core + MV310_DDC_STATE, status,
@@ -799,8 +868,11 @@ static int mv310_ddc_transfer(struct mv310_hdmi *hdmi, u8 slave, u8 offset,
 	if (!ret)
 		ret = mv310_ddc_error(hdmi);
 abort:
-	if (ret)
+	if (ret) {
 		writel(0xf, hdmi->core + MV310_DDC_CMD);
+		if ((readl(hdmi->core + MV310_DDC_MANUAL) & 3) != 3)
+			mv310_ddc_recover(hdmi);
+	}
 release:
 	writel(0, hdmi->core + MV310_DDC_REQUEST);
 	release_ret = readl_poll_timeout(hdmi->core + MV310_DDC_ACK, status,
@@ -826,9 +898,10 @@ static int mv310_scdc_configure(struct mv310_hdmi *hdmi,
 			       const struct drm_display_info *info,
 			       unsigned long rate)
 {
-	u8 version, config, readback;
+	u8 version, config, readback, zero = 0;
 	int ret;
 
+	hdmi->scdc_active = false;
 	if (!info->hdmi.scdc.supported)
 		return rate > 340000000 ? -EINVAL : 0;
 	ret = mv310_ddc_transfer(hdmi, 0x54, SCDC_SINK_VERSION, 0,
@@ -842,20 +915,32 @@ static int mv310_scdc_configure(struct mv310_hdmi *hdmi,
 				 &version, 1, true);
 	if (ret)
 		return ret;
+	if (hdmi->gk6323) {
+		/* Match stock hal_hdmi_scdc_attr_set: clear RR/test config. */
+		mv310_ddc_transfer(hdmi, 0x54, SCDC_CONFIG_0, 0, &zero, 1, true);
+		mv310_ddc_transfer(hdmi, 0x54, 0xc0, 0, &zero, 1, true);
+		usleep_range(20000, 22000);
+	}
 	config = rate > 340000000 ?
 		 SCDC_SCRAMBLING_ENABLE | SCDC_TMDS_BIT_CLOCK_RATIO_BY_40 : 0;
 	ret = mv310_ddc_transfer(hdmi, 0x54, SCDC_TMDS_CONFIG, 0,
 				 &config, 1, true);
 	if (ret)
 		return ret;
-	/* The sink must have at least 1 ms to change its TMDS clock ratio. */
-	usleep_range(1000, 2000);
+	/* Stock GK6323 waits 20 ms before enabling PHY OE; MV310 waits >=1 ms. */
+	if (hdmi->gk6323)
+		usleep_range(20000, 22000);
+	else
+		usleep_range(1000, 2000);
 	ret = mv310_ddc_transfer(hdmi, 0x54, SCDC_TMDS_CONFIG, 0,
 				 &readback, 1, false);
 	if (ret)
 		return ret;
-	return (readback & (SCDC_SCRAMBLING_ENABLE |
-			    SCDC_TMDS_BIT_CLOCK_RATIO_BY_40)) == config ? 0 : -EIO;
+	if ((readback & (SCDC_SCRAMBLING_ENABLE |
+			 SCDC_TMDS_BIT_CLOCK_RATIO_BY_40)) != config)
+		return -EIO;
+	hdmi->scdc_active = rate > 340000000;
+	return 0;
 }
 
 static const struct drm_edid *mv310_edid_read(struct drm_bridge *bridge,
@@ -929,17 +1014,16 @@ static enum drm_mode_status mv310_tmds_valid(const struct drm_bridge *bridge,
 
 static void gk6323_hdcp_clear_intr(struct mv310_hdmi *hdmi)
 {
-	writel(0, hdmi->mcu + GK6323_MCU_INTR0);
-	writel(0, hdmi->mcu + GK6323_MCU_INTR1);
-	writel(0, hdmi->mcu + GK6323_MCU_INTR2);
-	writel(0, hdmi->mcu + GK6323_MCU_INTR3);
+	/* MCU_INTR0..3 are write-1-to-clear (stock hdcp22_intr_info_clear). */
+	writel(0xff, hdmi->mcu + GK6323_MCU_INTR0);
+	writel(0xff, hdmi->mcu + GK6323_MCU_INTR1);
+	writel(0xff, hdmi->mcu + GK6323_MCU_INTR2);
+	writel(0xff, hdmi->mcu + GK6323_MCU_INTR3);
 }
 
 static void gk6323_hdcp_clear_intr0_bit(struct mv310_hdmi *hdmi, u32 bit)
 {
-	u32 val = readl(hdmi->mcu + GK6323_MCU_INTR0);
-
-	writel(val & ~bit, hdmi->mcu + GK6323_MCU_INTR0);
+	writel(bit, hdmi->mcu + GK6323_MCU_INTR0);
 }
 
 static void gk6323_hdcp_stop_locked(struct mv310_hdmi *hdmi)
@@ -1007,8 +1091,9 @@ static int gk6323_hdcp_load_mcu_fw(struct mv310_hdmi *hdmi,
 		return -EINVAL;
 	}
 
-	mv310_update(hdmi->core, MV310_PWD_RESET, GK6323_RST_MCU,
-		     GK6323_RST_MCU);
+	/* Release HDCP2X bus reset before touching PRAM/MCU regs; keep 8051 held. */
+	mv310_update(hdmi->core, MV310_PWD_RESET,
+		     GK6323_RST_MCU | GK6323_RST_HDCP2X, GK6323_RST_MCU);
 	udelay(10);
 	if (!hdmi->hdcp_fw_loaded) {
 		if (!fw)
@@ -1579,9 +1664,15 @@ static int mv310_phy_configure(struct mv310_hdmi *hdmi, unsigned long sample,
 		term_clk = 0x60;
 		term = rate <= 165000000 ? 0x20 : rate <= 340000000 ? 0x10 : 0x80;
 	}
+	/*
+	 * Stock g_phy_hw_spec_tab_gk6323v100c enables load termination on
+	 * D0/D1/D2 above 340 MHz (rterm_mode 2,2,2,2 -> gc_pd_rterm 0x55).
+	 */
 	mv310_update(hdmi->phy, MV310_PHY_POWER,
 		     MV310_PHY_SUPPLY_PD | GENMASK(22, 21) | GENMASK(18, 11) | BIT(4),
-		     divider << 21 | 1 << 11 | BIT(4));
+		     divider << 21 |
+		     ((hdmi->gk6323 && rate > 340000000 ? 0x55U : 0x01U) << 11) |
+		     BIT(4));
 	mv310_update(hdmi->phy, MV310_PHY_PLL,
 		     GENMASK(17, 14) | GENMASK(11, 5) | BIT(19),
 		     3 << 14 | 0x20 << 5);
@@ -1718,10 +1809,11 @@ static void mv310_pre_enable(struct drm_bridge *bridge,
 	writel(connector->display_info.is_hdmi ? BIT(0) | BIT(2) | (pack ? BIT(1) : 0) : 0,
 	       hdmi->core + MV310_AVMIXER);
 	writel(0, hdmi->core + MV310_AVMUTE);
-	/* Data reset after configuring the video path, minimum 80 us settling. */
-	writel(BIT(3) | GENMASK(8, 6), hdmi->core + MV310_PWD_RESET);
+	/* Reset data path only; preserve GK6323 HDCP 2.2 MCU reset bits. */
+	mv310_update(hdmi->core, MV310_PWD_RESET, MV310_PWD_DATA_RESETS,
+		     MV310_PWD_DATA_RESETS);
 	udelay(5);
-	writel(0, hdmi->core + MV310_PWD_RESET);
+	mv310_update(hdmi->core, MV310_PWD_RESET, MV310_PWD_DATA_RESETS, 0);
 	/* Enable clock detection after reset; otherwise the packer stays blank. */
 	writel(BIT(2) | BIT(4) | pack, hdmi->core + MV310_PACK_FIFO);
 	usleep_range(1000, 2000);
@@ -1779,6 +1871,24 @@ static void mv310_enable(struct drm_bridge *bridge,
 		     hdmi->gk6323 ? MV310_PHY_DE_PD & ~BIT(5) :
 		     readl(hdmi->phy + MV310_PHY_PRE) & GENMASK(17, 0) ? BIT(5) :
 		     MV310_PHY_DE_PD);
+	if (hdmi->gk6323 && hdmi->scdc_active) {
+		unsigned int tries;
+		u8 scdc_status = 0;
+
+		/* Stock hal_hdmi_scdc_attr_set allows 200-1000 ms for sink lock. */
+		for (tries = 0; tries < 50; tries++) {
+			usleep_range(20000, 22000);
+			if (!mv310_ddc_transfer(hdmi, 0x54,
+						SCDC_SCRAMBLER_STATUS, 0,
+						&scdc_status, 1, false) &&
+			    (scdc_status & SCDC_SCRAMBLING_STATUS))
+				break;
+		}
+		if (!(scdc_status & SCDC_SCRAMBLING_STATUS))
+			dev_warn(hdmi->dev,
+				 "HDMI 2.0 sink did not report scrambler lock (status=%#x)\n",
+				 scdc_status);
+	}
 	if (connector->display_info.is_hdmi) {
 		/* Issue GCP Clear AVMUTE after TMDS stabilizes. */
 		writel(MV310_AVMUTE_CLR, hdmi->core + MV310_AVMUTE);
@@ -2096,6 +2206,31 @@ static int mv310_probe(struct platform_device *pdev)
 	ret = regmap_read(hdmi->sysctrl, MV310_SYS_CTRL, &hdmi->saved_sysctrl);
 	if (ret)
 		return ret;
+	if (hdmi->gk6323) {
+		struct nvmem_cell *cell;
+		size_t len;
+		void *buf;
+
+		cell = devm_nvmem_cell_get(dev, "io-trim");
+		if (IS_ERR(cell)) {
+			if (PTR_ERR(cell) != -ENOENT &&
+			    PTR_ERR(cell) != -EOPNOTSUPP)
+				return dev_err_probe(dev, PTR_ERR(cell),
+						     "failed to get HDMI IO trim\n");
+		} else {
+			buf = nvmem_cell_read(cell, &len);
+			if (IS_ERR(buf))
+				return dev_err_probe(dev, PTR_ERR(buf),
+						     "failed to read HDMI IO trim\n");
+			if (len == sizeof(u32)) {
+				u32 raw = get_unaligned_le32(buf);
+
+				hdmi->io_trim = (raw >> 8) & GK6323_SYS_HDMI_TRIM_MASK;
+				hdmi->has_io_trim = true;
+			}
+			kfree(buf);
+		}
+	}
 	ret = mv310_power_on(hdmi);
 	if (ret)
 		return dev_err_probe(dev, ret, "HDMI power sequence failed\n");

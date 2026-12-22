@@ -1015,15 +1015,18 @@ static void histb_vpss_config_dei_port(struct histb_vpss *vpss, u32 in_width,
 			      HISTB_VPSS_CTRL3_VHD0_LBA_EN);
 }
 
-static void histb_vpss_gk6323_wait_version(struct histb_vpss *vpss, u32 expected)
+static int histb_vpss_gk6323_wait_version(struct histb_vpss *vpss, u32 expected)
 {
 	u32 val;
+	int ret;
 
-	if (readl_poll_timeout(vpss->regs + GK6323_VPSS_VERSION, val,
-			       val == expected, 10, 2000))
+	ret = readl_poll_timeout(vpss->regs + GK6323_VPSS_VERSION, val,
+				 val == expected, 10, 2000);
+	if (ret)
 		dev_warn(vpss->dev,
 			 "VPSS version poll timed out (expected %#x, got %#x)\n",
 			 expected, val);
+	return ret;
 }
 
 /* PERI_CRG60.vpss_srst_req also resets the VPSS DMA engines. */
@@ -1044,17 +1047,25 @@ static int histb_vpss_reset(struct histb_vpss *vpss)
 	ret = reset_control_assert(vpss->reset);
 	if (ret)
 		goto stop_clock;
-	if (vpss->backend->gk6323)
-		histb_vpss_gk6323_wait_version(vpss, 0);
-	else
+	if (vpss->backend->gk6323) {
+		udelay(10);
+		ret = histb_vpss_gk6323_wait_version(vpss, 0);
+		if (ret)
+			goto stop_clock;
+	} else {
 		udelay(1);
+	}
 	ret = reset_control_deassert(vpss->reset);
 	if (ret)
 		goto stop_clock;
-	if (vpss->backend->gk6323)
-		histb_vpss_gk6323_wait_version(vpss, GK6323_VPSS_VERSION_ACTIVE);
-	else
+	if (vpss->backend->gk6323) {
+		udelay(10);
+		ret = histb_vpss_gk6323_wait_version(vpss, GK6323_VPSS_VERSION_ACTIVE);
+		if (ret)
+			goto stop_clock;
+	} else {
 		udelay(1);
+	}
 	vpss->backend->init(vpss);
 	goto enable_irq;
 
@@ -2729,8 +2740,6 @@ static void histb_vpss_gk6323_build_node(struct histb_vpss *vpss,
 		histb_vpss_node_write(vpss, GK6323_VPSS_SNR_CFG_ADDR,
 				      lower_32_bits(vpss->node_dma +
 						    GK6323_VPSS_SNR_PARAM_BASE));
-		histb_vpss_node_write(vpss, MV310_VPSS_STT_ADDR,
-				      lower_32_bits(vpss->stt_dma));
 		/*
 		 * Match factory vpss_hal_set_2d_sdsecond_node: SNR consumes
 		 * half-height 5-bpp MAD on Solo RCHN[5] with MAD_VFIR_EN=1
@@ -2743,13 +2752,15 @@ static void histb_vpss_gk6323_build_node(struct histb_vpss *vpss,
 			GK6323_VPSS_CTRL_MAD_VFIR_EN;
 	}
 
+	/* Always point STT at stt_dma and bypass SMMU (stock vpss_hal_set_2d_frame_node). */
+	histb_vpss_node_write(vpss, MV310_VPSS_STT_ADDR,
+			      lower_32_bits(vpss->stt_dma));
 	histb_vpss_node_write(vpss, HISTB_VPSS_CTRL, ctrl);
 	histb_vpss_node_write(vpss, HISTB_VPSS_CTRL3, ctrl3);
-	/* SMMU enabled (bypass = 0) for CUR Y/C read and VHD0 Y/C write channels. */
+	/* SMMU enabled (bypass = 0) for CUR Y/C read and VHD0 Y/C write; bypass STT. */
 	histb_vpss_node_write(vpss, GK6323_VPSS_RCH_BYPASS, 0);
 	histb_vpss_node_write(vpss, GK6323_VPSS_WCH_BYPASS,
-			      (transform && transform->snr && snr_mad_iova) ?
-			      GK6323_VPSS_WCH_STT_BYPASS : 0);
+			      GK6323_VPSS_WCH_STT_BYPASS);
 
 	/* MAC config: non-secure prot=2, progressive img_pro_mode=0, burst=0. */
 	histb_vpss_node_write(vpss, MV310_VPSS_CHN_CFG,
@@ -4971,49 +4982,63 @@ static int histb_vpss_runtime_resume(struct device *dev)
 	struct histb_vpss *vpss = dev_get_drvdata(dev);
 	int ret;
 
-	ret = reset_control_assert(vpss->reset);
-	if (ret)
-		return ret;
-	udelay(1);
-	if (!vpss->backend->mv310 && !vpss->backend->gk6323) {
-		ret = clk_set_rate(vpss->clock, HISTB_VPSS_CORE_RATE);
+	if (vpss->backend->gk6323) {
+		/* Match 802 vpss_drv_set_clock_en: enable clock before reset handshake. */
+		ret = clk_prepare_enable(vpss->clock);
 		if (ret)
 			return ret;
-		if (clk_get_rate(vpss->clock) != HISTB_VPSS_CORE_RATE) {
-			dev_err(vpss->dev, "VPSS core clock did not reach %lu Hz\n",
-				HISTB_VPSS_CORE_RATE);
-			return -EIO;
-		}
-	}
-	ret = clk_prepare_enable(vpss->clock);
-	if (ret)
-		return ret;
-	vpss->clock_enabled = true;
-	if (vpss->backend->gk6323) {
+		vpss->clock_enabled = true;
+		udelay(10);
 		ret = reset_control_assert(vpss->reset);
+		if (ret)
+			goto err_clock;
+		udelay(10);
+		ret = histb_vpss_gk6323_wait_version(vpss, 0);
+		if (ret)
+			goto err_clock;
+		ret = reset_control_deassert(vpss->reset);
+		if (ret)
+			goto err_clock;
+		udelay(10);
+		ret = histb_vpss_gk6323_wait_version(vpss, GK6323_VPSS_VERSION_ACTIVE);
 		if (ret) {
-			clk_disable_unprepare(vpss->clock);
-			vpss->clock_enabled = false;
-			return ret;
+			reset_control_assert(vpss->reset);
+			goto err_clock;
 		}
-		histb_vpss_gk6323_wait_version(vpss, 0);
 	} else {
+		ret = reset_control_assert(vpss->reset);
+		if (ret)
+			return ret;
+		udelay(1);
+		if (!vpss->backend->mv310) {
+			ret = clk_set_rate(vpss->clock, HISTB_VPSS_CORE_RATE);
+			if (ret)
+				return ret;
+			if (clk_get_rate(vpss->clock) != HISTB_VPSS_CORE_RATE) {
+				dev_err(vpss->dev, "VPSS core clock did not reach %lu Hz\n",
+					HISTB_VPSS_CORE_RATE);
+				return -EIO;
+			}
+		}
+		ret = clk_prepare_enable(vpss->clock);
+		if (ret)
+			return ret;
+		vpss->clock_enabled = true;
+		udelay(1);
+		ret = reset_control_deassert(vpss->reset);
+		if (ret)
+			goto err_clock;
 		udelay(1);
 	}
-	ret = reset_control_deassert(vpss->reset);
-	if (ret) {
-		clk_disable_unprepare(vpss->clock);
-		vpss->clock_enabled = false;
-		return ret;
-	}
-	if (vpss->backend->gk6323)
-		histb_vpss_gk6323_wait_version(vpss, GK6323_VPSS_VERSION_ACTIVE);
-	else
-		udelay(1);
 	vpss->engine_faulted = false;
 	vpss->backend->init(vpss);
 	enable_irq(vpss->irq);
 	return 0;
+
+err_clock:
+	clk_disable_unprepare(vpss->clock);
+	vpss->clock_enabled = false;
+	return ret;
 }
 
 static int histb_vpss_runtime_suspend(struct device *dev)

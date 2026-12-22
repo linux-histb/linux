@@ -750,10 +750,18 @@ static int __maybe_unused dwc2_resume(struct device *dev)
 	 * registers must be restored.
 	 */
 	if (!(dwc2_readl(dwc2, GUSBCFG) & GUSBCFG_TOUTCAL_MASK)) {
+		bool l2_gadget_loss = dwc2->gr_backup.valid &&
+				      !(dwc2->gr_backup.gintsts &
+					GINTSTS_CURMODE_HOST) &&
+				      dwc2->lx_state == DWC2_L2 &&
+				      !dwc2->hibernated && !dwc2->in_ppd;
+
 		power_lost = true;
-		ret = dwc2_restore_critical_registers(dwc2);
-		if (ret)
-			return ret;
+		if (!l2_gadget_loss) {
+			ret = dwc2_restore_critical_registers(dwc2);
+			if (ret)
+				return ret;
+		}
 	}
 
 	if (dwc2->params.activate_stm_id_vb_detection) {

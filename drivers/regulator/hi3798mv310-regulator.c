@@ -212,7 +212,8 @@ static int gk6323_load_gpu_floor(struct device *dev, struct mv310_supply *s)
 	s->gpu_low_base_mv = low + gpu_add;
 	s->gpu_high_base_mv = high + gpu_add;
 	s->gpu_floor_uv = gk6323_gpu_opp_uv(s, GK6323_GPU_LOW_BAND_HZ + 1);
-	return max(s->gpu_low_base_mv, s->gpu_high_base_mv) * 1000 <= s->max_uv ?
+	/* Match stock/802: accept up to 1270 mV; PWM output clamps to s->max_uv. */
+	return max(s->gpu_low_base_mv, s->gpu_high_base_mv) * 1000 <= GK6323_PWM_TOP_UV ?
 		0 : -ERANGE;
 }
 

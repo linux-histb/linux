@@ -12,6 +12,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/reset.h>
 #include <linux/workqueue.h>
@@ -82,6 +83,7 @@ struct gk_tde_dev {
 	struct workqueue_struct *workqueue;
 	wait_queue_head_t wait;
 	atomic_t status;
+	bool needs_reset;
 	bool removing;
 	__le32 *node;
 	dma_addr_t node_dma;
@@ -274,11 +276,9 @@ static int tde_reset(struct gk_tde_dev *tde)
 	return readl_poll_timeout(tde->regs + TDE_SRC1, val, !val, 100, 10000);
 }
 
-static int tde_execute(struct gk_tde_ctx *ctx)
+static int tde_hw_init(struct gk_tde_dev *tde)
 {
-	struct gk_tde_dev *tde = ctx->tde;
 	void __iomem *base = tde->regs;
-	u32 val;
 	int ret;
 
 	ret = tde_reset(tde);
@@ -296,6 +296,23 @@ static int tde_execute(struct gk_tde_ctx *ctx)
 	writel(0, base + TDE_HEAD);
 	writel(0x03006466, base + TDE_LIST_CTRL);
 	writel(0x66, base + TDE_BUS_CTRL);
+	tde->needs_reset = false;
+	return 0;
+}
+
+static int tde_execute(struct gk_tde_ctx *ctx)
+{
+	struct gk_tde_dev *tde = ctx->tde;
+	void __iomem *base = tde->regs;
+	u32 val;
+	int ret;
+
+	if (tde->needs_reset) {
+		ret = tde_hw_init(tde);
+		if (ret)
+			return ret;
+	}
+	writel(TDE_IRQS, base + TDE_ACK);
 	atomic_set(&tde->status, 0);
 	enable_irq(tde->irq);
 	writel(lower_32_bits(tde->node_dma), base + TDE_HEAD);
@@ -306,35 +323,46 @@ static int tde_execute(struct gk_tde_ctx *ctx)
 				 msecs_to_jiffies(500));
 	disable_irq(tde->irq);
 	if (!ret) {
+		tde->needs_reset = true;
 		tde_reset(tde);
 		return -ETIMEDOUT;
 	}
-	if (READ_ONCE(ctx->aborting) || READ_ONCE(tde->removing))
+	if (READ_ONCE(ctx->aborting) || READ_ONCE(tde->removing)) {
+		tde->needs_reset = true;
+		tde_reset(tde);
 		return -ECANCELED;
+	}
 	val = atomic_read(&tde->status);
 	if (val & TDE_INT_ERROR) {
+		tde->needs_reset = true;
 		tde_reset(tde);
 		return -EIO;
 	}
 	if ((val & TDE_INT_TIMEOUT) || !(val & TDE_INT_DONE)) {
+		tde->needs_reset = true;
 		tde_reset(tde);
 		return -ETIMEDOUT;
 	}
 
-	return readl_poll_timeout(base + TDE_BUSY, val, !(val & BIT(0)), 10, 100000);
+	ret = readl_poll_timeout(base + TDE_BUSY, val, !(val & BIT(0)), 10, 100000);
+	if (ret) {
+		tde->needs_reset = true;
+		tde_reset(tde);
+	}
+	return ret;
 }
 
 static int tde_run(struct gk_tde_ctx *ctx, dma_addr_t src, dma_addr_t dst)
 {
 	struct gk_tde_dev *tde = ctx->tde;
-	int ret, reset;
+	int ret = 0;
 
 	if (READ_ONCE(ctx->aborting) || READ_ONCE(tde->removing))
 		return -ECANCELED;
 	if (src < dst + ctx->capture.sizeimage && dst < src + ctx->output.sizeimage)
 		return -EINVAL;
-	ret = clk_bulk_prepare_enable(ARRAY_SIZE(tde->clocks), tde->clocks);
-	if (ret)
+	ret = pm_runtime_resume_and_get(tde->dev);
+	if (ret < 0)
 		return ret;
 	if (ctx->capture.pixelformat == V4L2_PIX_FMT_XBGR32) {
 		tde_build(ctx, src, dst, true);
@@ -344,9 +372,9 @@ static int tde_run(struct gk_tde_ctx *ctx, dma_addr_t src, dma_addr_t dst)
 		tde_build(ctx, src, dst, false);
 		ret = tde_execute(ctx);
 	}
-	reset = tde_reset(tde);
-	clk_bulk_disable_unprepare(ARRAY_SIZE(tde->clocks), tde->clocks);
-	return ret ?: reset;
+	pm_runtime_mark_last_busy(tde->dev);
+	pm_runtime_put_autosuspend(tde->dev);
+	return ret;
 }
 
 static void tde_work(struct work_struct *work)
@@ -696,23 +724,56 @@ static void tde_device_release(struct v4l2_device *v4l2)
 	kfree(tde);
 }
 
+static int tde_runtime_resume(struct device *dev)
+{
+	struct gk_tde_dev *tde = dev_get_drvdata(dev);
+	int ret;
+
+	ret = clk_bulk_prepare_enable(ARRAY_SIZE(tde->clocks), tde->clocks);
+	if (ret)
+		return ret;
+	ret = tde_hw_init(tde);
+	if (ret)
+		clk_bulk_disable_unprepare(ARRAY_SIZE(tde->clocks), tde->clocks);
+	return ret;
+}
+
+static int tde_runtime_suspend(struct device *dev)
+{
+	struct gk_tde_dev *tde = dev_get_drvdata(dev);
+	int ret;
+
+	ret = tde_reset(tde);
+	if (ret)
+		dev_warn(dev, "TDE reset failed on suspend: %d\n", ret);
+	clk_bulk_disable_unprepare(ARRAY_SIZE(tde->clocks), tde->clocks);
+	return 0;
+}
+
 static int tde_suspend(struct device *dev)
 {
 	struct gk_tde_dev *tde = dev_get_drvdata(dev);
 
 	v4l2_m2m_suspend(tde->m2m);
-	return 0;
+	return pm_runtime_force_suspend(dev);
 }
 
 static int tde_resume(struct device *dev)
 {
 	struct gk_tde_dev *tde = dev_get_drvdata(dev);
+	int ret;
 
+	ret = pm_runtime_force_resume(dev);
+	if (ret)
+		return ret;
 	v4l2_m2m_resume(tde->m2m);
 	return 0;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(tde_pm_ops, tde_suspend, tde_resume);
+static const struct dev_pm_ops tde_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(tde_suspend, tde_resume)
+	RUNTIME_PM_OPS(tde_runtime_suspend, tde_runtime_resume, NULL)
+};
 
 static int tde_probe(struct platform_device *pdev)
 {
@@ -800,13 +861,18 @@ static int tde_probe(struct platform_device *pdev)
 	tde->video.release = video_device_release_empty;
 	tde->video.device_caps = V4L2_CAP_VIDEO_M2M | V4L2_CAP_STREAMING;
 	video_set_drvdata(&tde->video, tde);
+	platform_set_drvdata(pdev, tde);
+	pm_runtime_set_autosuspend_delay(dev, 500);
+	pm_runtime_use_autosuspend(dev);
+	pm_runtime_enable(dev);
 	/* Video core holds v4l2 while registered or file handles remain open. */
 	ret = video_register_device(&tde->video, VFL_TYPE_VIDEO, -1);
 	if (ret) {
+		pm_runtime_dont_use_autosuspend(dev);
+		pm_runtime_disable(dev);
 		v4l2_m2m_release(tde->m2m);
 		goto unregister_v4l2;
 	}
-	platform_set_drvdata(pdev, tde);
 	return 0;
 
 unregister_v4l2:
@@ -831,6 +897,10 @@ static void gk_tde_remove(struct platform_device *pdev)
 	wake_up(&tde->wait);
 	v4l2_m2m_suspend(tde->m2m);
 	flush_workqueue(tde->workqueue);
+	pm_runtime_dont_use_autosuspend(tde->dev);
+	pm_runtime_disable(tde->dev);
+	if (!pm_runtime_status_suspended(tde->dev))
+		tde_runtime_suspend(tde->dev);
 	devm_free_irq(tde->dev, tde->irq, tde);
 	mutex_unlock(&tde->mutex);
 	video_unregister_device(&tde->video);
@@ -850,7 +920,7 @@ static struct platform_driver tde_driver = {
 	.driver = {
 		.name = "gk-tde",
 		.of_match_table = tde_of_match,
-		.pm = pm_sleep_ptr(&tde_pm_ops),
+		.pm = pm_ptr(&tde_pm_ops),
 	},
 };
 module_platform_driver(tde_driver);

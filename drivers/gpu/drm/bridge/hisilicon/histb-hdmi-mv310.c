@@ -68,6 +68,8 @@
 #define MV310_DATA_ALIGN		0x098c
 #define MV310_VIDEO_DMUX		0x09a8
 #define MV310_AUDIO_CTRL		0x1000
+#define GK6323_HDCP_AMUTE_CTRL	0x200c
+#define GK6323_HDCP_AMUTE_MASK	(GENMASK(5, 4) | GENMASK(2, 1))
 #define MV310_AUDIO_I2S		0x1004
 #define MV310_AUDIO_CHST0	0x100c
 #define MV310_AUDIO_CHST1	0x1010
@@ -1031,13 +1033,16 @@ static void gk6323_hdcp_stop_locked(struct mv310_hdmi *hdmi)
 	if (!hdmi->hdcp_available)
 		return;
 	if (hdmi->powered) {
-		writel(GK6323_MCU_AUTH_STOP, hdmi->mcu + GK6323_MCU_AUTH_CTRL);
+		if (!(readl(hdmi->core + MV310_PWD_RESET) & GK6323_RST_HDCP2X)) {
+			writel(GK6323_MCU_AUTH_STOP,
+			       hdmi->mcu + GK6323_MCU_AUTH_CTRL);
+			gk6323_hdcp_clear_intr(hdmi);
+		}
 		mv310_update(hdmi->core, GK6323_HDCP2X_ENC_EN, BIT(0), 0);
 		mv310_update(hdmi->core, GK6323_HDCP_FUN_SEL, BIT(0), 0);
 		mv310_update(hdmi->core, MV310_PWD_RESET,
 			     GK6323_RST_MCU | GK6323_RST_HDCP2X,
 			     GK6323_RST_MCU | GK6323_RST_HDCP2X);
-		gk6323_hdcp_clear_intr(hdmi);
 	}
 	hdmi->hdcp_running = false;
 	hdmi->hdcp_rxid_ok = false;
@@ -1619,6 +1624,8 @@ static int mv310_audio_program(void *data, const struct hdmi_codec_params *param
 		udelay(5);
 		mv310_update(hdmi->core, MV310_PWD_RESET,
 			     BIT(6) | BIT(7) | BIT(8), 0);
+		mv310_update(hdmi->core, GK6323_HDCP_AMUTE_CTRL,
+			     GK6323_HDCP_AMUTE_MASK, 0);
 		writel(0xe4000 | BIT(8) | BIT(0),
 		       hdmi->core + MV310_AUDIO_CTRL);
 		return 0;
@@ -1804,8 +1811,6 @@ static void mv310_pre_enable(struct drm_bridge *bridge,
 	mv310_video_path(hdmi, conn_state, &crtc_state->adjusted_mode, pack);
 	mv310_update(hdmi->core, MV310_TIMING_GEN, BIT(0), 0);
 	writel(0, hdmi->core + MV310_VIDEO_BLANK);
-	writel(rate > 340000000 ? BIT(0) | BIT(1) : 0,
-	       hdmi->core + MV310_ENCODER);
 	writel(connector->display_info.is_hdmi ? BIT(0) | BIT(2) | (pack ? BIT(1) : 0) : 0,
 	       hdmi->core + MV310_AVMIXER);
 	writel(0, hdmi->core + MV310_AVMUTE);
@@ -1814,6 +1819,9 @@ static void mv310_pre_enable(struct drm_bridge *bridge,
 		     MV310_PWD_DATA_RESETS);
 	udelay(5);
 	mv310_update(hdmi->core, MV310_PWD_RESET, MV310_PWD_DATA_RESETS, 0);
+	/* Program TX scrambler after tx_hdmi_srst_req (stock hdmi_mode_strategy). */
+	writel(rate > 340000000 ? BIT(0) | BIT(1) : 0,
+	       hdmi->core + MV310_ENCODER);
 	/* Enable clock detection after reset; otherwise the packer stays blank. */
 	writel(BIT(2) | BIT(4) | pack, hdmi->core + MV310_PACK_FIFO);
 	usleep_range(1000, 2000);
@@ -1872,22 +1880,42 @@ static void mv310_enable(struct drm_bridge *bridge,
 		     readl(hdmi->phy + MV310_PHY_PRE) & GENMASK(17, 0) ? BIT(5) :
 		     MV310_PHY_DE_PD);
 	if (hdmi->gk6323 && hdmi->scdc_active) {
+		const u8 want = SCDC_SCRAMBLING_ENABLE |
+				SCDC_TMDS_BIT_CLOCK_RATIO_BY_40;
+		u8 tmds_cfg = 0, scdc_status = 0, wr_cfg = want;
 		unsigned int tries;
-		u8 scdc_status = 0;
 
-		/* Stock hal_hdmi_scdc_attr_set allows 200-1000 ms for sink lock. */
-		for (tries = 0; tries < 50; tries++) {
+		/*
+		 * Match stock hal_hdmi_scdc_attr_set (200 ms budget, 20 ms step):
+		 * verify SCDC_TMDS_CONFIG stays latched after OE-on; retry with
+		 * OE off -> enc_scr_on + SCDC[0x20] -> 20 ms -> OE on if dropped.
+		 */
+		for (tries = 0; tries < 10; tries++) {
 			usleep_range(20000, 22000);
-			if (!mv310_ddc_transfer(hdmi, 0x54,
-						SCDC_SCRAMBLER_STATUS, 0,
-						&scdc_status, 1, false) &&
-			    (scdc_status & SCDC_SCRAMBLING_STATUS))
+			tmds_cfg = 0;
+			mv310_ddc_transfer(hdmi, 0x54, SCDC_SCRAMBLER_STATUS,
+					   0, &scdc_status, 1, false);
+			if (!mv310_ddc_transfer(hdmi, 0x54, SCDC_TMDS_CONFIG,
+						0, &tmds_cfg, 1, false) &&
+			    (tmds_cfg & want) == want)
 				break;
+			mv310_update(hdmi->phy, MV310_PHY_POWER,
+				     MV310_PHY_OUTPUT_PD, MV310_PHY_OUTPUT_PD);
+			writel(BIT(0) | BIT(1), hdmi->core + MV310_ENCODER);
+			mv310_ddc_transfer(hdmi, 0x54, SCDC_TMDS_CONFIG,
+					   0, &wr_cfg, 1, true);
+			usleep_range(20000, 22000);
+			mv310_update(hdmi->phy, MV310_PHY_POWER,
+				     MV310_PHY_OUTPUT_PD, 0);
 		}
-		if (!(scdc_status & SCDC_SCRAMBLING_STATUS))
+		if ((tmds_cfg & want) != want)
 			dev_warn(hdmi->dev,
-				 "HDMI 2.0 sink did not report scrambler lock (status=%#x)\n",
-				 scdc_status);
+				 "HDMI 2.0 SCDC TMDS_CONFIG did not latch (cfg=%#x status=%#x)\n",
+				 tmds_cfg, scdc_status);
+		else
+			dev_dbg(hdmi->dev,
+				"HDMI 2.0 SCDC active (cfg=%#x status=%#x)\n",
+				tmds_cfg, scdc_status);
 	}
 	if (connector->display_info.is_hdmi) {
 		/* Issue GCP Clear AVMUTE after TMDS stabilizes. */

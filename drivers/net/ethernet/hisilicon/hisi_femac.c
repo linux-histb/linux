@@ -1156,12 +1156,13 @@ static int hisi_femac_sf_power_on(struct hisi_femac_priv *priv)
 		goto power_off;
 	msleep(20);
 
-	/* 4.9 PERI_CRG52_SF: prepare with reset asserted, then enable. */
+	/* 4.9 PERI_CRG52_SF: prepare with reset asserted, hold briefly, then enable. */
 	ret = regmap_update_bits(priv->crg, GK6323_MAC_CRG,
 				 GK6323_MAC_MODE_MASK | GK6323_MAC_RESET,
 				 GK6323_MAC_CLK_ENABLE | GK6323_MAC_RESET);
 	if (ret)
 		goto power_off;
+	usleep_range(10, 50);
 	ret = regmap_update_bits(priv->crg, GK6323_MAC_CRG, GK6323_MAC_RESET, 0);
 	if (ret)
 		goto power_off;

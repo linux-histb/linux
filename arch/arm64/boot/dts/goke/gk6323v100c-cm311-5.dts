@@ -51,7 +51,7 @@
 			trips {
 				soc_hot: passive-hot {
 					temperature = <105000>;
-					hysteresis = <2000>;
+					hysteresis = <5000>;
 					type = "passive";
 				};
 			};
@@ -61,6 +61,7 @@
 					trip = <&soc_hot>;
 					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
 							 <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					contribution = <1024>;
 				};
 			};
 		};
@@ -268,8 +269,8 @@
 
 		internal_phy: ethernet-phy@2 {
 			reg = <2>;
-			nvmem-cells = <&fephy_trim>;
-			nvmem-cell-names = "fephy-trim";
+			nvmem-cells = <&fephy_trim>, <&chip_trim0>;
+			nvmem-cell-names = "fephy-trim", "fephy-otp";
 		};
 	};
 };

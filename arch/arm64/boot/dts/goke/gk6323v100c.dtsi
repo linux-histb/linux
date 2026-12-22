@@ -30,6 +30,7 @@
 			clocks = <&goke_crg GK6323_CLK_CPU>;
 			cpu-supply = <&cpu_supply>;
 			operating-points-v2 = <&cpu_opp_table>;
+			dynamic-power-coefficient = <200>;
 			#cooling-cells = <2>;
 		};
 
@@ -41,6 +42,7 @@
 			clocks = <&goke_crg GK6323_CLK_CPU>;
 			cpu-supply = <&cpu_supply>;
 			operating-points-v2 = <&cpu_opp_table>;
+			dynamic-power-coefficient = <200>;
 			#cooling-cells = <2>;
 		};
 
@@ -52,6 +54,7 @@
 			clocks = <&goke_crg GK6323_CLK_CPU>;
 			cpu-supply = <&cpu_supply>;
 			operating-points-v2 = <&cpu_opp_table>;
+			dynamic-power-coefficient = <200>;
 			#cooling-cells = <2>;
 		};
 
@@ -63,6 +66,7 @@
 			clocks = <&goke_crg GK6323_CLK_CPU>;
 			cpu-supply = <&cpu_supply>;
 			operating-points-v2 = <&cpu_opp_table>;
+			dynamic-power-coefficient = <200>;
 			#cooling-cells = <2>;
 		};
 	};
@@ -348,6 +352,16 @@
 			clock-names = "osc";
 		};
 
+		dmc0: syscon@f8a38000 {
+			compatible = "syscon";
+			reg = <0 0xf8a38000 0 0x200>;
+		};
+
+		dmc1: syscon@f8a39000 {
+			compatible = "syscon";
+			reg = <0 0xf8a39000 0 0x200>;
+		};
+
 		otp: efuse@f8ab0000 {
 			compatible = "goke,gk6323v100c-otp";
 			reg = <0 0xf8ab0000 0 0x24>, <0 0xf8ab0178 0 4>;
@@ -356,19 +370,22 @@
 			fephy_trim: phy-trim@178 { reg = <0x178 4>; };
 			temp_calibration: temperature@258 { reg = <0x258 4>; };
 			cpu_1200m_calibration: cpu-1200m@44c { reg = <0x44c 1>; };
+			core_calibration: core@44d { reg = <0x44d 1>; };
 			cpu_800m_calibration: cpu-800m@44e { reg = <0x44e 1>; };
 			gpu_calibration: gpu@44f { reg = <0x44f 1>; };
+			chip_trim0: trim@4fc { reg = <0x4fc 4>; };
 		};
 
 		regulator@f8a2301c {
 			compatible = "goke,gk6323v100c-pwm-regulator";
 			reg = <0 0xf8a2301c 0 4>;
-			clocks = <&goke_crg GK6323_CLK_CPU>;
-			clock-names = "cpu";
+			clocks = <&goke_crg GK6323_CLK_CPU>, <&goke_crg GK6323_CLK_GPU>;
+			clock-names = "cpu", "gpu";
 			hisilicon,sysctrl = <&goke_sys>;
+			goke,dmc0 = <&dmc0>;
 			nvmem-cells = <&cpu_800m_calibration>, <&cpu_1200m_calibration>,
-				      <&gpu_calibration>;
-			nvmem-cell-names = "cpu-800m", "cpu-1200m", "gpu";
+				      <&gpu_calibration>, <&core_calibration>;
+			nvmem-cell-names = "cpu-800m", "cpu-1200m", "gpu", "core";
 
 			regulators {
 				cpu_supply: cpu {
@@ -390,6 +407,10 @@
 			compatible = "goke,gk6323v100c-tsensor";
 			reg = <0 0xf8a23028 0 0x18>;
 			reg-names = "sensor";
+			hisilicon,sysctrl = <&goke_sys>;
+			goke,crg = <&goke_crg>;
+			goke,dmc0 = <&dmc0>;
+			goke,dmc1 = <&dmc1>;
 			nvmem-cells = <&temp_calibration>;
 			nvmem-cell-names = "temperature";
 			#thermal-sensor-cells = <1>;
@@ -478,11 +499,12 @@
 		};
 
 		watchdog: watchdog@f8a2c000 {
-			compatible = "arm,sp805", "arm,primecell";
+			compatible = "goke,gk6323v100c-sp805", "arm,sp805", "arm,primecell";
 			arm,primecell-periphid = <0x141805>;
 			reg = <0 0xf8a2c000 0 0x1000>;
-			clocks = <&xtal>, <&xtal>;
+			clocks = <&goke_crg GK6323_CLK_WDT0>, <&xtal>;
 			clock-names = "wdog_clk", "apb_pclk";
+			resets = <&goke_crg 0x178 4>;
 			status = "disabled";
 		};
 
@@ -827,8 +849,8 @@
 				 <&goke_crg GK6323_CLK_VDAC>;
 			clock-names = "bus", "hd", "config", "core", "sdate",
 				      "vdac-ref", "vdac";
-			resets = <&goke_crg 0xd8 29>;
-			reset-names = "vdp";
+			resets = <&goke_crg 0xd8 29>, <&goke_crg 0x34c 29>;
+			reset-names = "vdp", "div";
 			status = "disabled";
 
 			ports {
@@ -883,6 +905,8 @@
 				 <&goke_crg 0x110 4>, <&goke_crg 0x110 5>;
 			reset-names = "bus", "core", "ssc", "phy", "tmds";
 			hisilicon,sysctrl = <&goke_sys>;
+			nvmem-cells = <&chip_trim0>;
+			nvmem-cell-names = "io-trim";
 			status = "disabled";
 
 			ports {
@@ -922,6 +946,7 @@
 			resets = <&goke_crg 0xd4 4>;
 			mali-supply = <&gpu_supply>;
 			operating-points-v2 = <&gpu_opp_table>;
+			dynamic-power-coefficient = <300>;
 			#cooling-cells = <2>;
 			status = "disabled";
 		};

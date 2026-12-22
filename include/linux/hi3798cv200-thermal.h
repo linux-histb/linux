@@ -5,4 +5,12 @@
 /* Serialized against provider removal; returns millidegrees Celsius. */
 int hi3798cv200_avs_get_temp(int *temperature);
 
+#if IS_ENABLED(CONFIG_REGULATOR_HI3798MV310)
+void gk6323_regulator_notify_low_temp(void);
+#else
+static inline void gk6323_regulator_notify_low_temp(void)
+{
+}
+#endif
+
 #endif

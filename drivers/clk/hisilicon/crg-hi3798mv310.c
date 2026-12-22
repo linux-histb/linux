@@ -17,6 +17,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/syscore_ops.h>
 #include <linux/slab.h>
 
@@ -667,6 +668,9 @@ static int mv310_pixel_set(struct clk_hw *hw, unsigned long rate,
 	const u32 mask0 = MV310_HPLL_FRAC | MV310_HPLL_POST1 | MV310_HPLL_POST2;
 	const u32 mask1 = MV310_HPLL_FB | MV310_HPLL_REF | MV310_HPLL_DSMPD |
 			  MV310_HPLL_POWER | MV310_HPLL_BYPASS;
+	/* GK6323 manages CRG 0x34c BIT(29) exclusively via VDP's "div" reset. */
+	const u32 vdp_route = pixel->has_sdate ? (MV310_VDP_ROUTE & ~BIT(29)) :
+						 MV310_VDP_ROUTE;
 	u32 old0, old1, oldvo, oldvdp, oldssc, oldtmds, oldgate, status;
 	bool old_locked;
 	unsigned long flags;
@@ -688,7 +692,7 @@ static int mv310_pixel_set(struct clk_hw *hw, unsigned long rate,
 	mv310_pixel_update(pixel, 0x28, mask0, plan.ctrl0);
 	mv310_pixel_update(pixel, 0x2c, mask1, plan.ctrl1);
 	mv310_pixel_update(pixel, 0xd8, MV310_VO_ROUTE, plan.vo);
-	mv310_pixel_update(pixel, 0x34c, MV310_VDP_ROUTE, plan.vdp);
+	mv310_pixel_update(pixel, 0x34c, vdp_route, plan.vdp);
 	mv310_pixel_update(pixel, 0x10c, MV310_SSC_ROUTE, plan.ssc);
 	mv310_pixel_update(pixel, 0x110, MV310_TMDS_DIV, plan.tmds);
 	spin_unlock_irqrestore(&hisi_clk_lock, flags);
@@ -699,7 +703,7 @@ static int mv310_pixel_set(struct clk_hw *hw, unsigned long rate,
 		mv310_pixel_update(pixel, 0x28, mask0, old0);
 		mv310_pixel_update(pixel, 0x2c, mask1, old1);
 		mv310_pixel_update(pixel, 0xd8, MV310_VO_ROUTE, oldvo);
-		mv310_pixel_update(pixel, 0x34c, MV310_VDP_ROUTE, oldvdp);
+		mv310_pixel_update(pixel, 0x34c, vdp_route, oldvdp);
 		mv310_pixel_update(pixel, 0x10c, MV310_SSC_ROUTE, oldssc);
 		mv310_pixel_update(pixel, 0x110, MV310_TMDS_DIV, oldtmds);
 	}
@@ -885,7 +889,7 @@ static const struct clk_ops gk6323_tmds_ops = {
 
 static int gk6323_register_tmds(struct device *dev, struct hisi_clock_data *data)
 {
-	const struct clk_parent_data parent = { .name = "gk6323_pixel" };
+	const struct clk_parent_data parent = { .index = -1, .name = "gk6323_pixel" };
 	struct gk6323_tmds *tmds;
 	struct clk_hw *hw;
 
@@ -1044,13 +1048,14 @@ static int gk6323_register_fmc(struct device *dev, void __iomem *base)
 static const u16 gk6323_crg_pm_regs[] = {
 	0x6c, 0x70, 0x78, 0x7c, 0x84, 0x8c, 0x94, 0x9c,
 	0xa0, 0xb8, 0xbc, 0xcc, 0xd0, 0xd4, 0xd8, 0xf0,
-	0xfc, 0x10c, 0x110, 0x114, 0x118, 0x11c, 0x178,
+	0xfc, 0x100, 0x10c, 0x110, 0x114, 0x118, 0x11c, 0x178,
 	0x28c, 0x32c, 0x330, 0x334, 0x348, 0x34c, 0x380,
 	0x388, 0x39c, 0x3a4, 0x3c0,
 };
 
 struct gk6323_crg_pm {
 	void __iomem *base;
+	struct clk *cpu_clk;
 	struct syscore syscore;
 	u32 saved[ARRAY_SIZE(gk6323_crg_pm_regs)];
 	u32 hpll0;
@@ -1126,6 +1131,19 @@ static void gk6323_crg_unregister_syscore(void *data)
 {
 	unregister_syscore(data);
 }
+
+static int gk6323_crg_resume_noirq(struct device *dev)
+{
+	struct gk6323_crg_pm *pm = dev_get_drvdata(dev);
+
+	/* Runs strictly after syscore_resume() has settled VDD_CPU PWM. */
+	if (pm && pm->cpu_clk)
+		hisi_histb_cpu_clk_resume(pm->cpu_clk);
+	return 0;
+}
+
+static DEFINE_NOIRQ_DEV_PM_OPS(gk6323_crg_pm_ops, NULL,
+			       gk6323_crg_resume_noirq);
 
 static int gk6323_crg_probe(struct platform_device *pdev)
 {
@@ -1211,6 +1229,18 @@ static int gk6323_crg_probe(struct platform_device *pdev)
 	ret = hisi_clk_register_gate(gk6323_gate_clks, ARRAY_SIZE(gk6323_gate_clks), data);
 	if (ret)
 		return ret;
+	{
+		const struct clk_parent_data wdt_parent = { .fw_name = "osc" };
+
+		hw = devm_clk_hw_register_gate_parent_data(dev, "gk6323_wdt0",
+							   &wdt_parent,
+							   CLK_IGNORE_UNUSED,
+							   data->base + 0x178, 0, 0,
+							   &hisi_clk_lock);
+		if (IS_ERR(hw))
+			return PTR_ERR(hw);
+		data->clk_data.clks[GK6323_CLK_WDT0] = hw->clk;
+	}
 	ret = devm_add_action_or_reset(dev, gk6323_unregister_gates, data);
 	if (ret)
 		return ret;
@@ -1228,6 +1258,8 @@ static int gk6323_crg_probe(struct platform_device *pdev)
 		if (!pm)
 			return -ENOMEM;
 		pm->base = data->base;
+		pm->cpu_clk = data->clk_data.clks[GK6323_CLK_CPU];
+		platform_set_drvdata(pdev, pm);
 		pm->syscore.ops = &gk6323_crg_syscore_ops;
 		pm->syscore.data = pm;
 		register_syscore(&pm->syscore);
@@ -1356,6 +1388,7 @@ static struct platform_driver hi3798mv310_crg_driver = {
 	.driver = {
 		.name = "hi3798mv310-crg",
 		.of_match_table = hi3798mv310_crg_match,
+		.pm = pm_sleep_ptr(&gk6323_crg_pm_ops),
 	},
 };
 module_platform_driver(hi3798mv310_crg_driver);

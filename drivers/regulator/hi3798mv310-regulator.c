@@ -5,6 +5,8 @@
 #include <linux/cpu.h>
 #include <linux/cpufreq.h>
 #include <linux/delay.h>
+#include <linux/device/bus.h>
+#include <linux/hi3798cv200-thermal.h>
 #include <linux/io.h>
 #include <linux/math64.h>
 #include <linux/mfd/syscon.h>
@@ -20,6 +22,7 @@
 #include <linux/syscore_ops.h>
 
 #define MV310_MIN_UV 700000
+#define GK6323_MIN_UV 720000
 #define MV310_MAX_UV 1250000
 #define GK6323_MAX_UV 1185000
 #define GK6323_PWM_TOP_UV 1270000
@@ -33,20 +36,32 @@
 #define MV310_SC_GENM17 0xc4
 #define MV310_SC_GENM18 0xc8
 #define GK6323_SC_GENM13 0xb4
+#define GK6323_SC_GENM13_LOW_TEMP 0x33333333U
 #define GK6323_SC_GENY2 0xf08
 #define MV310_SC_GENY3 0xf0c
+#define GK6323_SC_GENY7 0xf1c
+#define GK6323_DMC_DDR_TYPE 0x50
+#define GK6323_GPU_LOW_BAND_HZ 540000000UL
 
 struct mv310_supply {
 	struct device *dev;
+	struct device *gpu_dev;
 	struct notifier_block cpufreq_nb;
+	struct notifier_block bus_nb;
 	void __iomem *pwm;
+	struct regmap *sysctrl;
 	struct mutex lock;
 	struct clk *cpu_clk;
+	struct clk *gpu_clk;
 	int vote[2];
 	bool faulted;
 	bool gk6323;
+	int min_uv;
 	int max_uv;
 	int gpu_floor_uv;
+	u32 gpu_low_base_mv;
+	u32 gpu_high_base_mv;
+	u32 ddr_type;
 	bool calibration_valid;
 	u32 corner_hpm;
 	u32 k_800m;
@@ -62,6 +77,9 @@ struct mv310_supply {
 	bool pwm_saved;
 };
 
+static DEFINE_MUTEX(gk6323_supply_lock);
+static struct mv310_supply *gk6323_active_supply;
+
 static int mv310_load_calibration(struct device *dev,
 				  struct mv310_supply *s)
 {
@@ -74,6 +92,7 @@ static int mv310_load_calibration(struct device *dev,
 						  "hisilicon,sysctrl");
 	if (IS_ERR(sysctrl))
 		return PTR_ERR(sysctrl);
+	s->sysctrl = sysctrl;
 
 	ret = regmap_read(sysctrl, MV310_SC_GENM6, &genm6);
 	if (ret)
@@ -105,10 +124,10 @@ static int mv310_load_calibration(struct device *dev,
 	s->otp_add_800m = (otp_800m & BIT(7)) ? (otp_800m & 0xf) * 10 : 0;
 	s->otp_add_1200m = (otp_1200m & BIT(7)) ? (otp_1200m & 0xf) * 10 : 0;
 
-	if (!s->corner_hpm || s->b_800m < MV310_MIN_UV / 1000 ||
-	    s->max_800m < MV310_MIN_UV / 1000 ||
-	    s->b_1200m < MV310_MIN_UV / 1000 ||
-	    s->max_1200m < MV310_MIN_UV / 1000)
+	if (!s->corner_hpm || s->b_800m < s->min_uv / 1000 ||
+	    s->max_800m < s->min_uv / 1000 ||
+	    s->b_1200m < s->min_uv / 1000 ||
+	    s->max_1200m < s->min_uv / 1000)
 		return -EINVAL;
 
 	s->calibration_valid = true;
@@ -117,28 +136,64 @@ static int mv310_load_calibration(struct device *dev,
 	return 0;
 }
 
+static bool gk6323_is_low_temp(const struct mv310_supply *s)
+{
+	u32 marker = 0;
+
+	if (!s->sysctrl || regmap_read(s->sysctrl, GK6323_SC_GENM13, &marker))
+		return false;
+	return marker == GK6323_SC_GENM13_LOW_TEMP;
+}
+
+static int gk6323_gpu_opp_uv(const struct mv310_supply *s, unsigned long rate)
+{
+	u32 mv;
+
+	mv = rate <= GK6323_GPU_LOW_BAND_HZ ? s->gpu_low_base_mv :
+					      s->gpu_high_base_mv;
+	if (gk6323_is_low_temp(s))
+		mv += 50;
+	return clamp_t(int, mv * 1000, s->min_uv, s->max_uv);
+}
+
+static int gk6323_gpu_floor_uv(const struct mv310_supply *s)
+{
+	unsigned long rate;
+
+	if (!s->gk6323)
+		return s->gpu_floor_uv;
+	rate = s->gpu_clk ? clk_get_rate(s->gpu_clk) : GK6323_GPU_LOW_BAND_HZ + 1;
+	return gk6323_gpu_opp_uv(s, rate);
+}
+
 static int gk6323_load_gpu_floor(struct device *dev, struct mv310_supply *s)
 {
-	struct regmap *sysctrl;
-	u32 geny2, genm17, marker, drop, low, high;
-	u8 trim;
+	struct regmap *dmc0;
+	u32 geny2, genm17, drop, low, high, ddr_reg = 0;
+	u8 trim, core_trim, gpu_add, core_add = 0;
 	int ret;
 
-	sysctrl = syscon_regmap_lookup_by_phandle(dev->of_node, "hisilicon,sysctrl");
-	if (IS_ERR(sysctrl))
-		return PTR_ERR(sysctrl);
-	ret = regmap_read(sysctrl, GK6323_SC_GENY2, &geny2);
+	ret = regmap_read(s->sysctrl, GK6323_SC_GENY2, &geny2);
 	if (ret)
 		return ret;
-	ret = regmap_read(sysctrl, MV310_SC_GENM17, &genm17);
-	if (ret)
-		return ret;
-	ret = regmap_read(sysctrl, GK6323_SC_GENM13, &marker);
+	ret = regmap_read(s->sysctrl, MV310_SC_GENM17, &genm17);
 	if (ret)
 		return ret;
 	ret = nvmem_cell_read_u8(dev, "gpu", &trim);
 	if (ret)
 		return ret;
+
+	if (!nvmem_cell_read_u8(dev, "core", &core_trim) && (core_trim & BIT(7)))
+		core_add = (core_trim & 0xf) * 10;
+	/* Match vendor mpu_init_volt telemetry in SC_GENY7 (0xf8000f1c). */
+	regmap_write(s->sysctrl, GK6323_SC_GENY7,
+		     (s->corner_hpm << 16) | core_add);
+
+	dmc0 = syscon_regmap_lookup_by_phandle_optional(dev->of_node, "goke,dmc0");
+	if (IS_ERR(dmc0))
+		return PTR_ERR(dmc0);
+	if (dmc0 && !regmap_read(dmc0, GK6323_DMC_DDR_TYPE, &ddr_reg))
+		s->ddr_type = ddr_reg & 0xf;
 
 	/* The low GPU band uses the <=800 MHz CPU HPM curve. The high
 	 * GPU band takes its own slope/intercept and the low GENM17 half.
@@ -151,39 +206,71 @@ static int gk6323_load_gpu_floor(struct device *dev, struct mv310_supply *s)
 	if (drop > s->b_800m)
 		return -EINVAL;
 	low = min(s->b_800m - drop, s->max_800m);
-	if (min(low, high) < MV310_MIN_UV / 1000)
+	if (min(low, high) < s->min_uv / 1000)
 		return -EINVAL;
-	/* Hold the stronger band and include a 30 mV bring-up margin. */
-	s->gpu_floor_uv = (max(low, high) + 30 + (marker == 0x33333333 ? 50 : 0) +
-			  ((trim & BIT(7)) ? (trim & 0xf) * 10 : 0)) * 1000;
-	return s->gpu_floor_uv <= s->max_uv ? 0 : -ERANGE;
+	gpu_add = (trim & BIT(7)) ? (trim & 0xf) * 10 : 0;
+	s->gpu_low_base_mv = low + gpu_add;
+	s->gpu_high_base_mv = high + gpu_add;
+	s->gpu_floor_uv = gk6323_gpu_opp_uv(s, GK6323_GPU_LOW_BAND_HZ + 1);
+	return max(s->gpu_low_base_mv, s->gpu_high_base_mv) * 1000 <= s->max_uv ?
+		0 : -ERANGE;
 }
 
 static int mv310_cpu_opp_uv(const struct mv310_supply *s, unsigned long rate)
 {
 	u32 k, b, max, otp_add, low_temp_add;
+	bool low_temp;
 	u64 drop;
 
 	if (rate > 1600000000)
 		return -EINVAL;
-	/* No characterized 1.6 GHz curve: retain the conservative ceiling. */
-	if (rate == 1600000000 || !s->calibration_valid)
+	if (!s->calibration_valid)
 		return s->max_uv;
-	if (rate == 400000000 || rate == 600000000 || rate == 800000000) {
-		k = s->k_800m;
-		b = s->b_800m;
-		max = s->max_800m;
-		otp_add = s->otp_add_800m;
-		/* GK6323 may add a second 30 mV part-specific margin. */
-		low_temp_add = s->gk6323 ? 80 : 50;
-	} else if (rate == 1200000000) {
-		k = s->k_1200m;
-		b = s->b_1200m;
-		max = s->max_1200m;
-		otp_add = s->otp_add_1200m;
-		low_temp_add = 30;
+	if (s->gk6323) {
+		low_temp = gk6323_is_low_temp(s);
+		if (rate == 400000000 || rate == 600000000 || rate == 800000000) {
+			k = s->k_800m;
+			b = s->b_800m;
+			max = s->max_800m;
+			otp_add = s->otp_add_800m;
+			low_temp_add = (low_temp ? 50 : 0) +
+				       (s->ddr_type == 3 ? 30 : 0);
+		} else if (rate == 1200000000) {
+			k = s->k_1200m;
+			b = s->b_1200m;
+			max = s->max_1200m;
+			otp_add = s->otp_add_1200m;
+			/* LPDDR4 (ddr_type 7/8) uses 0 mV low-temp delta at 1.2 GHz. */
+			low_temp_add = (low_temp && s->ddr_type != 7 &&
+					s->ddr_type != 8) ? 30 : 0;
+		} else if (rate == 1400000000 || rate == 1600000000) {
+			k = 2590;
+			b = 1870;
+			max = s->max_uv / 1000;
+			otp_add = 0;
+			low_temp_add = 0;
+		} else {
+			return -EINVAL;
+		}
 	} else {
-		return -EINVAL;
+		/* No characterized 1.6 GHz curve on MV310: retain ceiling. */
+		if (rate == 1600000000)
+			return s->max_uv;
+		if (rate == 400000000 || rate == 600000000 || rate == 800000000) {
+			k = s->k_800m;
+			b = s->b_800m;
+			max = s->max_800m;
+			otp_add = s->otp_add_800m;
+			low_temp_add = 50;
+		} else if (rate == 1200000000) {
+			k = s->k_1200m;
+			b = s->b_1200m;
+			max = s->max_1200m;
+			otp_add = s->otp_add_1200m;
+			low_temp_add = 30;
+		} else {
+			return -EINVAL;
+		}
 	}
 
 	drop = div_u64((u64)k * s->corner_hpm, 1000);
@@ -191,7 +278,7 @@ static int mv310_cpu_opp_uv(const struct mv310_supply *s, unsigned long rate)
 		return s->max_uv;
 	b = min(b - (u32)drop, max);
 	b += otp_add + low_temp_add;
-	return clamp_t(u32, b * 1000, MV310_MIN_UV, s->max_uv);
+	return clamp_t(u32, b * 1000, s->min_uv, s->max_uv);
 }
 
 static int mv310_pwm_to_uv(const struct mv310_supply *s, u32 value)
@@ -219,7 +306,7 @@ static int mv310_write_uv(struct mv310_supply *s, int uv)
 {
 	u32 period, duty, value;
 
-	if (uv < MV310_MIN_UV || uv > s->max_uv)
+	if (uv < s->min_uv || uv > s->max_uv)
 		return -ERANGE;
 	if (s->gk6323) {
 		period = GK6323_PWM_PERIOD;
@@ -264,7 +351,7 @@ static int mv310_write_vote(struct mv310_supply *s, int id, int uv)
 	old = s->vote[id];
 	s->vote[id] = uv;
 	ret = mv310_write_uv(s, max(max(s->vote[0], s->vote[1]),
-				     max(cpu, s->gpu_floor_uv)));
+				     max(cpu, gk6323_gpu_floor_uv(s))));
 	if (ret) {
 		s->faulted = true;
 		s->vote[id] = old;
@@ -282,7 +369,7 @@ static int mv310_set_voltage(struct regulator_dev *rdev, int min_uv,
 	struct mv310_supply *s = rdev_get_drvdata(rdev);
 	int uv;
 
-	uv = DIV_ROUND_UP(max(min_uv, MV310_MIN_UV), MV310_STEP_UV) * MV310_STEP_UV;
+	uv = DIV_ROUND_UP(max(min_uv, s->min_uv), MV310_STEP_UV) * MV310_STEP_UV;
 	if (uv > min(max_uv, s->max_uv))
 		return -EINVAL;
 
@@ -387,9 +474,101 @@ static int mv310_cpufreq_policy_notify(struct notifier_block *nb,
 	return NOTIFY_OK;
 }
 
+static int gk6323_set_gpu_opps_voltage(struct device *dev,
+				       const struct mv310_supply *s)
+{
+	struct dev_pm_opp *opp;
+	unsigned long rate = 0;
+	int ret, uv;
+
+	ret = dev_pm_opp_get_opp_count(dev);
+	if (ret <= 0)
+		return ret ? ret : -ENODEV;
+
+	for (;;) {
+		opp = dev_pm_opp_find_freq_ceil(dev, &rate);
+		if (IS_ERR(opp))
+			return PTR_ERR(opp) == -ERANGE ? 0 : PTR_ERR(opp);
+		dev_pm_opp_put(opp);
+		uv = gk6323_gpu_opp_uv(s, rate);
+		ret = dev_pm_opp_adjust_voltage(dev, rate, uv, uv, s->max_uv);
+		if (ret)
+			return ret;
+		rate++;
+	}
+}
+
+static int gk6323_apply_gpu_vote(struct mv310_supply *s)
+{
+	return mv310_write_vote(s, MV310_GPU, gk6323_gpu_floor_uv(s));
+}
+
+static int gk6323_bus_notify(struct notifier_block *nb,
+			     unsigned long action, void *data)
+{
+	struct mv310_supply *s = container_of(nb, struct mv310_supply, bus_nb);
+	struct device *dev = data;
+
+	if (!of_device_is_compatible(dev->of_node, "goke,gk6323v100c-mali"))
+		return NOTIFY_DONE;
+
+	if (action == BUS_NOTIFY_BOUND_DRIVER) {
+		mutex_lock(&gk6323_supply_lock);
+		s->gpu_dev = dev;
+		if (!gk6323_set_gpu_opps_voltage(dev, s)) {
+			gk6323_apply_gpu_vote(s);
+			dev_info(s->dev, "GPU OPP voltages calibrated (HPM=%u)\n",
+				 s->corner_hpm);
+		}
+		mutex_unlock(&gk6323_supply_lock);
+	} else if (action == BUS_NOTIFY_UNBIND_DRIVER) {
+		mutex_lock(&gk6323_supply_lock);
+		if (s->gpu_dev == dev)
+			s->gpu_dev = NULL;
+		mutex_unlock(&gk6323_supply_lock);
+	}
+	return NOTIFY_DONE;
+}
+
+void gk6323_regulator_notify_low_temp(void)
+{
+	struct mv310_supply *s;
+	struct device *cpu, *gpu;
+
+	mutex_lock(&gk6323_supply_lock);
+	s = gk6323_active_supply;
+	gpu = s ? s->gpu_dev : NULL;
+	if (!s) {
+		mutex_unlock(&gk6323_supply_lock);
+		return;
+	}
+	cpu = get_cpu_device(0);
+	if (cpu)
+		mv310_set_opps_voltage(cpu, s);
+	if (gpu)
+		gk6323_set_gpu_opps_voltage(gpu, s);
+	mv310_apply_cpu_vote(s);
+	gk6323_apply_gpu_vote(s);
+	mutex_unlock(&gk6323_supply_lock);
+}
+EXPORT_SYMBOL_GPL(gk6323_regulator_notify_low_temp);
+
 static void mv310_unregister_cpufreq_notifier(void *data)
 {
 	cpufreq_unregister_notifier(data, CPUFREQ_POLICY_NOTIFIER);
+}
+
+static void gk6323_unregister_bus_notifier(void *data)
+{
+	bus_unregister_notifier(&platform_bus_type, data);
+}
+
+static void gk6323_clear_active_supply(void *data)
+{
+	mutex_lock(&gk6323_supply_lock);
+	if (gk6323_active_supply == data)
+		gk6323_active_supply = NULL;
+	mutex_unlock(&gk6323_supply_lock);
 }
 
 static int gk6323_supply_syscore_suspend(void *data)
@@ -417,7 +596,8 @@ static void gk6323_supply_syscore_resume(void *data)
 	 */
 	if (saved_uv > 0 && (cur_uv < 0 || saved_uv > cur_uv)) {
 		writel(s->saved_pwm, s->pwm);
-		udelay(200);
+		/* Match the vendor 10 ms DCDC settle time after S3 ramp-up. */
+		mdelay(10);
 	}
 }
 
@@ -449,6 +629,7 @@ static int mv310_supply_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	s->dev = dev;
 	s->gk6323 = of_device_is_compatible(dev->of_node, "goke,gk6323v100c-pwm-regulator");
+	s->min_uv = s->gk6323 ? GK6323_MIN_UV : MV310_MIN_UV;
 	s->max_uv = s->gk6323 ? GK6323_MAX_UV : MV310_MAX_UV;
 	mutex_init(&s->lock);
 	s->pwm = devm_platform_ioremap_resource(pdev, 0);
@@ -457,9 +638,14 @@ static int mv310_supply_probe(struct platform_device *pdev)
 	s->cpu_clk = devm_clk_get(dev, "cpu");
 	if (IS_ERR(s->cpu_clk))
 		return dev_err_probe(dev, PTR_ERR(s->cpu_clk), "CPU clock\n");
+	if (s->gk6323) {
+		s->gpu_clk = devm_clk_get_optional(dev, "gpu");
+		if (IS_ERR(s->gpu_clk))
+			return dev_err_probe(dev, PTR_ERR(s->gpu_clk), "GPU clock\n");
+	}
 	pwm = readl(s->pwm);
 	boot_uv = mv310_pwm_to_uv(s, pwm);
-	if (boot_uv < MV310_MIN_UV || boot_uv > s->max_uv)
+	if (boot_uv < s->min_uv || boot_uv > s->max_uv)
 		return -ERANGE;
 	cpu = get_cpu_device(0);
 	if (!cpu)
@@ -480,7 +666,7 @@ static int mv310_supply_probe(struct platform_device *pdev)
 
 	/* Keep the firmware voltage until both consumers have supplied a vote. */
 	s->vote[MV310_CPU] = s->gk6323 ? boot_uv : MV310_MAX_UV;
-	s->vote[MV310_GPU] = s->vote[MV310_CPU];
+	s->vote[MV310_GPU] = s->gk6323 ? gk6323_gpu_floor_uv(s) : s->vote[MV310_CPU];
 	ret = s->gk6323 ? mv310_apply_cpu_vote(s) : mv310_write_uv(s, MV310_MAX_UV);
 	if (ret)
 		return ret;
@@ -494,6 +680,26 @@ static int mv310_supply_probe(struct platform_device *pdev)
 				       &s->cpufreq_nb);
 	if (ret)
 		return ret;
+
+	if (s->gk6323) {
+		/* Register before publishing regulators so deferred Lima probe cannot race. */
+		s->bus_nb.notifier_call = gk6323_bus_notify;
+		ret = bus_register_notifier(&platform_bus_type, &s->bus_nb);
+		if (ret)
+			return ret;
+		ret = devm_add_action_or_reset(dev,
+					       gk6323_unregister_bus_notifier,
+					       &s->bus_nb);
+		if (ret)
+			return ret;
+
+		mutex_lock(&gk6323_supply_lock);
+		gk6323_active_supply = s;
+		mutex_unlock(&gk6323_supply_lock);
+		ret = devm_add_action_or_reset(dev, gk6323_clear_active_supply, s);
+		if (ret)
+			return ret;
+	}
 
 	config.driver_data = s;
 	for (i = 0; i < ARRAY_SIZE(mv310_supplies); i++) {

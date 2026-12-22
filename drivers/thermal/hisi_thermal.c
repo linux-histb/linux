@@ -9,15 +9,18 @@
  * Leo Yan <leo.yan@linaro.org>
  */
 
+#include <linux/bitfield.h>
 #include <linux/cpufreq.h>
 #include <linux/delay.h>
 #include <linux/hi3798cv200-thermal.h>
 #include <linux/hwmon.h>
 #include <linux/interrupt.h>
 #include <linux/iopoll.h>
+#include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/nvmem-consumer.h>
+#include <linux/regmap.h>
 #include <linux/unaligned.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -49,6 +52,27 @@
 #define HI3798_TEMP_SAMPLE_MASK		GENMASK(9, 0)
 #define HI3798_TEMP_NUM_REGS			4
 #define HI3798_TEMP_NUM_SAMPLES		8
+
+#define GK6323_SC_GENM13			0xb4
+#define GK6323_SC_GENM13_LOW_TEMP		0x33333333U
+#define GK6323_SC_GENM13_HIGH_TEMP		0x22222222U
+#define GK6323_SC_GENM13_CRIT_TEMP		0x11111111U
+#define GK6323_SC_GENM13_RESERVED		0x66031013U
+#define GK6323_CRG_DDRPLL0			0x10
+#define GK6323_CRG_DDRPLL1			0x14
+#define GK6323_DMC_DDR_TYPE			0x50
+#define GK6323_DMC_DDR_TYPE_LPDDR4		8U
+#define GK6323_DMC_AREF_CFG			0x108
+#define GK6323_DMC_AREF_MASK			GENMASK(10, 0)
+#define GK6323_DMC_AREF_HIGH_TEMP		65U
+#define GK6323_DMC_AREF_NORMAL			129U
+#define GK6323_TEMP_LOW_ENTER_MC		30000
+#define GK6323_TEMP_LOW_EXIT_MC			39000
+#define GK6323_TEMP_DDR_HIGH_ENTER_MC		95000
+#define GK6323_TEMP_DDR_HIGH_EXIT_MC		90000
+#define GK6323_TEMP_HIGH_ENTER_MC		115000
+#define GK6323_TEMP_HIGH_EXIT_MC		100000
+#define GK6323_TEMP_CRIT_MC			125000
 
 #define HI6220_TEMP_BASE			(-60000)
 #define HI6220_TEMP_RESET			(100000)
@@ -100,6 +124,13 @@ struct hisi_thermal_data {
 	int nr_sensors;
 	bool suspended;
 	int trim_mc;
+	struct regmap *sysctrl;
+	struct regmap *dmc0;
+	struct regmap *dmc1;
+	bool ddr_refresh_enabled;
+	bool ddr_high_temp;
+	bool low_temp;
+	bool high_temp;
 };
 
 /* Protect publication and drain AVS readers before devres frees the sensor. */
@@ -406,15 +437,138 @@ static int hi3798mv310_thermal_get_temp(struct hisi_thermal_sensor *sensor,
 	return 0;
 }
 
+static void gk6323_update_ddr_refresh_locked(struct hisi_thermal_data *data,
+					     int temp_mc)
+{
+	if (!data->ddr_refresh_enabled)
+		return;
+
+	if (!data->ddr_high_temp && temp_mc > GK6323_TEMP_DDR_HIGH_ENTER_MC) {
+		regmap_update_bits(data->dmc0, GK6323_DMC_AREF_CFG,
+				   GK6323_DMC_AREF_MASK,
+				   GK6323_DMC_AREF_HIGH_TEMP);
+		regmap_update_bits(data->dmc1, GK6323_DMC_AREF_CFG,
+				   GK6323_DMC_AREF_MASK,
+				   GK6323_DMC_AREF_HIGH_TEMP);
+		data->ddr_high_temp = true;
+		dev_info(&data->pdev->dev,
+			 "LPDDR4 high-temperature refresh enabled (1.95 us at %d mC)\n",
+			 temp_mc);
+	} else if (data->ddr_high_temp && temp_mc <= GK6323_TEMP_DDR_HIGH_EXIT_MC) {
+		regmap_update_bits(data->dmc0, GK6323_DMC_AREF_CFG,
+				   GK6323_DMC_AREF_MASK,
+				   GK6323_DMC_AREF_NORMAL);
+		regmap_update_bits(data->dmc1, GK6323_DMC_AREF_CFG,
+				   GK6323_DMC_AREF_MASK,
+				   GK6323_DMC_AREF_NORMAL);
+		data->ddr_high_temp = false;
+		dev_info(&data->pdev->dev,
+			 "LPDDR4 normal refresh restored (3.9 us at %d mC)\n",
+			 temp_mc);
+	}
+}
+
+static bool gk6323_update_mailbox_locked(struct hisi_thermal_data *data,
+					 int temp_mc)
+{
+	bool prev_low = data->low_temp;
+	u32 cur = 0, target;
+
+	if (!data->sysctrl)
+		return false;
+
+	if (temp_mc <= GK6323_TEMP_LOW_ENTER_MC)
+		data->low_temp = true;
+	else if (temp_mc > GK6323_TEMP_LOW_EXIT_MC)
+		data->low_temp = false;
+
+	if (temp_mc >= GK6323_TEMP_HIGH_ENTER_MC)
+		data->high_temp = true;
+	else if (temp_mc < GK6323_TEMP_HIGH_EXIT_MC)
+		data->high_temp = false;
+
+	if (temp_mc >= GK6323_TEMP_CRIT_MC)
+		target = GK6323_SC_GENM13_CRIT_TEMP;
+	else if (data->high_temp)
+		target = GK6323_SC_GENM13_HIGH_TEMP;
+	else if (data->low_temp)
+		target = GK6323_SC_GENM13_LOW_TEMP;
+	else
+		target = 0;
+
+	if (!regmap_read(data->sysctrl, GK6323_SC_GENM13, &cur) &&
+	    cur != GK6323_SC_GENM13_RESERVED && cur != target)
+		regmap_write(data->sysctrl, GK6323_SC_GENM13, target);
+
+	return data->low_temp != prev_low;
+}
+
 static int gk6323_thermal_get_temp(struct hisi_thermal_sensor *sensor, int *temp)
 {
 	struct hisi_thermal_data *data = sensor->data;
-	int average = hi3798_thermal_average(data);
+	unsigned int sum = 0;
+	bool notify_low_temp = false;
+	int average, t_mc, i;
+	u32 value;
 
-	if (average < 0)
-		return average;
+	mutex_lock(&data->lock);
+	if (data->suspended) {
+		mutex_unlock(&data->lock);
+		return -EAGAIN;
+	}
+	if (readl(data->regs) != 0x72) {
+		writel(0x72, data->regs);
+		usleep_range(16000, 17000);
+	}
+	for (i = 0; i < HI3798_TEMP_NUM_REGS; i++) {
+		value = readl(data->regs + HI3798_TEMP_DATA(i));
+		sum += value & HI3798_TEMP_SAMPLE_MASK;
+		sum += (value >> 16) & HI3798_TEMP_SAMPLE_MASK;
+	}
+
+	average = sum / HI3798_TEMP_NUM_SAMPLES;
+	if (!average || average == HI3798_TEMP_SAMPLE_MASK) {
+		mutex_unlock(&data->lock);
+		return -EIO;
+	}
 	/* Factory GK6323 mpu_get_temp: distinct intercept and slope. */
-	*temp = (((average * 165 - 20955) / 784) - 40) * 1000 + data->trim_mc;
+	t_mc = (((average * 165 - 20955) / 784) - 40) * 1000 + data->trim_mc;
+	gk6323_update_ddr_refresh_locked(data, t_mc);
+	notify_low_temp = gk6323_update_mailbox_locked(data, t_mc);
+	mutex_unlock(&data->lock);
+
+	if (notify_low_temp)
+		gk6323_regulator_notify_low_temp();
+
+	*temp = t_mc;
+	return 0;
+}
+
+static int gk6323_thermal_enable_sensor(struct hisi_thermal_sensor *sensor)
+{
+	struct hisi_thermal_data *data = sensor->data;
+	u32 aref = 0;
+
+	mutex_lock(&data->lock);
+	writel(0x72, data->regs);
+	usleep_range(16000, 17000);
+	if (data->ddr_refresh_enabled &&
+	    !regmap_read(data->dmc0, GK6323_DMC_AREF_CFG, &aref))
+		data->ddr_high_temp =
+			(aref & GK6323_DMC_AREF_MASK) == GK6323_DMC_AREF_HIGH_TEMP;
+	data->suspended = false;
+	mutex_unlock(&data->lock);
+	return 0;
+}
+
+static int gk6323_thermal_disable_sensor(struct hisi_thermal_sensor *sensor)
+{
+	struct hisi_thermal_data *data = sensor->data;
+
+	mutex_lock(&data->lock);
+	data->suspended = true;
+	writel(0, data->regs);
+	mutex_unlock(&data->lock);
 	return 0;
 }
 
@@ -639,6 +793,58 @@ static int hi3798mv310_thermal_probe(struct hisi_thermal_data *data)
 	return 0;
 }
 
+static int gk6323_thermal_probe(struct hisi_thermal_data *data)
+{
+	struct device *dev = &data->pdev->dev;
+	struct regmap *crg, *regmap;
+	u32 pll0, pll1, ddr_type, postdiv1, postdiv2, refdiv, fbdiv, ddr_mhz;
+	u32 marker = 0;
+	int ret;
+
+	ret = hi3798mv310_thermal_probe(data);
+	if (ret)
+		return ret;
+
+	regmap = syscon_regmap_lookup_by_phandle_optional(dev->of_node,
+							  "hisilicon,sysctrl");
+	if (IS_ERR(regmap))
+		return PTR_ERR(regmap);
+	data->sysctrl = regmap;
+	if (data->sysctrl && !regmap_read(data->sysctrl, GK6323_SC_GENM13, &marker))
+		data->low_temp = (marker == GK6323_SC_GENM13_LOW_TEMP);
+
+	crg = syscon_regmap_lookup_by_phandle_optional(dev->of_node, "goke,crg");
+	if (IS_ERR(crg))
+		return PTR_ERR(crg);
+	data->dmc0 = syscon_regmap_lookup_by_phandle_optional(dev->of_node, "goke,dmc0");
+	if (IS_ERR(data->dmc0))
+		return PTR_ERR(data->dmc0);
+	data->dmc1 = syscon_regmap_lookup_by_phandle_optional(dev->of_node, "goke,dmc1");
+	if (IS_ERR(data->dmc1))
+		return PTR_ERR(data->dmc1);
+
+	if (crg && data->dmc0 && data->dmc1 &&
+	    !regmap_read(crg, GK6323_CRG_DDRPLL0, &pll0) &&
+	    !regmap_read(crg, GK6323_CRG_DDRPLL1, &pll1) &&
+	    !regmap_read(data->dmc0, GK6323_DMC_DDR_TYPE, &ddr_type)) {
+		postdiv1 = FIELD_GET(GENMASK(26, 24), pll0);
+		postdiv2 = FIELD_GET(GENMASK(30, 28), pll0);
+		refdiv = FIELD_GET(GENMASK(17, 12), pll1);
+		fbdiv = FIELD_GET(GENMASK(11, 0), pll1);
+		if ((ddr_type & 0xf) == GK6323_DMC_DDR_TYPE_LPDDR4 &&
+		    postdiv1 && postdiv2 && refdiv) {
+			ddr_mhz = (24U * fbdiv) / (refdiv * postdiv1 * postdiv2);
+			if (ddr_mhz >= 500) {
+				data->ddr_refresh_enabled = true;
+				dev_info(dev,
+					 "LPDDR4 high-temp refresh guard armed (%u MHz)\n",
+					 ddr_mhz);
+			}
+		}
+	}
+	return 0;
+}
+
 static int hisi_thermal_get_temp(struct thermal_zone_device *tz, int *temp)
 {
 	struct hisi_thermal_sensor *sensor = thermal_zone_device_priv(tz);
@@ -801,9 +1007,9 @@ static const struct hisi_thermal_ops hi3798mv310_ops = {
 
 static const struct hisi_thermal_ops gk6323_thermal_ops = {
 	.get_temp	= gk6323_thermal_get_temp,
-	.enable_sensor	= hi3798cv200_thermal_enable_sensor,
-	.disable_sensor	= hi3798cv200_thermal_disable_sensor,
-	.probe		= hi3798mv310_thermal_probe,
+	.enable_sensor	= gk6323_thermal_enable_sensor,
+	.disable_sensor	= gk6323_thermal_disable_sensor,
+	.probe		= gk6323_thermal_probe,
 };
 
 static const struct of_device_id of_hisi_thermal_match[] = {

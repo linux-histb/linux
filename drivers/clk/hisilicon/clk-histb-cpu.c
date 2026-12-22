@@ -8,6 +8,8 @@
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/clk.h>
+#include <linux/delay.h>
 #include <linux/slab.h>
 #include <linux/of.h>
 #include "clk-histb-cpu.h"
@@ -17,6 +19,8 @@
 #define HISTB_CPU_CLK_CTRL		0x48
 #define HISTB_CPU_CLK_SEL_MASK	GENMASK(2, 0)
 #define GK6323_CPU_AXI_MASK	GENMASK(8, 6)
+#define GK6323_CPU_MUX_EN	BIT(9)
+#define GK6323_CPU_MUX_LATCH	BIT(10)
 #define GK6323_CPU_AXI_UPDATE	BIT(16)
 #define GK6323_CPU_AXI_STATUS	0x154
 #define GK6323_CPU_AXI_ACK	GENMASK(16, 14)
@@ -298,25 +302,68 @@ static long histb_cpu_clk_round_rate(struct clk_hw *hw,
 
 static u32 gk6323_cpu_axi_div(unsigned long rate)
 {
-	/* GK6323 CRG18/85: the vendor table supplies these ratios. */
+	/* GK6323 CRG18/85: vendor g_cpu_fcm_table ratios (5/5/4/2/1). */
 	return FIELD_PREP(GK6323_CPU_AXI_MASK,
-			  rate <= 600000000 ? 5 : rate <= 800000000 ? 4 : 2);
+			  rate <= 600000000 ? 5 :
+			  rate <= 800000000 ? 4 :
+			  rate <= 1200000000 ? 2 : 1);
 }
 
-static int gk6323_cpu_update_axi(struct histb_cpu_clk *cpu, u32 div)
+static int gk6323_cpu_update_axi(struct histb_cpu_clk *cpu, u32 div, bool atomic)
 {
-	u32 status, ack;
-	int ret;
+	u32 status, ack, reg;
+	unsigned int i;
 
-	ret = histb_cpu_apll_update_bits(cpu, HISTB_CPU_CLK_CTRL,
-					 GK6323_CPU_AXI_MASK | GK6323_CPU_AXI_UPDATE,
-					 div | GK6323_CPU_AXI_UPDATE, NULL);
-	if (ret)
-		return ret;
 	ack = FIELD_PREP(GK6323_CPU_AXI_ACK, FIELD_GET(GK6323_CPU_AXI_MASK, div));
-	return readl_poll_timeout(cpu->base + GK6323_CPU_AXI_STATUS, status,
-				  (status & GK6323_CPU_AXI_ACK) == ack, 10, 1000);
+	for (i = 0; i < 10000; i++) {
+		reg = readl_relaxed(cpu->base + HISTB_CPU_CLK_CTRL);
+		reg = (reg & ~(GK6323_CPU_AXI_MASK | GK6323_CPU_AXI_UPDATE)) |
+		      div | GK6323_CPU_AXI_UPDATE;
+		writel(reg, cpu->base + HISTB_CPU_CLK_CTRL);
+		status = readl(cpu->base + GK6323_CPU_AXI_STATUS);
+		if ((status & GK6323_CPU_AXI_ACK) == ack)
+			return 0;
+		if (atomic)
+			udelay(2);
+		else
+			usleep_range(2, 5);
+	}
+	return -ETIMEDOUT;
 }
+
+void hisi_histb_cpu_clk_resume(struct clk *clk)
+{
+	struct clk_hw *hw;
+	struct histb_cpu_clk *cpu;
+	unsigned long rate;
+	u32 reg, fbdiv;
+
+	if (IS_ERR_OR_NULL(clk))
+		return;
+	hw = __clk_get_hw(clk);
+	if (!hw)
+		return;
+	cpu = to_histb_cpu_clk(hw);
+	if (!cpu->gk6323)
+		return;
+
+	reg = readl_relaxed(cpu->base + HISTB_CPU_CLK_CTRL);
+	if ((reg & HISTB_CPU_CLK_SEL_MASK) != 0 || !(reg & GK6323_CPU_MUX_EN)) {
+		reg = (reg & ~(HISTB_CPU_CLK_SEL_MASK | GK6323_CPU_MUX_LATCH)) |
+		      GK6323_CPU_MUX_EN;
+		writel(reg, cpu->base + HISTB_CPU_CLK_CTRL);
+		writel(reg | GK6323_CPU_MUX_LATCH, cpu->base + HISTB_CPU_CLK_CTRL);
+	}
+	if (!histb_cpu_apll_snapshot(cpu, &fbdiv, &rate)) {
+		u32 div = gk6323_cpu_axi_div(rate);
+
+		if ((readl_relaxed(cpu->base + HISTB_CPU_CLK_CTRL) &
+		     GK6323_CPU_AXI_MASK) != div)
+			if (gk6323_cpu_update_axi(cpu, div, true))
+				pr_warn("gk6323-cpu-clk: AXI divider restore timed out\n");
+	}
+}
+EXPORT_SYMBOL_GPL(hisi_histb_cpu_clk_resume);
 
 static int histb_cpu_clk_set_rate(struct clk_hw *hw,
 					unsigned long rate,
@@ -364,6 +411,13 @@ static int histb_cpu_clk_set_rate(struct clk_hw *hw,
 
 	if (old_rate == rate) {
 		ret = 0;
+		if (cpu->gk6323) {
+			u32 div = gk6323_cpu_axi_div(rate);
+
+			if ((readl_relaxed(cpu->base + HISTB_CPU_CLK_CTRL) &
+			     GK6323_CPU_AXI_MASK) != div)
+				ret = gk6323_cpu_update_axi(cpu, div, false);
+		}
 		goto unlock;
 	}
 
@@ -380,7 +434,7 @@ static int histb_cpu_clk_set_rate(struct clk_hw *hw,
 		ret = histb_cpu_apll_snapshot(cpu, &fbdiv, &actual);
 		if (!ret && actual == rate) {
 			if (cpu->gk6323)
-				ret = gk6323_cpu_update_axi(cpu, gk6323_cpu_axi_div(rate));
+				ret = gk6323_cpu_update_axi(cpu, gk6323_cpu_axi_div(rate), false);
 			if (!ret)
 				goto unlock;
 		}
@@ -395,7 +449,7 @@ static int histb_cpu_clk_set_rate(struct clk_hw *hw,
 		if (!rollback_ret && rollback_rate != old_rate)
 			rollback_ret = -EIO;
 		if (!rollback_ret && cpu->gk6323)
-			rollback_ret = gk6323_cpu_update_axi(cpu, old_axi);
+			rollback_ret = gk6323_cpu_update_axi(cpu, old_axi, false);
 	}
 
 	WRITE_ONCE(cpu->rate_fault, true);

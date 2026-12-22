@@ -255,11 +255,13 @@ sp805_wdt_probe(struct amba_device *adev, const struct amba_id *id)
 		goto err;
 	}
 
-	/* WDTLOAD zero does not restart Hi3798CV200 or Hi3798MV310. */
+	/* WDTLOAD zero does not restart Hi3798CV200, Hi3798MV310 or GK6323. */
 	if (of_device_is_compatible(adev->dev.of_node,
 				    "hisilicon,hi3798cv200-sp805") ||
 	    of_device_is_compatible(adev->dev.of_node,
-				    "hisilicon,hi3798mv310-sp805"))
+				    "hisilicon,hi3798mv310-sp805") ||
+	    of_device_is_compatible(adev->dev.of_node,
+				    "goke,gk6323v100c-sp805"))
 		wdt->restart_load = HISI_SP805_RESTART_LOAD;
 	wdt->base = devm_ioremap_resource(&adev->dev, &adev->res);
 	if (IS_ERR(wdt->base))

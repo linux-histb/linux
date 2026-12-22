@@ -56,6 +56,7 @@
 #define GK6323_CLK_SD0_SAMPLE 51
 #define GK6323_CLK_SD0_DRIVE 52
 #define GK6323_CLK_FMC 53
-#define GK6323_NR_CLKS 54
+#define GK6323_CLK_WDT0 54
+#define GK6323_NR_CLKS 55
 
 #endif

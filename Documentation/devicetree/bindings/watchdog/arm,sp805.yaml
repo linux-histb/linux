@@ -42,6 +42,10 @@ properties:
           - const: hisilicon,hi3798cv200-sp805
           - const: arm,sp805
           - const: arm,primecell
+      - items:
+          - const: goke,gk6323v100c-sp805
+          - const: arm,sp805
+          - const: arm,primecell
 
   interrupts:
     maxItems: 1

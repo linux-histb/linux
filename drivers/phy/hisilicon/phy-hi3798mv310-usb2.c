@@ -13,6 +13,7 @@
 #include <linux/of.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/regmap.h>
 #include <linux/reset.h>
 #include <linux/usb/role.h>
@@ -390,9 +391,14 @@ static int mv310_usb2_probe(struct platform_device *pdev)
 #define GK6323_USB2_TEST_RESET	(BIT(15) | BIT(16))
 
 struct gk6323_usb2_phy {
+	struct mutex lock;
 	struct regmap *crg;
 	struct regmap *peripheral;
 	void __iomem *ports[3];
+	bool has_role_switch;
+	bool saved_device_role;
+	bool ever_powered;
+	bool powered_early;
 };
 
 static void gk6323_usb2_update(void __iomem *reg, u32 mask, u32 val)
@@ -422,9 +428,8 @@ static void gk6323_usb2_configure(struct gk6323_usb2_phy *priv)
 	}
 }
 
-static int gk6323_usb2_power_off(struct phy *phy)
+static int gk6323_usb2_hw_off(struct gk6323_usb2_phy *priv)
 {
-	struct gk6323_usb2_phy *priv = phy_get_drvdata(phy);
 	int ret;
 
 	/* The vendor disable sequence leaves the companion clock bits intact. */
@@ -440,9 +445,8 @@ static int gk6323_usb2_power_off(struct phy *phy)
 	return 0;
 }
 
-static int gk6323_usb2_power_on(struct phy *phy)
+static int gk6323_usb2_hw_on(struct gk6323_usb2_phy *priv, struct device *dev)
 {
-	struct gk6323_usb2_phy *priv = phy_get_drvdata(phy);
 	int ret;
 
 	/* Match the GK6323 sequence, including TEST before POR release. */
@@ -488,8 +492,37 @@ static int gk6323_usb2_power_on(struct phy *phy)
 	return 0;
 
 stop:
-	if (gk6323_usb2_power_off(phy))
-		dev_err(&phy->dev, "could not stop USB2 after power-on failure\n");
+	if (gk6323_usb2_hw_off(priv))
+		dev_err(dev, "could not stop USB2 after power-on failure\n");
+	return ret;
+}
+
+static int gk6323_usb2_power_off(struct phy *phy)
+{
+	struct gk6323_usb2_phy *priv = phy_get_drvdata(phy);
+	int ret;
+
+	mutex_lock(&priv->lock);
+	priv->powered_early = false;
+	ret = gk6323_usb2_hw_off(priv);
+	mutex_unlock(&priv->lock);
+	return ret;
+}
+
+static int gk6323_usb2_power_on(struct phy *phy)
+{
+	struct gk6323_usb2_phy *priv = phy_get_drvdata(phy);
+	int ret = 0;
+
+	mutex_lock(&priv->lock);
+	if (priv->powered_early) {
+		priv->powered_early = false;
+	} else {
+		ret = gk6323_usb2_hw_on(priv, &phy->dev);
+		if (!ret)
+			priv->ever_powered = true;
+	}
+	mutex_unlock(&priv->lock);
 	return ret;
 }
 
@@ -567,6 +600,7 @@ static int gk6323_usb2_probe(struct platform_device *pdev)
 	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
 	if (!priv)
 		return -ENOMEM;
+	mutex_init(&priv->lock);
 	for (i = 0; i < ARRAY_SIZE(priv->ports); i++) {
 		priv->ports[i] = devm_platform_ioremap_resource(pdev, i);
 		if (IS_ERR(priv->ports[i]))
@@ -584,6 +618,7 @@ static int gk6323_usb2_probe(struct platform_device *pdev)
 		ret = gk6323_usb2_register_role(dev, priv);
 		if (ret)
 			return ret;
+		priv->has_role_switch = true;
 	}
 
 	/* All three controllers share one PHY core power reference count. */
@@ -591,9 +626,68 @@ static int gk6323_usb2_probe(struct platform_device *pdev)
 	if (IS_ERR(phy))
 		return dev_err_probe(dev, PTR_ERR(phy), "failed to create USB2 PHY\n");
 	phy_set_drvdata(phy, priv);
+	platform_set_drvdata(pdev, priv);
 	provider = devm_of_phy_provider_register(dev, of_phy_simple_xlate);
 	return PTR_ERR_OR_ZERO(provider);
 }
+
+static int gk6323_usb2_suspend_late(struct device *dev)
+{
+	struct gk6323_usb2_phy *priv;
+	unsigned int val;
+
+	if (!of_device_is_compatible(dev->of_node, "goke,gk6323v100c-usb2-phy"))
+		return 0;
+	priv = dev_get_drvdata(dev);
+	if (!priv)
+		return 0;
+	mutex_lock(&priv->lock);
+	priv->powered_early = false;
+	if (priv->has_role_switch &&
+	    !regmap_read(priv->peripheral, MV310_PERI_USB_CTRL, &val))
+		priv->saved_device_role = !!(val & GK6323_USB2_DEVICE);
+	mutex_unlock(&priv->lock);
+	return 0;
+}
+
+/*
+ * Restore GK6323 USB2 PHY clocks and analog state before OHCI/EHCI/DWC2
+ * resume() touches controller MMIO after SoC core power-off.
+ */
+static int gk6323_usb2_resume_early(struct device *dev)
+{
+	struct gk6323_usb2_phy *priv;
+	int ret = 0;
+
+	if (!of_device_is_compatible(dev->of_node, "goke,gk6323v100c-usb2-phy"))
+		return 0;
+	priv = dev_get_drvdata(dev);
+	if (!priv)
+		return 0;
+	mutex_lock(&priv->lock);
+	if (priv->ever_powered) {
+		ret = gk6323_usb2_hw_on(priv, dev);
+		if (!ret)
+			priv->powered_early = true;
+	}
+	if (!ret && priv->has_role_switch) {
+		ret = regmap_update_bits(priv->peripheral, MV310_PERI_USB_CTRL,
+					 GK6323_USB2_DEVICE,
+					 priv->saved_device_role ?
+					 GK6323_USB2_DEVICE : 0);
+		if (ret && priv->powered_early) {
+			priv->powered_early = false;
+			gk6323_usb2_hw_off(priv);
+		}
+	}
+	mutex_unlock(&priv->lock);
+	return ret;
+}
+
+static const struct dev_pm_ops gk6323_usb2_pm_ops = {
+	LATE_SYSTEM_SLEEP_PM_OPS(gk6323_usb2_suspend_late,
+				 gk6323_usb2_resume_early)
+};
 
 static int histb_usb2_probe(struct platform_device *pdev)
 {
@@ -614,6 +708,7 @@ static struct platform_driver mv310_usb2_driver = {
 	.driver = {
 		.name = "hi3798mv310-usb2-phy",
 		.of_match_table = mv310_usb2_of_match,
+		.pm = pm_sleep_ptr(&gk6323_usb2_pm_ops),
 	},
 };
 module_platform_driver(mv310_usb2_driver);

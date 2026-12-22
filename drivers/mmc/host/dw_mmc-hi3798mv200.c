@@ -321,19 +321,23 @@ static const struct of_device_id dw_mci_hi3798mv200_match[] = {
 #define GK6323_PAD_CONFIG	GENMASK(8, 4)
 #define GK6323_PAD_CLK		0x30
 
+#define GK6323_PAD_WORDS	16
+
+static const u8 gk6323_pads[] = {
+	0x10, 0x14, 0x18, 0x1c, 0x20, 0x24, 0x28, 0x2c, GK6323_PAD_CLK, 0x38,
+};
+
 struct gk6323_emmc {
 	struct clk *sample;
 	struct clk *drive;
 	struct regmap *crg;
 	void __iomem *pads;
+	u32 saved_pads[GK6323_PAD_WORDS];
 	u32 dll;
 	u32 boot_phase;
 	u32 boot_element;
 	bool hs400;
-};
-
-static const u8 gk6323_pads[] = {
-	0x10, 0x14, 0x18, 0x1c, 0x20, 0x24, 0x28, 0x2c, GK6323_PAD_CLK, 0x38,
+	bool pads_saved;
 };
 
 static void gk6323_use_high_speed(struct mmc_host *mmc, const char *reason)
@@ -638,6 +642,7 @@ static const struct dw_mci_drv_data gk6323_sd_data = {
 static int gk6323_emmc_suspend(struct device *dev)
 {
 	struct dw_mci *host = dev_get_drvdata(dev);
+	unsigned int i;
 
 	if (host->drv_data != &gk6323_emmc_data &&
 	    host->drv_data != &gk6323_sd_data)
@@ -647,19 +652,47 @@ static int gk6323_emmc_suspend(struct device *dev)
 	if (IS_ERR(host->biu_clk) || IS_ERR(host->ciu_clk))
 		return -ENODEV;
 
+	if (host->drv_data == &gk6323_emmc_data && host->priv) {
+		struct gk6323_emmc *priv = host->priv;
+
+		/* Save the full 0x00..0x3c IOShare eMMC window (incl. RST/DS). */
+		for (i = 0; i < GK6323_PAD_WORDS; i++)
+			priv->saved_pads[i] = readl(priv->pads + i * 4);
+		priv->pads_saved = true;
+	}
+
 	return dw_mci_runtime_suspend(dev);
 }
 
 static int gk6323_emmc_resume(struct device *dev)
 {
 	struct dw_mci *host = dev_get_drvdata(dev);
+	unsigned int i;
 	int ret;
 
 	if (host->drv_data != &gk6323_emmc_data &&
 	    host->drv_data != &gk6323_sd_data)
 		return 0;
 
+	if (host->drv_data == &gk6323_emmc_data && host->priv) {
+		struct gk6323_emmc *priv = host->priv;
+
+		if (priv->pads_saved) {
+			for (i = 0; i < GK6323_PAD_WORDS; i++)
+				writel(priv->saved_pads[i], priv->pads + i * 4);
+			priv->pads_saved = false;
+		}
+	}
+
 	ret = dw_mci_runtime_resume(dev);
+	if (!ret && host->drv_data == &gk6323_emmc_data) {
+		u32 rst = mci_readl(host, RST_N);
+
+		if (!(rst & BIT(0))) {
+			mci_writel(host, RST_N, rst | BIT(0));
+			usleep_range(200, 300);
+		}
+	}
 	if (!ret && host->slot && host->slot->mmc)
 		mmc_retune_needed(host->slot->mmc);
 

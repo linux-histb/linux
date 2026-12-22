@@ -1053,6 +1053,10 @@ struct gk6323_crg_pm {
 	void __iomem *base;
 	struct syscore syscore;
 	u32 saved[ARRAY_SIZE(gk6323_crg_pm_regs)];
+	u32 hpll0;
+	u32 hpll1;
+	u32 gpu_clk;
+	bool hpll_locked;
 	bool valid;
 };
 
@@ -1061,6 +1065,10 @@ static int gk6323_crg_syscore_suspend(void *data)
 	struct gk6323_crg_pm *pm = data;
 	unsigned int i;
 
+	pm->hpll0 = readl(pm->base + 0x28);
+	pm->hpll1 = readl(pm->base + 0x2c);
+	pm->hpll_locked = !!(readl(pm->base + 0x150) & MV310_HPLL_LOCK);
+	pm->gpu_clk = readl(pm->base + 0x124);
 	for (i = 0; i < ARRAY_SIZE(gk6323_crg_pm_regs); i++)
 		pm->saved[i] = readl(pm->base + gk6323_crg_pm_regs[i]);
 	pm->valid = true;
@@ -1071,14 +1079,37 @@ static void gk6323_crg_syscore_resume(void *data)
 {
 	struct gk6323_crg_pm *pm = data;
 	unsigned int i;
+	u32 status, gpu_val;
 
 	if (!pm->valid)
 		return;
 	pm->valid = false;
+	if (readl(pm->base + 0x28) != pm->hpll0 ||
+	    readl(pm->base + 0x2c) != pm->hpll1) {
+		/* Gate pixel output while reprogramming HPLL. */
+		writel(readl(pm->base + 0x10c) & ~MV310_PIXEL_GATE,
+		       pm->base + 0x10c);
+		writel(pm->hpll0, pm->base + 0x28);
+		writel(pm->hpll1, pm->base + 0x2c);
+	}
+	if (pm->hpll_locked &&
+	    readl_poll_timeout_atomic(pm->base + 0x150, status,
+				      status & MV310_HPLL_LOCK, 1, 1000))
+		pr_warn("gk6323-crg: HPLL lock timed out on resume\n");
 	for (i = 0; i < ARRAY_SIZE(gk6323_crg_pm_regs); i++) {
 		u16 reg = gk6323_crg_pm_regs[i];
 		u32 val = pm->saved[i];
 
+		/* Switch GPU selector only if changed, with gates on before final 0xd4. */
+		if (reg == 0xd4 &&
+		    (readl(pm->base + 0x124) & 7U) != (pm->gpu_clk & 7U)) {
+			writel(val | BIT(0) | BIT(8) | BIT(9), pm->base + 0xd4);
+			gpu_val = (pm->gpu_clk | BIT(9)) & ~BIT(10);
+			writel(gpu_val, pm->base + 0x124);
+			writel(gpu_val | BIT(10), pm->base + 0x124);
+			if ((readl(pm->base + 0x124) & 7U) != (pm->gpu_clk & 7U))
+				pr_warn("gk6323-crg: GPU clock selector mismatch on resume\n");
+		}
 		/* AIAO skip-divider latches on a 0 -> 1 edge of BIT(17). */
 		if (reg == 0x118 && (val & BIT(17)))
 			writel(val & ~BIT(17), pm->base + reg);

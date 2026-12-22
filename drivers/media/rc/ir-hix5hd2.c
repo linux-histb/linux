@@ -527,9 +527,20 @@ static int hix5hd2_ir_resume(struct device *dev)
 	int ret = 0;
 
 	mutex_lock(&priv->rdev->lock);
-	if (!priv->rdev->users || priv->clock_enabled)
+	if (priv->clock_enabled)
 		goto out;
 
+	/*
+	 * Always assert IR reset first to clear any NEC-mode hardware state
+	 * left behind by 8051 standby firmware across S3 resume.
+	 */
+	ret = hix5hd2_ir_power(priv, false);
+	if (ret)
+		goto out;
+	if (!priv->rdev->users)
+		goto out;
+
+	udelay(10);
 	ret = clk_prepare_enable(priv->clock);
 	if (ret)
 		goto out;

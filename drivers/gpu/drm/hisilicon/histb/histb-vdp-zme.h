@@ -7,6 +7,10 @@
 #define HISTB_VDP_CV200_ZME_SIZE 1024
 #define HISTB_VDP_CV200_GP0_COEF_SIZE 1024
 #define HISTB_VDP_CV200_GP0_VCOEF_OFFSET 512
+#define HISTB_VDP_GK6323_GP0_SLOT_SIZE 384U
+#define HISTB_VDP_GK6323_GP0_COEF_SLOTS 7U
+#define HISTB_VDP_GK6323_GP0_COEF_SIZE \
+	(HISTB_VDP_GK6323_GP0_SLOT_SIZE * HISTB_VDP_GK6323_GP0_COEF_SLOTS)
 
 /**
  * histb_vdp_cv200_build_zme - build the normal CV200 full-tap FIR DMA image
@@ -66,5 +70,20 @@ void histb_vdp_cv200_build_zme(void *buffer, u32 src_width, u32 src_height,
  * retain unchanged until device teardown; this is not a V0 coefficient image.
  */
 void histb_vdp_cv200_build_gp0_bilinear(void *buffer);
+
+/*
+ * Build GK6323 V0 ZME1/ZME2 12x10-bit coefficient image. For 4:2:0 input
+ * (ZME1 NV12/NV21/P010), VC uses 2*v_percent; for 4:2:2 input (ZME1 NV16/NV61
+ * or ZME2 4:2:2->4:2:2), VC matches VL.
+ */
+void histb_vdp_gk6323_build_zme(void *buffer, u32 src_width, u32 src_height,
+				u32 dst_width, u32 dst_height, bool is_420);
+
+/*
+ * Build GK6323 GP0 graphics ZME 7-slot DMA image (7 x 384 B: 128 B H 8x8 s16
+ * + 256 B V 16x8 s16, reversed per 8-tap row matching stock pq_mng_init_gfx_zme).
+ */
+void histb_vdp_gk6323_build_gp0_zme(void *buffer);
+unsigned int histb_vdp_gk6323_gp0_zme_slot(u32 hratio);
 
 #endif /* __HISTB_VDP_ZME_H__ */

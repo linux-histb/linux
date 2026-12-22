@@ -76,6 +76,8 @@
 #define MV310_AUDIO_FIFO		0x1018
 #define MV310_AUDIO_ACR		0x1040
 #define MV310_AUDIO_N		0x1048
+#define GK6323_AUDIO_CTS_HW	0x1050
+#define GK6323_AUDIO_CTS_MASK	GENMASK(19, 0)
 #define MV310_AUDIO_HEADER	0x183c
 #define MV310_PACK_FIFO		0x1800
 #define MV310_PACK_FIFO_ST	0x1804
@@ -552,6 +554,7 @@ static unsigned int mv310_link_clock(struct mv310_hdmi *hdmi)
 static int mv310_power_on(struct mv310_hdmi *hdmi)
 {
 	int ret, cleanup_ret;
+
 	if (hdmi->perictrl) {
 		/* Select I2S on SoCs that expose the HDMI audio mux. */
 		ret = regmap_update_bits(hdmi->perictrl, MV310_PERI_AUDIO_MUX,
@@ -1028,6 +1031,18 @@ static void gk6323_hdcp_clear_intr0_bit(struct mv310_hdmi *hdmi, u32 bit)
 	writel(bit, hdmi->mcu + GK6323_MCU_INTR0);
 }
 
+static void gk6323_hdcp_audio_mute_update_locked(struct mv310_hdmi *hdmi)
+{
+	bool mute;
+
+	if (!hdmi->gk6323 || !hdmi->powered)
+		return;
+	mute = hdmi->hdcp_requested && !hdmi->hdcp_enc;
+	mv310_update(hdmi->core, GK6323_HDCP_AMUTE_CTRL,
+		     GK6323_HDCP_AMUTE_MASK,
+		     mute ? GK6323_HDCP_AMUTE_MASK : 0);
+}
+
 static void gk6323_hdcp_stop_locked(struct mv310_hdmi *hdmi)
 {
 	if (!hdmi->hdcp_available)
@@ -1049,6 +1064,7 @@ static void gk6323_hdcp_stop_locked(struct mv310_hdmi *hdmi)
 	hdmi->hdcp_rpt_ok = false;
 	hdmi->hdcp_auth = false;
 	hdmi->hdcp_enc = false;
+	gk6323_hdcp_audio_mute_update_locked(hdmi);
 }
 
 static void gk6323_hdcp_cache_srm_unlocked(struct mv310_hdmi *hdmi)
@@ -1257,6 +1273,7 @@ static int gk6323_hdcp_poll_locked(struct mv310_hdmi *hdmi)
 	if (hdmi->hdcp_auth) {
 		if (readl(hdmi->core + GK6323_HDCP2X_ENC_STATE) & BIT(0)) {
 			hdmi->hdcp_enc = true;
+			gk6323_hdcp_audio_mute_update_locked(hdmi);
 			return 1;
 		}
 		if (hdmi->hdcp_enc)
@@ -1614,6 +1631,9 @@ static int mv310_audio_program(void *data, const struct hdmi_codec_params *param
 	 * MV310 uses I2S stereo layout 0, SD0. Automatic CTS tracks AIAO.
 	 */
 	if (hdmi->gk6323) {
+		u32 prev_cts = 0, cts;
+		unsigned int i;
+
 		writel(0xf00, hdmi->core + MV310_AUDIO_FIFO);
 		writel(gk6323_audio_n(params->sample_rate, hdmi->tmds_khz),
 		       hdmi->core + MV310_AUDIO_N);
@@ -1624,8 +1644,22 @@ static int mv310_audio_program(void *data, const struct hdmi_codec_params *param
 		udelay(5);
 		mv310_update(hdmi->core, MV310_PWD_RESET,
 			     BIT(6) | BIT(7) | BIT(8), 0);
-		mv310_update(hdmi->core, GK6323_HDCP_AMUTE_CTRL,
-			     GK6323_HDCP_AMUTE_MASK, 0);
+		/*
+		 * Match stock hal_hdmi_ctrl_audio_mute_set: hold aud_mute_en
+		 * while HW ACR CTS (0x1050[19:0]) stabilizes (up to 20 x 1 ms),
+		 * then apply HDCP audio mute policy before unmuting.
+		 */
+		writel(0xe4000 | BIT(8) | BIT(1) | BIT(0),
+		       hdmi->core + MV310_AUDIO_CTRL);
+		for (i = 0; i < 20; i++) {
+			usleep_range(1000, 1200);
+			cts = readl(hdmi->core + GK6323_AUDIO_CTS_HW) &
+			      GK6323_AUDIO_CTS_MASK;
+			if (cts && prev_cts && abs_diff(cts, prev_cts) <= 30)
+				break;
+			prev_cts = cts;
+		}
+		gk6323_hdcp_audio_mute_update_locked(hdmi);
 		writel(0xe4000 | BIT(8) | BIT(0),
 		       hdmi->core + MV310_AUDIO_CTRL);
 		return 0;
@@ -1922,14 +1956,16 @@ static void mv310_enable(struct drm_bridge *bridge,
 		writel(MV310_AVMUTE_CLR, hdmi->core + MV310_AVMUTE);
 		writel(MV310_CP_EN, hdmi->core + MV310_CP_CFG);
 	}
-	ret = histb_audio_enable(&hdmi->audio, connector);
-	if (ret)
-		dev_err(hdmi->dev, "HDMI PCM restore failed: %d\n", ret);
 	if (hdmi->hdcp_available && hdmi->hdcp_connector) {
 		hdmi->hdcp_requested = connector->state->content_protection !=
 			DRM_MODE_CONTENT_PROTECTION_UNDESIRED;
-		mv310_hdcp_queue_locked(hdmi, 0);
+		gk6323_hdcp_audio_mute_update_locked(hdmi);
 	}
+	ret = histb_audio_enable(&hdmi->audio, connector);
+	if (ret)
+		dev_err(hdmi->dev, "HDMI PCM restore failed: %d\n", ret);
+	if (hdmi->hdcp_available && hdmi->hdcp_connector)
+		mv310_hdcp_queue_locked(hdmi, 0);
 out:
 	mutex_unlock(&hdmi->lock);
 }

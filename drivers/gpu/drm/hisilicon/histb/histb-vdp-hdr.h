@@ -9,15 +9,24 @@ struct drm_crtc_state;
 
 #define HISTB_VDP_GK6323_LUT_SIZE	64U
 /*
- * 288 B VHDR scoef (176 B degamma + 112 B gamma) + pad +
- * 112 B GHDR gamma (0x140) + pad + 64 B GHDR TMAP (0x1c0).
+ * 288 B VHDR scoef (0x000: 176 B degamma + 112 B gamma) + pad +
+ * 112 B GHDR gamma (0x140) + pad + 64 B GHDR TMAP (0x1c0) +
+ * 192 B VHDR dcoef (0x200: 128 B TMAP + 64 B SMAP).
  */
-#define HISTB_VDP_GK6323_HDR_COEF_SIZE	512U
+#define HISTB_VDP_GK6323_HDR_COEF_SIZE	768U
 
 enum histb_vdp_hdr_eotf {
 	HISTB_VDP_HDR_NONE = 0,
 	HISTB_VDP_HDR_PQ,
 	HISTB_VDP_HDR_HLG,
+};
+
+enum histb_vdp_vhdr_mode {
+	HISTB_VDP_VHDR_OFF = 0,
+	HISTB_VDP_VHDR_HDR10_TO_SDR,
+	HISTB_VDP_VHDR_HLG_TO_SDR,
+	HISTB_VDP_VHDR_HLG_TO_PQ,
+	HISTB_VDP_VHDR_PQ_TO_HLG,
 };
 
 /*
@@ -49,19 +58,19 @@ void histb_vdp_cv200_p010_to_nv15(u8 *dst, u32 dst_pitch,
 void histb_vdp_cv200_hdr_bt2020_csc(void __iomem *base);
 
 /*
- * Program GK6323 VHDR (0xb100..0xb538) and GHDR (0xd000..0xd424) hardware
- * gamut matrices and 64-entry piecewise LUTs from standard DRM CRTC color
- * management state (DEGAMMA_LUT, CTM, GAMMA_LUT) and/or SDR-to-HDR graphics
- * conversion (fixed sRGB EOTF, BT.709->BT.2020 gamut, TMAP, PQ/HLG gamma,
- * and dither) when SDR graphics coexist with HDR video output.
- * Returns true when VHDR is active so the caller can set V0/V1 vhdr_en bits
- * in 0xb000 alongside video layer latches.
+ * Program GK6323 VHDR (0xb100..0xb748) and GHDR (0xd000..0xd424) hardware
+ * pipelines from DRM CRTC color management (DEGAMMA_LUT, CTM, GAMMA_LUT),
+ * V0 HDR10/HLG tone-mapping/conversion (vhdr_mode, via 0x0e4c dcoef + 0x0e54
+ * scoef), and/or SDR-to-HDR graphics conversion (gfx_sdr_to_hdr).
+ * Returns the bitmask of video layers (BIT(0)=V0, BIT(1)=V1) routed through
+ * VHDR so the caller can program 0xb000[7:6] alongside video layer latches.
  */
-bool histb_vdp_gk6323_color_setup(void __iomem *base, void *coef_cpu,
-				  dma_addr_t coef_dma,
-				  const struct drm_crtc_state *crtc_state,
-				  u8 video_visible, bool cvbs,
-				  enum histb_vdp_hdr_eotf hdr_eotf,
-				  bool gfx_sdr_to_hdr);
+u8 histb_vdp_gk6323_color_setup(void __iomem *base, void *coef_cpu,
+				dma_addr_t coef_dma,
+				const struct drm_crtc_state *crtc_state,
+				u8 video_visible, bool cvbs,
+				enum histb_vdp_hdr_eotf hdr_eotf,
+				enum histb_vdp_vhdr_mode vhdr_mode,
+				bool gfx_sdr_to_hdr);
 
 #endif

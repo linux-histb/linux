@@ -204,6 +204,11 @@
 	status = "okay";
 };
 
+&pmoc_rtc {
+	goke,cec-wake-default;
+	status = "okay";
+};
+
 &gpu {
 	status = "okay";
 };

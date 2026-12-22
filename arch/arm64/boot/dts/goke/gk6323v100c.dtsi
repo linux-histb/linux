@@ -480,6 +480,12 @@
 			status = "disabled";
 		};
 
+		pmoc_rtc: rtc@f8407000 {
+			compatible = "goke,gk6323v100c-pmoc-rtc";
+			reg = <0 0xf8407000 0 0x1000>;
+			status = "disabled";
+		};
+
 		gksp804: timer@f8a29000 {
 			compatible = "goke,gk6323v100c-timer";
 			reg = <0 0xf8a29000 0 0x20>,

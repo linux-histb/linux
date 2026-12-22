@@ -2149,6 +2149,19 @@ config RTC_DRV_S32G
 	  This RTC module can be used as a wakeup source.
 	  Please note that it is not battery-powered.
 
+config RTC_DRV_GK6323_PMOC
+	tristate "Goke GK6323V100C PMOC 8051 virtual RTC wakealarm"
+	depends on ARCH_GOKE || ARCH_HISI || COMPILE_TEST
+	depends on HAS_IOMEM
+	help
+	  Say yes to enable the virtual RTC wakealarm and standby wakeup
+	  mailbox driver for Goke GK6323V100C SoCs. The GK6323V100C has no
+	  battery-backed RTC; timed S3 wakeups are programmed into the 8051
+	  PMOC SRAM mailbox for Always-On SP804 Timer0 countdown.
+
+	  This driver can also be built as a module. If so, the module
+	  will be called "rtc-gk6323-pmoc".
+
 comment "HID Sensor RTC drivers"
 
 config RTC_DRV_HID_SENSOR_TIME

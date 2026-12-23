@@ -1132,20 +1132,23 @@ static int histb_jpgd_probe(struct platform_device *pdev)
 	vfd->vfl_dir = VFL_DIR_M2M;
 	vfd->device_caps = V4L2_CAP_VIDEO_M2M | V4L2_CAP_STREAMING;
 	video_set_drvdata(vfd, jpgd);
-	ret = video_register_device(vfd, VFL_TYPE_VIDEO, -1);
-	if (ret)
-		goto err_m2m;
 	platform_set_drvdata(pdev, jpgd);
 	pm_runtime_set_active(&pdev->dev);
 	pm_runtime_set_autosuspend_delay(&pdev->dev, 1000);
 	pm_runtime_use_autosuspend(&pdev->dev);
 	pm_runtime_get_noresume(&pdev->dev);
 	pm_runtime_enable(&pdev->dev);
+	ret = video_register_device(vfd, VFL_TYPE_VIDEO, -1);
+	if (ret)
+		goto err_pm;
 	pm_runtime_mark_last_busy(&pdev->dev);
 	pm_runtime_put_autosuspend(&pdev->dev);
 	return 0;
 
-err_m2m:
+err_pm:
+	pm_runtime_dont_use_autosuspend(&pdev->dev);
+	pm_runtime_disable(&pdev->dev);
+	pm_runtime_put_noidle(&pdev->dev);
 	v4l2_m2m_release(jpgd->m2m_dev);
 err_v4l2:
 	v4l2_device_unregister(&jpgd->v4l2_dev);
@@ -1171,6 +1174,8 @@ static void histb_jpgd_remove(struct platform_device *pdev)
 	struct histb_jpgd_ctx *ctx;
 
 	mutex_lock(&jpgd->dev_mutex);
+	pm_runtime_dont_use_autosuspend(&pdev->dev);
+	pm_runtime_disable(&pdev->dev);
 	mutex_lock(&jpgd->launch_lock);
 	jpgd->removing = true;
 	ctx = jpgd->active;
@@ -1187,8 +1192,6 @@ static void histb_jpgd_remove(struct platform_device *pdev)
 	v4l2_device_disconnect(&jpgd->v4l2_dev);
 	video_unregister_device(&jpgd->vfd);
 	v4l2_device_unregister(&jpgd->v4l2_dev);
-	pm_runtime_dont_use_autosuspend(&pdev->dev);
-	pm_runtime_disable(&pdev->dev);
 	if (!pm_runtime_status_suspended(&pdev->dev))
 		histb_jpgd_runtime_suspend(&pdev->dev);
 	devm_free_irq(&pdev->dev, jpgd->irq, jpgd);

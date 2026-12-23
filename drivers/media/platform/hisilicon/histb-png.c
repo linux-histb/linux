@@ -136,7 +136,6 @@ struct histb_png_dev {
 	atomic_t status;
 	bool removing;
 	bool clock_enabled;
-	bool cv200;
 	bool depth_transform;
 	bool trns_red_low;
 	void *segment;
@@ -167,7 +166,8 @@ static bool png_chunk_letter(u8 c)
 	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
 }
 
-static int png_parse(const u8 *data, size_t size, struct histb_png_image *im, bool cv200)
+static int png_parse(const u8 *data, size_t size, struct histb_png_image *im,
+		     bool depth_transform)
 {
 	static const u8 signature[8] = { 137, 'P', 'N', 'G', 13, 10, 26, 10 };
 	size_t pos = 8;
@@ -311,7 +311,7 @@ static int png_parse(const u8 *data, size_t size, struct histb_png_image *im, bo
 	}
 	if (!iend)
 		return -EINVAL;
-	if ((!cv200 && im->depth != 8) || im->color == 3 || im->interlace)
+	if ((!depth_transform && im->depth != 8) || im->color == 3 || im->interlace)
 		return -EOPNOTSUPP;
 	return 0;
 }
@@ -985,8 +985,8 @@ static int histb_png_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	/* Queue DMA allocations can outlive unbind while video fds remain open. */
 	png->dev = get_device(dev);
-	png->cv200 = of_device_is_compatible(dev->of_node, "hisilicon,hi3798cv200-png");
-	png->depth_transform = png->cv200 ||
+	png->depth_transform =
+		of_device_is_compatible(dev->of_node, "hisilicon,hi3798cv200-png") ||
 		of_device_is_compatible(dev->of_node, "goke,gk6323v100c-png");
 	png->trns_red_low = png->depth_transform;
 	png->card = of_device_get_match_data(dev);
@@ -1064,18 +1064,21 @@ static int histb_png_probe(struct platform_device *pdev)
 	png->video.release = video_device_release_empty;
 	png->video.device_caps = V4L2_CAP_VIDEO_M2M | V4L2_CAP_STREAMING;
 	video_set_drvdata(&png->video, png);
-	/* Video core holds v4l2 while registered or file handles remain open. */
-	ret = video_register_device(&png->video, VFL_TYPE_VIDEO, -1);
-	if (ret) {
-		v4l2_m2m_release(png->m2m);
-		goto unregister_v4l2;
-	}
 	platform_set_drvdata(pdev, png);
 	pm_runtime_set_active(dev);
 	pm_runtime_set_autosuspend_delay(dev, 1000);
 	pm_runtime_use_autosuspend(dev);
 	pm_runtime_get_noresume(dev);
 	pm_runtime_enable(dev);
+	/* Video core holds v4l2 while registered or file handles remain open. */
+	ret = video_register_device(&png->video, VFL_TYPE_VIDEO, -1);
+	if (ret) {
+		pm_runtime_dont_use_autosuspend(dev);
+		pm_runtime_disable(dev);
+		pm_runtime_put_noidle(dev);
+		v4l2_m2m_release(png->m2m);
+		goto unregister_v4l2;
+	}
 	pm_runtime_mark_last_busy(dev);
 	pm_runtime_put_autosuspend(dev);
 	dev_info(dev, "PNG hardware decoder registered as /dev/video%d\n",

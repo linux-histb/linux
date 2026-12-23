@@ -2262,7 +2262,7 @@ static void histb_vpss_build_node(struct histb_vpss *vpss,
  *
  * Uses the GK6323-specific VPSS register layout kept separate from CV200/MV310.
  */
-/* GK6323 neutral DB/DM (0x2100..0x21dc) and SNR (0x2300..0x235c) defaults. */
+/* GK6323 neutral DB/DM (0x2100..0x21dc) and SNR (0x2300..0x23dc) defaults. */
 static const struct {
 	u16 reg;
 	u32 val;

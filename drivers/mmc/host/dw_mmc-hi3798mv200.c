@@ -9,6 +9,7 @@
 #include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/mfd/syscon.h>
+#include <linux/mmc/card.h>
 #include <linux/mmc/host.h>
 #include <linux/module.h>
 #include <linux/of_address.h>
@@ -719,10 +720,50 @@ static void dw_mci_hi3798mv200_remove(struct platform_device *pdev)
 	dw_mci_pltfm_remove(pdev);
 }
 
+static void gk6323_emmc_shutdown(struct platform_device *pdev)
+{
+	struct dw_mci *host = platform_get_drvdata(pdev);
+	struct dw_mci_slot *slot;
+	struct mmc_host *mmc;
+	struct mmc_card *card;
+	u32 mask, reset;
+
+	if (!host || host->drv_data != &gk6323_emmc_data ||
+	    system_state != SYSTEM_RESTART || !host->slot)
+		return;
+
+	slot = host->slot;
+	mmc = slot->mmc;
+	card = mmc->card;
+	if (!card || card->type != MMC_TYPE_MMC ||
+	    card->ext_csd.rst_n_function != 1 ||
+	    mmc->ios.power_mode != MMC_POWER_OFF || mmc->ios.clock ||
+	    mmc->ongoing_mrq || host->mrq || slot->mrq)
+		return;
+
+	mask = SDMMC_RST_HWACTIVE << slot->id;
+	if ((mci_readl(host, PWREN) & mask) ||
+	    (mci_readl(host, CLKENA) & mask) ||
+	    (mci_readl(host, STATUS) & (SDMMC_STATUS_BUSY | SDMMC_STATUS_DMA_REQ)) ||
+	    (mci_readl(host, CMD) & SDMMC_CMD_START))
+		return;
+
+	/*
+	 * Hold hardware RST_N asserted across warm WDT0 reset so an eMMC card
+	 * left in EXT_CSD_POWER_OFF_LONG wakes cleanly for BootROM CMD0/CMD1.
+	 */
+	reset = mci_readl(host, RST_N);
+	if (reset & mask) {
+		mci_writel(host, RST_N, reset & ~mask);
+		udelay(10);
+	}
+}
+
 MODULE_DEVICE_TABLE(of, dw_mci_hi3798mv200_match);
 static struct platform_driver dw_mci_hi3798mv200_driver = {
 	.probe = dw_mci_hi3798mv200_probe,
 	.remove = dw_mci_hi3798mv200_remove,
+	.shutdown = gk6323_emmc_shutdown,
 	.driver = {
 		.name = "dwmmc_hi3798mv200",
 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,

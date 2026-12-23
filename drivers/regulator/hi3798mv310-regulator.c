@@ -6,6 +6,7 @@
 #include <linux/cpufreq.h>
 #include <linux/delay.h>
 #include <linux/device/bus.h>
+#include <linux/energy_model.h>
 #include <linux/hi3798cv200-thermal.h>
 #include <linux/io.h>
 #include <linux/math64.h>
@@ -517,6 +518,7 @@ static int gk6323_bus_notify(struct notifier_block *nb,
 		mutex_lock(&gk6323_supply_lock);
 		s->gpu_dev = dev;
 		if (!gk6323_set_gpu_opps_voltage(dev, s)) {
+			em_dev_update_chip_binning(dev);
 			gk6323_apply_gpu_vote(s);
 			dev_info(s->dev, "GPU OPP voltages calibrated (HPM=%u)\n",
 				 s->corner_hpm);
@@ -667,7 +669,8 @@ static int mv310_supply_probe(struct platform_device *pdev)
 
 	/* Keep the firmware voltage until both consumers have supplied a vote. */
 	s->vote[MV310_CPU] = s->gk6323 ? boot_uv : MV310_MAX_UV;
-	s->vote[MV310_GPU] = s->gk6323 ? gk6323_gpu_floor_uv(s) : s->vote[MV310_CPU];
+	s->vote[MV310_GPU] = s->gk6323 ? max(boot_uv, gk6323_gpu_floor_uv(s)) :
+					 s->vote[MV310_CPU];
 	ret = s->gk6323 ? mv310_apply_cpu_vote(s) : mv310_write_uv(s, MV310_MAX_UV);
 	if (ret)
 		return ret;

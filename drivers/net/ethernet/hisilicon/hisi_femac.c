@@ -1480,6 +1480,9 @@ static int hisi_femac_drv_probe(struct platform_device *pdev)
 		goto out_disconnect_phy;
 	}
 
+	if (priv->soc && priv->soc->gk6323)
+		phy_suspend(phy);
+
 	ret = register_netdev(ndev);
 	if (ret) {
 		dev_err(dev, "register_netdev failed!\n");

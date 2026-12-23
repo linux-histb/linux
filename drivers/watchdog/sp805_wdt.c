@@ -89,7 +89,12 @@ MODULE_PARM_DESC(nowayout,
 static bool wdt_is_running(struct watchdog_device *wdd)
 {
 	struct sp805_wdt *wdt = watchdog_get_drvdata(wdd);
-	u32 wdtcontrol = readl_relaxed(wdt->base + WDTCONTROL);
+	u32 wdtcontrol;
+
+	if (clk_enable(wdt->clk))
+		return false;
+	wdtcontrol = readl_relaxed(wdt->base + WDTCONTROL);
+	clk_disable(wdt->clk);
 
 	return (wdtcontrol & ENABLE_MASK) == ENABLE_MASK;
 }
@@ -126,8 +131,11 @@ static int wdt_setload(struct watchdog_device *wdd, unsigned int timeout)
 static unsigned int wdt_timeleft(struct watchdog_device *wdd)
 {
 	struct sp805_wdt *wdt = watchdog_get_drvdata(wdd);
+	bool gated = !watchdog_active(wdd);
 	u64 load;
 
+	if (gated && clk_enable(wdt->clk))
+		return 0;
 	spin_lock(&wdt->lock);
 	load = readl_relaxed(wdt->base + WDTVALUE);
 
@@ -135,6 +143,8 @@ static unsigned int wdt_timeleft(struct watchdog_device *wdd)
 	if (!(readl_relaxed(wdt->base + WDTRIS) & INT_MASK))
 		load += (u64)wdt->load_val + 1;
 	spin_unlock(&wdt->lock);
+	if (gated)
+		clk_disable(wdt->clk);
 
 	return div_u64(load, wdt->rate);
 }

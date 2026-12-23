@@ -1985,6 +1985,14 @@ static void mv310_disable(struct drm_bridge *bridge,
 			writel(MV310_CP_EN, hdmi->core + MV310_CP_CFG);
 			usleep_range(50000, 60000);
 		}
+		if (hdmi->gk6323 && hdmi->scdc_active) {
+			u8 zero = 0;
+
+			mv310_ddc_transfer(hdmi, 0x54, SCDC_TMDS_CONFIG, 0,
+					   &zero, 1, true);
+			writel(0, hdmi->core + MV310_ENCODER);
+			hdmi->scdc_active = false;
+		}
 		mv310_phy_off(hdmi);
 		mv310_packets_off(hdmi);
 	}

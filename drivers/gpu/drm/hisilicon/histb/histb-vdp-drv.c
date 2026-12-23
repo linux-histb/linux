@@ -3539,6 +3539,18 @@ static void histb_vdp_crtc_atomic_enable(struct drm_crtc *crtc,
 	vdp->display_width = crtc_state->adjusted_mode.hdisplay;
 	vdp->display_height = crtc_state->adjusted_mode.vdisplay;
 	memset(vdp->video_enabled, 0, sizeof(vdp->video_enabled));
+	if (vdp->soc->mv310 && !tv) {
+		/*
+		 * Program HPLL before enabling VDP clocks, DHD0 scanout and
+		 * underflow IRQ so the bridge pre_enable sees a locked clock.
+		 */
+		ret = clk_set_rate(vdp->clks[1].clk,
+				   crtc_state->adjusted_mode.clock * 1000UL);
+		if (ret) {
+			drm_err(&vdp->drm, "cannot set HD pixel clock: %d\n", ret);
+			return;
+		}
+	}
 	ret = histb_vdp_resources_enable(vdp);
 	if (ret) {
 		drm_err(&vdp->drm, "failed to enable VDP resources: %pe\n",

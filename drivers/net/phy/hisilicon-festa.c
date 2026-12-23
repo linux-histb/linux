@@ -57,7 +57,7 @@ static int festa_load_patch(struct phy_device *phydev, const u16 *patch,
 		cond_resched();
 	}
 	/* Leave power-down even on an upload error, without hiding that error. */
-	restore = __phy_write(phydev, MII_BMCR, bmcr & ~BMCR_PDOWN);
+	restore = __phy_write(phydev, MII_BMCR, bmcr & ~(BMCR_PDOWN | BMCR_ISOLATE));
 	if (!ret)
 		ret = restore;
 unlock:
@@ -86,6 +86,22 @@ static int festa_s28v112_config_init(struct phy_device *phydev)
 	return ret;
 }
 
+static int festa_s28v112_read_status(struct phy_device *phydev)
+{
+	int bmcr;
+
+	bmcr = phy_read(phydev, MII_BMCR);
+	if (bmcr < 0)
+		return bmcr;
+	if (bmcr & BMCR_ISOLATE) {
+		phydev_warn(phydev, "FESTA PHY isolated (BMCR=%#x), recovering\n",
+			    bmcr);
+		phy_write(phydev, MII_BMCR, bmcr & ~(BMCR_ISOLATE | BMCR_PDOWN));
+		genphy_restart_aneg(phydev);
+	}
+	return genphy_read_status(phydev);
+}
+
 static struct phy_driver festa_drivers[] = {
 	{
 		PHY_ID_MATCH_MODEL(FESTA_V330_ID),
@@ -101,6 +117,7 @@ static struct phy_driver festa_drivers[] = {
 		.name = "HiSilicon FESTA S28V112",
 		.flags = PHY_IS_INTERNAL,
 		.config_init = festa_s28v112_config_init,
+		.read_status = festa_s28v112_read_status,
 		.suspend = genphy_suspend,
 		.resume = genphy_resume,
 		.read_mmd = genphy_read_mmd_unsupported,

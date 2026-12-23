@@ -688,6 +688,19 @@ static int mv310_pixel_set(struct clk_hw *hw, unsigned long rate,
 	oldtmds = readl(pixel->base + 0x110);
 	oldgate = oldssc & MV310_PIXEL_GATE;
 	old_locked = !!(readl(pixel->base + 0x150) & MV310_HPLL_LOCK);
+	if (old_locked &&
+	    (old0 & mask0) == (plan.ctrl0 & mask0) &&
+	    (old1 & mask1) == (plan.ctrl1 & mask1) &&
+	    (oldvo & MV310_VO_ROUTE) == (plan.vo & MV310_VO_ROUTE) &&
+	    (oldvdp & vdp_route) == (plan.vdp & vdp_route)) {
+		if ((oldssc & MV310_SSC_ROUTE) != (plan.ssc & MV310_SSC_ROUTE))
+			mv310_pixel_update(pixel, 0x10c, MV310_SSC_ROUTE, plan.ssc);
+		if ((oldtmds & MV310_TMDS_DIV) != (plan.tmds & MV310_TMDS_DIV))
+			mv310_pixel_update(pixel, 0x110, MV310_TMDS_DIV, plan.tmds);
+		spin_unlock_irqrestore(&hisi_clk_lock, flags);
+		mutex_unlock(&pixel->lock);
+		return 0;
+	}
 	mv310_pixel_update(pixel, 0x10c, MV310_PIXEL_GATE, 0);
 	mv310_pixel_update(pixel, 0x28, mask0, plan.ctrl0);
 	mv310_pixel_update(pixel, 0x2c, mask1, plan.ctrl1);

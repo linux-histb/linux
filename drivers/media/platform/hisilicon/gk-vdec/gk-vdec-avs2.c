@@ -1073,7 +1073,7 @@ static int gk_avs2_ensure_slot_buf(struct gk_vdec_ctx *ctx,
 	u32 padded_h = ALIGN(height, 64U);
 	u32 head_stride = hfbc ? gk_vdec_hfbc_head_stride(width) : 0U;
 	u32 head_y_size = hfbc ? gk_vdec_hfbc_head_y_size(width, height) : 0U;
-	u32 y_bytes = pitch * (linear ? height : padded_h) + head_y_size;
+	u32 y_bytes = pitch * (linear ? ALIGN(height, 2U) : padded_h) + head_y_size;
 	u32 stride_2b = ten_bit ? (pitch >> 2) : 0U;
 	u32 offset_2b = ten_bit ? (y_bytes * 3U / 2U) : 0U;
 	u32 y_bytes_2b = ten_bit ? ((pitch * padded_h) >> 2) : 0U;

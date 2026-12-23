@@ -520,7 +520,8 @@ int gk_vdec_h264_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 	}
 
 	seq_prog = !!(sps->flags & V4L2_H264_SPS_FLAG_FRAME_MBS_ONLY);
-	hfbc_en = gk_vdec_want_hfbc(ctx, width, height, seq_prog);
+	hfbc_en = gk_vdec_want_hfbc(ctx, width, height,
+				    seq_prog && sps->chroma_format_idc != 0);
 	linear_en = gk_vdec_want_linear(ctx, width, height, false, seq_prog,
 					hfbc_en);
 	if (repair_ref) {

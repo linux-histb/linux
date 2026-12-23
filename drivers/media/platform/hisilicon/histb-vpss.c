@@ -547,7 +547,8 @@ struct histb_vpss_nr {
 
 /* Stream-local GK6323 STT-driven dynamic PQ feedback state. */
 struct histb_vpss_gk6323_pq_state {
-	bool valid;
+	bool mcnr_valid;
+	bool db_valid;
 	u8 noise_level;
 	u8 db_blockiness;
 	u16 db_edges;
@@ -2593,7 +2594,7 @@ static void histb_vpss_gk6323_configure_lchdr(struct histb_vpss *vpss,
 			      lower_32_bits(vpss->node_dma +
 					    GK6323_VPSS_HDR_PARAM_BASE));
 	histb_vpss_node_write(vpss, GK6323_VPSS_HDR_PARAM_BASE,
-			      full_range ? 0x7fu : 0x5fu);
+			      full_range ? 0x3fu : 0x1fu);
 	for (i = 0; i < ARRAY_SIZE(cfg->regs); i++)
 		histb_vpss_node_write(vpss,
 				      GK6323_VPSS_HDR_PARAM_BASE + (i + 1) * 4,
@@ -2623,49 +2624,56 @@ static void histb_vpss_gk6323_configure_lchdr(struct histb_vpss *vpss,
 static void
 histb_vpss_gk6323_pq_update_from_stt(struct histb_vpss *vpss,
 				     struct histb_vpss_gk6323_pq_state *pq,
-				     u32 width)
+				     u32 width, bool update_mcnr,
+				     bool update_db)
 {
-	const __le32 *mcnr;
-	u32 c[7], db_word;
-	u64 num, denom;
-	u8 nl, blk;
-	unsigned int i;
-
-	if (!pq || !vpss->stt_cpu)
+	if (!pq || !vpss->stt_cpu || (!update_mcnr && !update_db))
 		return;
 
 	dma_rmb();
-	mcnr = vpss->stt_cpu + GK6323_VPSS_STT_MCNR_BASE;
-	for (i = 0; i < ARRAY_SIZE(c); i++)
-		c[i] = le32_to_cpu(mcnr[i]);
+	if (update_mcnr) {
+		const __le32 *mcnr = vpss->stt_cpu + GK6323_VPSS_STT_MCNR_BASE;
+		u32 c[7];
+		u64 num, denom;
+		u8 nl;
+		unsigned int i;
 
-	num = (u64)c[4] + 2ULL * c[5] + 3ULL * c[6];
-	if (width > 720)
-		denom = (u64)c[0] + 2ULL * c[1] + 3ULL * c[2];
-	else
-		denom = 3ULL * ((u64)c[1] + c[2]);
+		for (i = 0; i < ARRAY_SIZE(c); i++)
+			c[i] = le32_to_cpu(mcnr[i]);
 
-	if (denom)
-		nl = clamp_t(u64, div64_u64(num * 31ULL, denom), 0, 31);
-	else
-		nl = 8;
-
-	if (pq->valid)
-		pq->noise_level = (pq->noise_level * 3 + nl) / 4;
-	else
-		pq->noise_level = nl;
-
-	db_word = le32_to_cpu(*(const __le32 *)(vpss->stt_cpu +
-						GK6323_VPSS_STT_DB_CNT_OFF));
-	blk = db_word & 0x7fU;
-	if (blk <= 63) {
-		if (pq->valid)
-			pq->db_blockiness = (pq->db_blockiness * 3 + blk) / 4;
+		num = (u64)c[4] + 2ULL * c[5] + 3ULL * c[6];
+		if (width >= 1920)
+			denom = (u64)c[0] + 2ULL * c[1] + 3ULL * c[2];
 		else
-			pq->db_blockiness = blk;
+			denom = 3ULL * ((u64)c[1] + c[2]);
+
+		if (denom)
+			nl = clamp_t(u64, div64_u64(num * 31ULL, denom), 0, 31);
+		else
+			nl = 8;
+
+		if (pq->mcnr_valid)
+			pq->noise_level = (pq->noise_level * 3 + nl) / 4;
+		else
+			pq->noise_level = nl;
+		pq->mcnr_valid = true;
 	}
-	pq->db_edges = (db_word >> 16) & 0x0fffU;
-	pq->valid = true;
+
+	if (update_db) {
+		u32 db_word = le32_to_cpu(*(const __le32 *)(vpss->stt_cpu +
+					  GK6323_VPSS_STT_DB_CNT_OFF));
+		u8 blk = db_word & 0x7fU;
+
+		if (blk <= 63) {
+			if (pq->db_valid)
+				pq->db_blockiness =
+					(pq->db_blockiness * 3 + blk) / 4;
+			else
+				pq->db_blockiness = blk;
+		}
+		pq->db_edges = (db_word >> 16) & 0x0fffU;
+		pq->db_valid = true;
+	}
 }
 
 /*
@@ -2680,15 +2688,20 @@ histb_vpss_gk6323_pq_apply_snr_db_dm(struct histb_vpss *vpss,
 	u32 val, snr_edge, snr_str, db_str, db_lvl, dm_str, dm_mode;
 	bool db_on;
 
-	if (!pq || !pq->valid)
+	if (!pq || (!pq->mcnr_valid && !pq->db_valid))
 		return;
 
-	snr_edge = clamp_t(u32, pq->noise_level, 8, 32);
-	snr_str = clamp_t(u32, pq->noise_level * 2, 0, 63);
-	val = histb_vpss_node_read(vpss, 0x2354);
-	histb_vpss_node_write(vpss, 0x2354, (val & ~0x3fu) | snr_edge);
-	val = histb_vpss_node_read(vpss, 0x2350);
-	histb_vpss_node_write(vpss, 0x2350, (val & ~0xffu) | snr_str);
+	if (pq->mcnr_valid) {
+		snr_edge = clamp_t(u32, pq->noise_level, 8, 32);
+		snr_str = clamp_t(u32, pq->noise_level * 2, 0, 63);
+		val = histb_vpss_node_read(vpss, 0x2354);
+		histb_vpss_node_write(vpss, 0x2354, (val & ~0x3fu) | snr_edge);
+		val = histb_vpss_node_read(vpss, 0x2350);
+		histb_vpss_node_write(vpss, 0x2350, (val & ~0xffu) | snr_str);
+	}
+
+	if (!pq->db_valid)
+		return;
 
 	db_on = pq->db_blockiness > 3 || pq->db_edges > 32;
 	val = histb_vpss_node_read(vpss, 0x2100);
@@ -2733,7 +2746,7 @@ histb_vpss_gk6323_pq_apply_tnr(struct histb_vpss *vpss,
 	u32 nl, shift1, shift2, th, gain, tf_max, tf_word, gth, val;
 	unsigned int i;
 
-	if (!pq || !pq->valid)
+	if (!pq || !pq->mcnr_valid)
 		return;
 
 	nl = pq->noise_level;
@@ -2787,7 +2800,10 @@ histb_vpss_gk6323_pq_apply_tnr(struct histb_vpss *vpss,
 
 			w |= a << (k * 5);
 		}
-		histb_vpss_node_write(vpss, 0x3940 + i * 4, w);
+		val = histb_vpss_node_read(vpss, 0x3940 + i * 4);
+		histb_vpss_node_write(vpss, 0x3940 + i * 4,
+				      (val & ~GENMASK(19, 0)) |
+				      (w & GENMASK(19, 0)));
 	}
 }
 
@@ -3154,9 +3170,8 @@ static void histb_vpss_gk6323_build_node(struct histb_vpss *vpss,
 	u32 c_stride = packed_in ? frame->input_stride :
 		(frame->input_c_stride ?: frame->input_stride);
 	u8 in_order = frame->input_packed_order;
-	u8 out_order = frame->output_packed_order;
 	bool in_vu = packed_in ? false : frame->input_nv21;
-	bool out_vu = packed_out ? (out_order == 1) : frame->output_nv21;
+	bool out_vu = frame->output_nv21;
 
 	memset(vpss->node, 0, HISTB_VPSS_NODE_SIZE);
 
@@ -3336,13 +3351,10 @@ static void histb_vpss_gk6323_build_node(struct histb_vpss *vpss,
 				      frame->input_low_stride);
 	}
 
-	/* WCHN_OUT0 (0x5800): linear 4:2:0/4:2:2, packed 4:2:2, or CTS10 10-bit. */
+	/* WCHN_OUT0 (0x5800): semi-planar linear 4:2:0/4:2:2 or CTS10 10-bit. */
 	wch_ctrl = GK6323_VPSS_WCH_EN |
 		   FIELD_PREP(GK6323_VPSS_CH_FORMAT,
 			      out_422 ? HISTB_VPSS_SP422 : HISTB_VPSS_SP420);
-	if (packed_out)
-		wch_ctrl |= FIELD_PREP(GK6323_VPSS_WCH_TYPE,
-				       GK6323_VPSS_DATA_TYPE_PACKAGE);
 	if (frame->output_ten_bit) {
 		wch_ctrl |= FIELD_PREP(GK6323_VPSS_WCH_BITW, 1);
 		if (cts10)
@@ -4379,15 +4391,15 @@ static int histb_vpss_gk6323_process(struct histb_vpss *vpss,
 			  rotate || nr || use_snr || iw > 1920 ||
 			  frame->input_packed_order > 2))
 		return -EINVAL;
-	if (packed_out && (frame->output_ten_bit || frame->output_packed_ten_bit ||
-			   rotate || nr || use_snr || ow > 1920 ||
-			   frame->output_packed_order > 2))
-		return -EINVAL;
+	/* 802 cbb_wfrm_pixel_fmt_map: WCHN_OUT0 supports SP_LINEAR only. */
+	if (packed_out)
+		return -EOPNOTSUPP;
 	if (frame->input_hfbc && (!tile || packed_in || in_sp422 ||
 				  rotate || nr || use_snr))
 		return -EINVAL;
 	if (frame->output_ten_bit) {
 		if (!frame->input_ten_bit || packed_out || out_sp422 ||
+		    frame->lchdr_mode != HISTB_VPSS_LCHDR_OFF ||
 		    rotate || nr || use_snr)
 			return -EOPNOTSUPP;
 		if (crop) {
@@ -4611,7 +4623,8 @@ static int histb_vpss_gk6323_process(struct histb_vpss *vpss,
 					       pq_state, iw, ih);
 		ret = histb_vpss_submit(vpss);
 		if (!ret) {
-			histb_vpss_gk6323_pq_update_from_stt(vpss, pq_state, iw);
+			histb_vpss_gk6323_pq_update_from_stt(vpss, pq_state, iw,
+							     true, false);
 			pass2_frame.input_layout = HISTB_VPSS_INPUT_GK6323_LINEAR;
 			pass2_frame.input_dma = rfr_out;
 			pass2_frame.input_y_offset = 0;
@@ -4632,7 +4645,8 @@ static int histb_vpss_gk6323_process(struct histb_vpss *vpss,
 			if (!ret)
 				histb_vpss_gk6323_pq_update_from_stt(vpss,
 								     pq_state,
-								     iw);
+								     iw, false,
+								     true);
 		}
 	} else {
 		if (use_stt && vpss->stt_cpu)
@@ -4653,7 +4667,9 @@ static int histb_vpss_gk6323_process(struct histb_vpss *vpss,
 						   DMA_FROM_DEVICE);
 		ret = histb_vpss_submit(vpss);
 		if (!ret && use_stt)
-			histb_vpss_gk6323_pq_update_from_stt(vpss, pq_state, iw);
+			histb_vpss_gk6323_pq_update_from_stt(vpss, pq_state, iw,
+							     nr != NULL,
+							     use_snr);
 		if (!ret && !direct_output) {
 			dma_sync_single_for_cpu(vpss->dev, vpss->staging_dma,
 						vpss->staging_size,
@@ -6218,7 +6234,9 @@ static int histb_vpss_m2m_prepare_streaming(struct vb2_queue *vq)
 			return 0;
 		}
 		if (p010_out) {
-			if (!ht10_in || tnr || snr)
+			if (!ht10_in || tnr || snr ||
+			    histb_vpss_gk6323_lchdr_mode(src, dst) !=
+			    HISTB_VPSS_LCHDR_OFF)
 				return -EINVAL;
 			if (ctx->crop.width) {
 				if (sw != dst->width || sh != dst->height)
@@ -6538,7 +6556,6 @@ static const u32 histb_vpss_gk6323_out_formats[] = {
 
 static const u32 histb_vpss_gk6323_cap_formats[] = {
 	V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_NV21, V4L2_PIX_FMT_NV16, V4L2_PIX_FMT_NV61,
-	V4L2_PIX_FMT_YUYV, V4L2_PIX_FMT_YVYU, V4L2_PIX_FMT_UYVY,
 	V4L2_PIX_FMT_P010,
 };
 

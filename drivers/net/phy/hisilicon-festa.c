@@ -94,10 +94,19 @@ static int festa_s28v112_read_status(struct phy_device *phydev)
 	if (bmcr < 0)
 		return bmcr;
 	if (bmcr & BMCR_ISOLATE) {
+		int ret;
+
 		phydev_warn(phydev, "FESTA PHY isolated (BMCR=%#x), recovering\n",
 			    bmcr);
-		phy_write(phydev, MII_BMCR, bmcr & ~(BMCR_ISOLATE | BMCR_PDOWN));
-		genphy_restart_aneg(phydev);
+		ret = phy_write(phydev, MII_BMCR,
+				bmcr & ~(BMCR_ISOLATE | BMCR_PDOWN));
+		if (ret < 0)
+			return ret;
+		if (phydev->autoneg == AUTONEG_ENABLE) {
+			ret = genphy_restart_aneg(phydev);
+			if (ret < 0)
+				return ret;
+		}
 	}
 	return genphy_read_status(phydev);
 }

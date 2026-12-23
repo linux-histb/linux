@@ -1580,6 +1580,9 @@ static int hisi_femac_drv_resume(struct platform_device *pdev)
 			hisi_femac_port_init(priv);
 		hisi_femac_net_open(ndev);
 		netif_device_attach(ndev);
+	} else if (priv->soc && priv->soc->gk6323 &&
+		   ndev->phydev && ndev->phydev->suspended) {
+		phy_set_bits(ndev->phydev, MII_BMCR, BMCR_PDOWN);
 	}
 	enable_irq(ndev->irq);
 

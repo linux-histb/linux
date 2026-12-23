@@ -551,7 +551,8 @@ void gk6323_regulator_notify_low_temp(void)
 	if (gpu)
 		gk6323_set_gpu_opps_voltage(gpu, s);
 	mv310_apply_cpu_vote(s);
-	gk6323_apply_gpu_vote(s);
+	if (gpu)
+		gk6323_apply_gpu_vote(s);
 	mutex_unlock(&gk6323_supply_lock);
 }
 EXPORT_SYMBOL_GPL(gk6323_regulator_notify_low_temp);

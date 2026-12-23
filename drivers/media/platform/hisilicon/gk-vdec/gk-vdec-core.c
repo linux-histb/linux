@@ -46,6 +46,7 @@ MODULE_PARM_DESC(hfbc,
 
 static const u32 gk_vdec_out_formats[] = {
 	V4L2_PIX_FMT_H264_SLICE,
+	/* Stateless H.264 MVC extension (uses H264_SLICE controls + NAL-20) */
 	V4L2_PIX_FMT_H264_MVC,
 	V4L2_PIX_FMT_HEVC_SLICE,
 	V4L2_PIX_FMT_VP9_FRAME,
@@ -111,6 +112,12 @@ bool gk_vdec_want_hfbc(struct gk_vdec_ctx *ctx, u32 width, u32 height,
 	if (!progressive || !vdec->vpss || vdec->hfbc_vpss_broken)
 		return false;
 	if (ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_HISTB_TILED_10)
+		return false;
+	if (width < 32U || width > 4096U || height < 16U || height > 2304U ||
+	    (width & 3U) || (height & 3U))
+		return false;
+	if (ctx->dst_fmt.pixelformat != V4L2_PIX_FMT_P010 &&
+	    !IS_ALIGNED(ctx->dst_fmt.bytesperline, 16U))
 		return false;
 	if (gk_vdec_force_linear == 1)
 		return false;
@@ -458,6 +465,7 @@ static int gk_vdec_mdma_copy_to_dma(struct gk_vdec_ctx *ctx,
 {
 	__le32 *msg = ctx->down_msg.cpu;
 	dma_addr_t src_dma;
+	size_t frame_bytes;
 	u32 unit = 1U << log2_unit;
 	u32 units_w, units_h, range_h;
 
@@ -465,8 +473,16 @@ static int gk_vdec_mdma_copy_to_dma(struct gk_vdec_ctx *ctx,
 	    !IS_ALIGNED(dst_dma, 16) || log2_unit < 4U || log2_unit > 6U)
 		return -EINVAL;
 
+	frame_bytes = gk_vdec_recon_size_hfbc(src->pitch, src->width,
+					      src->height, src->ten_bit,
+					      src->hfbc);
+	if (!src->direct_capture && src->recon.size < frame_bytes)
+		return -EINVAL;
+
 	src_dma = gk_vdec_frame_dma(src);
-	if (!src_dma || !IS_ALIGNED(src_dma, 16))
+	if (!src_dma || !IS_ALIGNED(src_dma, 16) ||
+	    !gk_vdec_dma_ok(src_dma, frame_bytes) ||
+	    !gk_vdec_dma_ok(dst_dma, frame_bytes))
 		return -EINVAL;
 
 	units_w = DIV_ROUND_UP(src->width, unit);
@@ -951,12 +967,22 @@ int gk_vdec_present_frame(struct gk_vdec_ctx *ctx,
 	/* Native 10-bit tiled output from internal DPB slot (e.g. AVS2) */
 	if (ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_HISTB_TILED_10 &&
 	    frame->ten_bit && !frame->linear && !frame->hfbc) {
+		size_t dst_size = vb2_plane_size(&dst->vb2_buf, 0);
+		size_t frame_bytes = gk_vdec_recon_size_hfbc(frame->pitch,
+							     frame->width,
+							     frame->height,
+							     frame->ten_bit,
+							     frame->hfbc);
 		dma_addr_t dst_dma = vb2_dma_contig_plane_dma_addr(&dst->vb2_buf, 0);
-		size_t copy_bytes = min(frame->recon.size,
-					vb2_plane_size(&dst->vb2_buf, 0));
 
-		if (!gk_vdec_mdma_copy_to_dma(ctx, dst_dma, frame, 6U, 0U)) {
-			vb2_set_plane_payload(&dst->vb2_buf, 0, payload);
+		if (dst_size < frame_bytes || frame->recon.size < frame_bytes) {
+			vb2_set_plane_payload(&dst->vb2_buf, 0, 0);
+			return -ENOSPC;
+		}
+		if (ctx->dst_fmt.bytesperline == frame->pitch &&
+		    !gk_vdec_mdma_copy_to_dma(ctx, dst_dma, frame, 6U, 0U)) {
+			vb2_set_plane_payload(&dst->vb2_buf, 0,
+					      min_t(size_t, payload, dst_size));
 			return 0;
 		}
 		dst_cpu = vb2_plane_vaddr(&dst->vb2_buf, 0);
@@ -965,8 +991,9 @@ int gk_vdec_present_frame(struct gk_vdec_ctx *ctx,
 			return -EIO;
 		}
 		gk_vdec_dma_sync_for_cpu(ctx->vdec, &frame->recon);
-		memcpy(dst_cpu, frame->recon.cpu, copy_bytes);
-		vb2_set_plane_payload(&dst->vb2_buf, 0, payload);
+		memcpy(dst_cpu, frame->recon.cpu, frame_bytes);
+		vb2_set_plane_payload(&dst->vb2_buf, 0,
+				      min_t(size_t, payload, frame_bytes));
 		return 0;
 	}
 

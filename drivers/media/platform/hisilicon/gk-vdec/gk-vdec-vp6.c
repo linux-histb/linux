@@ -172,7 +172,7 @@ static int gk_vp6_copy_source(struct gk_vdec_ctx *ctx,
 			    data[offset + 2];
 		offset += 3U;
 		*used -= 3U;
-		if (alpha_off >= 3U && alpha_off <= *used)
+		if (alpha_off > 0U && alpha_off <= *used)
 			*used = alpha_off;
 	}
 	ret = gk_vdec_ensure_bitstream(ctx, GK_VP6_PREFIX + *used +

@@ -1670,9 +1670,12 @@ static int hisi_femac_drv_suspend(struct platform_device *pdev,
 			phy_ethtool_set_wol(ndev->phydev, &wol);
 		}
 		/*
-		 * On GK6323, 8051 SFR 0xbc[4] is driven by FEMAC MAC PMT (+0x500).
-		 * Restore MAC port/link/address after hisi_femac_port_reset() and
-		 * enter PMT standby so Magic/Unicast frames wake S3 alongside FESTA.
+		 * On GK6323, 8051 SFR 0xbc[4] is driven by FEMAC MAC PMT (+0x500)
+		 * and gated by GLB_IRQ_ENA[19] (IRQ_ENA_ALL). Restore MAC port,
+		 * link, and station address after hisi_femac_port_reset(), enter
+		 * PMT standby, and unmask only IRQ_ENA_ALL (keeping port RX/TX
+		 * masks clear) so Magic/Unicast frames wake S3 without spurious
+		 * RX interrupts.
 		 */
 		if (priv->wolopts & (WAKE_MAGIC | WAKE_UCAST)) {
 			u32 pmt = GK6323_PMT_PWR_DOWN | GK6323_PMT_ENTER |
@@ -1690,6 +1693,7 @@ static int hisi_femac_drv_suspend(struct platform_device *pdev,
 			if (priv->wolopts & WAKE_UCAST)
 				pmt |= GK6323_PMT_UCAST_EN;
 			writel(pmt, priv->port_base + GK6323_PMT_CTRL);
+			hisi_femac_irq_enable(priv, IRQ_ENA_ALL);
 		}
 		gk6323_pmoc_set_wake_source(GK6323_PMOC_WAKE_ETH, true);
 		return 0;

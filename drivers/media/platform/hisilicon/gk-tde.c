@@ -190,8 +190,9 @@ static void tde_surface(struct gk_tde_dev *tde, u32 base, u32 flags,
 	 * writes little-endian [V, U, Y, A] for V4L2_PIX_FMT_VUYA32 (stock
 	 * argb_order=23 produces vendor [Y, U, A, V] for HI_TDE2_COLOR_FMT_AYCbCr8888).
 	 */
+	/* Factory g_en_tde_common_drv_color_fmt: 0=ARGB8888, 6=RGB444, 8=RGB565. */
 	if (fmt->pixelformat == V4L2_PIX_FMT_RGB565)
-		format = 6;
+		format = 8;
 	tde_put(tde, base, TDE_ENABLE | flags | format);
 	tde_put(tde, base + 4, lower_32_bits(address));
 	tde_put(tde, base + 12, fmt->bytesperline);

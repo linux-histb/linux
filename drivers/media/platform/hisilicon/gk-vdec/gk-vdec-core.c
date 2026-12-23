@@ -32,7 +32,7 @@
 
 int gk_vdec_uv_order_override = -1;
 module_param_named(uv_order, gk_vdec_uv_order_override, int, 0644);
-MODULE_PARM_DESC(uv_order, "Override VDH DOWN+0x20 uv_order (-1=auto, 0=NV12, 1=NV21)");
+MODULE_PARM_DESC(uv_order, "Override VDH DOWN+0x20 tunnel_line_num (-1=auto/1)");
 
 int gk_vdec_force_linear = -1;
 module_param_named(force_linear, gk_vdec_force_linear, int, 0644);
@@ -44,10 +44,10 @@ module_param_named(hfbc, gk_vdec_hfbc, int, 0644);
 MODULE_PARM_DESC(hfbc,
 		 "VDH HFBC lossless compression (-1=auto >=4K with VPSS, 0=off, 1=force with VPSS)");
 
-static bool gk_vdec_otp_sku_gate = true;
+static bool gk_vdec_otp_sku_gate;
 module_param_named(otp_sku_gate, gk_vdec_otp_sku_gate, bool, 0644);
 MODULE_PARM_DESC(otp_sku_gate,
-		 "Enforce factory OTP SKU VP9/AVS2 codec gate (default=1)");
+		 "Enforce factory software OTP SKU VP9/AVS2 gate (default=0)");
 
 static const u32 gk_vdec_out_formats[] = {
 	V4L2_PIX_FMT_H264_SLICE,
@@ -161,8 +161,13 @@ u32 gk_vdec_uv_order(const struct gk_vdec_ctx *ctx, bool linear, bool hfbc)
 {
 	if (gk_vdec_uv_order_override >= 0)
 		return (u32)gk_vdec_uv_order_override;
-	if (linear && !hfbc && ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_NV12)
-		return 0U;
+	/*
+	 * Factory 802 dec_hal_write_pub_msg/vct_log_show_default and live
+	 * GK6323V100C silicon tests prove DOWN+0x20 is tunnel_line_num
+	 * (default 1), not a chroma-order switch: VDH always writes NV21 (V,U)
+	 * in linear and tiled modes. Returning 1 keeps zero-copy NV21 direct
+	 * capture while swapping chroma cleanly for NV12.
+	 */
 	return 1U;
 }
 
@@ -2238,10 +2243,12 @@ static int gk_vdec_read_otp_caps(struct gk_vdec_dev *vdec)
 		otp = FIELD_GET(GK_PERI_OTP_SKU_MASK, peri_val);
 		if (otp == 24U) {
 			vdec->disable_vp9 = true;
-			dev_info(vdec->dev, "OTP SKU %u disables VP9\n", otp);
+			dev_info(vdec->dev, "OTP SKU %u flags VP9 (%s)\n", otp,
+				 gk_vdec_otp_sku_gate ? "gated" : "unlocked");
 		} else if (otp == 25U || otp == 26U) {
 			vdec->disable_avs2 = true;
-			dev_info(vdec->dev, "OTP SKU %u disables AVS2\n", otp);
+			dev_info(vdec->dev, "OTP SKU %u flags AVS2 (%s)\n", otp,
+				 gk_vdec_otp_sku_gate ? "gated" : "unlocked");
 		}
 	}
 	return 0;

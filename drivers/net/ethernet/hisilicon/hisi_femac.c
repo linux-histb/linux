@@ -1650,6 +1650,7 @@ static int hisi_femac_drv_suspend(struct platform_device *pdev,
 	struct hisi_femac_priv *priv = netdev_priv(ndev);
 	bool wol_armed = priv->soc && priv->soc->gk6323 &&
 			 priv->wolopts && device_may_wakeup(priv->dev);
+	u32 saved_link = priv->link_status;
 
 	disable_irq(ndev->irq);
 	if (netif_running(ndev)) {
@@ -1660,22 +1661,35 @@ static int hisi_femac_drv_suspend(struct platform_device *pdev,
 	if (wol_armed) {
 		if (ndev->phydev)
 			phy_resume(ndev->phydev);
-		if (priv->mac_wol) {
-			u32 val;
-
-			hisi_femac_set_hw_mac_addr(priv, ndev->dev_addr);
-			hisi_femac_set_mac_wol(priv, priv->wolopts);
-			val = readl(priv->port_base + GK6323_PMT_CTRL);
-			val |= GK6323_PMT_PWR_DOWN | GK6323_PMT_ENTER |
-			       GK6323_PMT_STATUS_CLR;
-			writel(val, priv->port_base + GK6323_PMT_CTRL);
-		} else if (ndev->phydev) {
+		if (!priv->mac_wol && ndev->phydev) {
 			struct ethtool_wolinfo wol = {
 				.wolopts = priv->wolopts,
 			};
 
-			/* Refresh MAC and clear stale WoL latches before S3. */
+			/* Refresh MAC and clear stale PHY WoL latches before S3. */
 			phy_ethtool_set_wol(ndev->phydev, &wol);
+		}
+		/*
+		 * On GK6323, 8051 SFR 0xbc[4] is driven by FEMAC MAC PMT (+0x500).
+		 * Restore MAC port/link/address after hisi_femac_port_reset() and
+		 * enter PMT standby so Magic/Unicast frames wake S3 alongside FESTA.
+		 */
+		if (priv->wolopts & (WAKE_MAGIC | WAKE_UCAST)) {
+			u32 pmt = GK6323_PMT_PWR_DOWN | GK6323_PMT_ENTER |
+				  GK6323_PMT_STATUS_CLR;
+
+			if (ndev->phydev)
+				hisi_femac_port_init(priv);
+			writel(saved_link ? saved_link :
+			       (MAC_PORTSET_LINKED | MAC_PORTSET_SPEED_100M |
+				MAC_PORTSET_DUPLEX_FULL),
+			       priv->port_base + MAC_PORTSET);
+			hisi_femac_set_hw_mac_addr(priv, ndev->dev_addr);
+			if (priv->wolopts & WAKE_MAGIC)
+				pmt |= GK6323_PMT_MAGIC_EN;
+			if (priv->wolopts & WAKE_UCAST)
+				pmt |= GK6323_PMT_UCAST_EN;
+			writel(pmt, priv->port_base + GK6323_PMT_CTRL);
 		}
 		gk6323_pmoc_set_wake_source(GK6323_PMOC_WAKE_ETH, true);
 		return 0;

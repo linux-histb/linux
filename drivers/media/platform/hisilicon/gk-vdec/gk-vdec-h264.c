@@ -336,7 +336,20 @@ static int gk_h264_append_slice_rbsp(struct gk_vdec_ctx *ctx,
 		memset(dst_cpu + ctx->h264_stream_bytes, 0,
 		       off - ctx->h264_stream_bytes);
 
-	rbsp_len = gk_vdec_ebsp_to_rbsp(dst_cpu + off, src_cpu, nal_len);
+	if (nal_len >= 4U && (src_cpu[0] & 0x1fU) == 20U &&
+	    !(src_cpu[1] & 0x80U)) {
+		/*
+		 * ITU-T H.264 7.3.1: NAL unit type 20 (MVC coded slice
+		 * extension) carries a 4-byte NAL + MVC extension header
+		 * before emulation-prevention byte removal.
+		 */
+		memcpy(dst_cpu + off, src_cpu, 4U);
+		rbsp_len = 4U + gk_vdec_ebsp_to_rbsp(dst_cpu + off + 4U,
+						     src_cpu + 4U,
+						     nal_len - 4U);
+	} else {
+		rbsp_len = gk_vdec_ebsp_to_rbsp(dst_cpu + off, src_cpu, nal_len);
+	}
 	/* Keep speculative VDH reads inside zeroed padding */
 	memset(dst_cpu + off + rbsp_len, 0,
 	       min_t(size_t, GK_VDEC_STREAM_GUARD, ctx->bitstream.size - off - rbsp_len));
@@ -369,6 +382,7 @@ int gk_vdec_h264_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 	const struct v4l2_ctrl_h264_slice_params *slice;
 	const struct v4l2_ctrl_h264_pred_weights *pred_weights;
 	struct gk_vdec_frame_buf *frame = vb2_to_gk_frame(dst);
+	struct gk_vdec_frame_buf *repair_ref = NULL;
 	struct gk_vdec_dev *vdec = ctx->vdec;
 	void *down = ctx->down_msg.cpu;
 	__le32 *pic = down + GK_VDEC_DOWN_PIC_OFF;
@@ -387,7 +401,7 @@ int gk_vdec_h264_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 	s8 dpb_to_apc[GK_VDEC_H264_DPB_SIZE];
 	bool new_frame, last_slice, new_surface;
 	bool pframe, bframe, field_pic, bottom_field, sps_mbaff, mbaff;
-	bool cabac, is_ref, linear_en, inner_ram;
+	bool cabac, is_ref, seq_prog, hfbc_en, linear_en, inner_ram;
 	unsigned int i, slice_idx;
 	int ret;
 
@@ -486,16 +500,6 @@ int gk_vdec_h264_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 			return -EINVAL;
 	}
 
-	/*
-	 * GK6323 VDH native 64x16 tiled format is bit-exact across all I/P/B
-	 * reference predictions and all resolutions up to 4K; detiling in
-	 * gk_vdec_present_frame converts tiled NV21 -> linear NV12/NV21.
-	 */
-	if (gk_vdec_force_linear >= 0)
-		linear_en = !!gk_vdec_force_linear;
-	else
-		linear_en = false;
-
 	/* Second field of an interlaced pair reuses the same surface */
 	new_surface = new_frame &&
 		      !(field_pic && ctx->h264_pending_field &&
@@ -507,9 +511,27 @@ int gk_vdec_h264_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 		return ret;
 	}
 
+	for (i = 0; i < GK_VDEC_H264_DPB_SIZE; i++) {
+		if (ctx->apc[i] && ctx->apc[i] != frame &&
+		    ctx->apc[i]->recon_valid) {
+			repair_ref = ctx->apc[i];
+			break;
+		}
+	}
+
+	seq_prog = !!(sps->flags & V4L2_H264_SPS_FLAG_FRAME_MBS_ONLY);
+	hfbc_en = gk_vdec_want_hfbc(ctx, width, height, seq_prog);
+	linear_en = gk_vdec_want_linear(ctx, width, height, false, seq_prog,
+					hfbc_en);
+	if (repair_ref) {
+		hfbc_en = repair_ref->hfbc;
+		linear_en = repair_ref->linear;
+	}
+
 	if (new_surface) {
-		ret = gk_vdec_ensure_frame_buf(ctx, frame, dst, width, height,
-					       linear_en, false, false);
+		ret = gk_vdec_ensure_frame_buf_ex(ctx, frame, dst, width, height,
+						  linear_en, false, hfbc_en,
+						  false);
 		if (ret)
 			return ret;
 		frame->monochrome = !sps->chroma_format_idc;
@@ -521,8 +543,11 @@ int gk_vdec_h264_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 			}
 			memset(frame->pmv.cpu, 0, frame->pmv.size);
 		}
-	} else if (!frame->recon_valid) {
-		return -EINVAL;
+	} else {
+		if (!frame->recon_valid)
+			return -EINVAL;
+		hfbc_en = frame->hfbc;
+		linear_en = frame->linear;
 	}
 
 	ret = gk_h264_append_slice_rbsp(ctx, src, nal_off, nal_len, cabac,
@@ -541,17 +566,15 @@ int gk_vdec_h264_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 		return -EINVAL;
 	valid_bits -= tail_bits;
 
-	recon_dma = frame->direct_capture ?
-		    vb2_dma_contig_plane_dma_addr(&dst->vb2_buf, 0) :
-		    frame->recon.dma;
+	recon_dma = gk_vdec_frame_dma(frame);
 	cur_pmv = frame->pmv.dma;
 	if (field_pic && bottom_field)
 		cur_pmv += frame->pmv.size / 2;
 
 	pitch = frame->pitch;
 	padded_h = ALIGN(height, 64U);
-	y_bytes = linear_en ? (pitch * height) : (pitch * padded_h);
-	field_gap = pitch * (padded_h - height);
+	y_bytes = frame->y_bytes;
+	field_gap = pitch * (padded_h - height) + frame->head_y_size;
 	frame_end_w = lower_32_bits(recon_dma + y_bytes * 3U / 2U) >> 4;
 	inner_ram = (width_mbs <= 256U) && !(width_mbs > 119U && mbaff);
 
@@ -579,6 +602,8 @@ int gk_vdec_h264_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 			pub_cfg1 |= BIT(15);
 		if (linear_en)
 			pub_cfg1 |= BIT(29);
+		if (hfbc_en)
+			pub_cfg1 |= BIT(30);
 		gk_vdec_down_put(down, 0x0c, pub_cfg1);
 
 		gk_vdec_down_put(down, 0x10,
@@ -586,12 +611,12 @@ int gk_vdec_h264_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 		gk_vdec_down_put(down, 0x18,
 				 lower_32_bits(round_down(ctx->bitstream.dma, 16)) >> 4);
 
-		uv_order = (gk_vdec_uv_order_override >= 0) ?
-			   (u32)gk_vdec_uv_order_override : 1U;
+		uv_order = gk_vdec_uv_order(ctx, linear_en, hfbc_en);
 		gk_vdec_down_put(down, 0x20, uv_order);
 		gk_vdec_down_put(down, 0x24, lower_32_bits(recon_dma) >> 4);
 		gk_vdec_down_put(down, 0x28, pitch);
 		gk_vdec_down_put(down, 0x30, y_bytes);
+		gk_vdec_down_put(down, 0x34, frame->head_y_size);
 		gk_vdec_down_put(down, 0x50, frame_end_w);
 		gk_vdec_down_put(down, 0x54, inner_ram ? 0U :
 				 lower_32_bits(ext_dma + GK_VDEC_EXT_H264_SED_OFF) >> 4);
@@ -937,6 +962,8 @@ int gk_vdec_h264_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 
 	frame->ref_ts = src->vb2_buf.timestamp;
 	ctx->h264_partial = false;
+	gk_vdec_set_job_repair(ctx, frame, repair_ref, width_mbs, frame_h_mbs,
+			       4U, field_pic ? (bottom_field ? 2U : 1U) : 0U);
 	*run_hw = true;
 	return 0;
 }

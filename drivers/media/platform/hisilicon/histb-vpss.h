@@ -2,6 +2,8 @@
 #ifndef HISTB_VPSS_H
 #define HISTB_VPSS_H
 
+#include <linux/errno.h>
+#include <linux/kconfig.h>
 #include <linux/types.h>
 
 struct device;
@@ -12,8 +14,17 @@ enum histb_vpss_input_layout {
 	HISTB_VPSS_INPUT_MV310_TILE,
 	HISTB_VPSS_INPUT_MV310_LINEAR,
 	HISTB_VPSS_INPUT_CV200_LINEAR,
-	/* GK6323 factory VPSS linear RCH/WCH path; no tile or DEI semantics. */
+	/* GK6323 factory VPSS linear RCH/WCH path. */
 	HISTB_VPSS_INPUT_GK6323_LINEAR,
+	/* GK6323 VDH 64x16 tiled 8-bit/10-bit (8+2b) and optional HFBC input. */
+	HISTB_VPSS_INPUT_GK6323_TILE,
+};
+
+enum histb_vpss_lchdr_mode {
+	HISTB_VPSS_LCHDR_OFF = 0,
+	HISTB_VPSS_LCHDR_HDR10_TO_SDR,
+	HISTB_VPSS_LCHDR_HDR10_TO_HLG,
+	HISTB_VPSS_LCHDR_HLG_TO_SDR,
 };
 
 
@@ -78,6 +89,16 @@ struct histb_vpss_frame {
 	u32 input_low_stride;
 	bool input_nv21;
 	bool output_nv21;
+	/* GK6323 HFBC lossless decompression (RCHN_CF +0x2c/+0x34, dcmp_mode). */
+	bool input_hfbc;
+	u32 input_head_y_offset;
+	u32 input_head_c_offset;
+	u32 input_head_stride;
+	/* GK6323 packed 4:2:2 byte order (0=YUYV, 1=YVYU, 2=UYVY). */
+	u8 input_packed_order;
+	u8 output_packed_order;
+	/* GK6323 VPSS LCHDR tone-mapping mode (enum histb_vpss_lchdr_mode). */
+	u8 lchdr_mode;
 };
 struct histb_vpss_pq_settings {
 	u8 brightness;
@@ -88,10 +109,27 @@ struct histb_vpss_pq_settings {
 };
 
 
+#if IS_REACHABLE(CONFIG_VIDEO_HISTB_VPSS)
 struct histb_vpss *histb_vpss_get(struct device *consumer);
 void histb_vpss_put(struct histb_vpss *vpss);
 int histb_vpss_detile(struct histb_vpss *vpss,
 		      const struct histb_vpss_frame *frame);
+#else
+static inline struct histb_vpss *histb_vpss_get(struct device *consumer)
+{
+	return NULL;
+}
+
+static inline void histb_vpss_put(struct histb_vpss *vpss)
+{
+}
+
+static inline int histb_vpss_detile(struct histb_vpss *vpss,
+				    const struct histb_vpss_frame *frame)
+{
+	return -EOPNOTSUPP;
+}
+#endif
 
 /*
  * Hardware de-interlacing, the DI block inside the VPSS.

@@ -172,6 +172,7 @@
 #define GK6323_VPSS_TNR_CFG_ADDR	0x02c
 #define GK6323_VPSS_SNR_CFG_ADDR	0x034
 #define GK6323_VPSS_ZME_CFG_ADDR	0x03c
+#define GK6323_VPSS_HDR_CFG_ADDR	0x044
 #define GK6323_VPSS_WCH_STT_BYPASS	BIT(7)
 #define GK6323_VPSS_CTRL_MAD_VFIR_EN	BIT(4)
 #define GK6323_VPSS_CTRL_MCDI_EN	BIT(8)
@@ -181,12 +182,20 @@
 #define GK6323_VPSS_MCDI_OVERLAP	64
 #define GK6323_VPSS_SPLIT_NODE_ID_BASE	100
 #define GK6323_VPSS_STT_NODE_STRIDE	0x2520U
+#define GK6323_VPSS_STT_DB_CNT_OFF	0x2200U
+#define GK6323_VPSS_STT_MCNR_BASE	0x2500U
 #define GK6323_VPSS_CTRL_RGME_EN	BIT(11)
+#define GK6323_VPSS_CTRL_BIT10_BYPASS	BIT(12)
 #define GK6323_VPSS_CTRL_BLK_DET_EN	BIT(13)
 #define GK6323_VPSS_CTRL_SNR_EN		BIT(17)
+#define GK6323_VPSS_CTRL_HDR_IN		BIT(21)
 #define GK6323_VPSS_SOLO_EN1		BIT(27)
 #define GK6323_VPSS_STT_W_SIZE		0x28000U
 #define GK6323_VPSS_SNR_PARAM_BASE	0x2100
+#define GK6323_VPSS_HDR_PARAM_BASE	0x2400
+#define GK6323_VPSS_HDR_YLUT_BASE	0x2500
+#define GK6323_VPSS_HDR_SATLUT_BASE	0x2580
+#define GK6323_VPSS_HDR_SATLUT_LAST	0x2680
 #define GK6323_VPSS_TNR_PARAM_BASE	0x3800
 #define GK6323_VPSS_RCHN_RGME		0x5280
 #define GK6323_VPSS_WCHN_RFR		0x5840
@@ -219,14 +228,30 @@
 					 FIELD_PREP(GK6323_VPSS_MAC_MAX_REQ_LEN, 0))
 #define GK6323_VPSS_RCH_HV_OFF		0x0c
 #define GK6323_VPSS_WCH_HV_OFF		0x04
+#define GK6323_VPSS_RCH_HEAD_Y		0x50ac
+#define GK6323_VPSS_RCH_HEAD_C		0x50b4
+#define GK6323_VPSS_RCH_HEAD_STRIDE	0x50cc
 #define GK6323_VPSS_RCH_EN		BIT(31)
+#define GK6323_VPSS_RCH_2B_BYPASS	BIT(26)
 #define GK6323_VPSS_RCH_LM_RMODE_PROG	BIT(23)
 #define GK6323_VPSS_RCH_UV_INVERT	BIT(20)
+#define GK6323_VPSS_RCH_DCMP		GENMASK(19, 16)
+#define GK6323_VPSS_RCH_BITW		GENMASK(15, 12)
+#define GK6323_VPSS_RCH_ORDER		GENMASK(11, 8)
+#define GK6323_VPSS_RCH_TYPE		GENMASK(7, 4)
 #define GK6323_VPSS_CH_FORMAT		GENMASK(3, 0)
+#define GK6323_VPSS_DATA_TYPE_LINEAR	0U
+#define GK6323_VPSS_DATA_TYPE_TILE	1U
+#define GK6323_VPSS_DATA_TYPE_PACKAGE	2U
 #define GK6323_VPSS_WCH_EN		BIT(31)
+#define GK6323_VPSS_WCH_CTS10		BIT(26)
+#define GK6323_VPSS_WCH_DITHER_MODE	BIT(20)
+#define GK6323_VPSS_WCH_DITHER_EN	BIT(19)
 #define GK6323_VPSS_WCH_FLIP		BIT(18)
 #define GK6323_VPSS_WCH_MIRROR		BIT(17)
 #define GK6323_VPSS_WCH_UV_INVERT	BIT(16)
+#define GK6323_VPSS_WCH_BITW		GENMASK(11, 8)
+#define GK6323_VPSS_WCH_TYPE		GENMASK(7, 4)
 
 /* VPSS_CTRL */
 #define HISTB_VPSS_CTRL_DEI_EN		BIT(7)
@@ -470,6 +495,7 @@ struct histb_vpss {
 	struct reset_control *reset;
 	int irq;
 	bool mv310;
+	void *stt_cpu;
 	dma_addr_t stt_dma;
 
 	phys_addr_t regs_phys;
@@ -519,13 +545,23 @@ struct histb_vpss_nr {
 	bool valid;
 };
 
+/* Stream-local GK6323 STT-driven dynamic PQ feedback state. */
+struct histb_vpss_gk6323_pq_state {
+	bool valid;
+	u8 noise_level;
+	u8 db_blockiness;
+	u16 db_edges;
+};
+
 struct histb_vpss_transform {
 	u32 rotation;
 	u32 flips;
 	u8 input_format;
 	u8 output_format;
 	bool snr;
+	bool lchdr_full_range;
 	struct v4l2_rect crop;
+	struct histb_vpss_gk6323_pq_state *pq_state;
 };
 
 /* CV200 input and GK6323 channel format codes. */
@@ -621,6 +657,7 @@ static void histb_vpss_program_smmu(struct histb_vpss *vpss, bool enable)
 	       vpss->regs + HISTB_VPSS_SMMU_ERR_RD_ADDR);
 	writel(lower_32_bits(histb_media_smmu_err_wr_dma(&vpss->smmu)),
 	       vpss->regs + HISTB_VPSS_SMMU_ERR_WR_ADDR);
+	/* Ensure SMMU tables and fault sinks are visible before enabling SMMU. */
 	wmb();
 	writel(BIT(3), vpss->regs + HISTB_VPSS_SMMU_CTRL);
 }
@@ -1783,6 +1820,7 @@ static int histb_vpss_mv310_detile(struct histb_vpss *vpss,
 	writel(MV310_VPSS_INT_ALL, vpss->regs + HISTB_VPSS_INT_CLEAR);
 	dma_wmb();
 	writel(lower_32_bits(vpss->node_dma), vpss->regs + HISTB_VPSS_NEXT);
+	/* Order PNEXT write before starting the engine. */
 	wmb();
 	writel(1, vpss->regs + HISTB_VPSS_START);
 	timeout = wait_for_completion_timeout(&vpss->completion,
@@ -2012,6 +2050,7 @@ static int histb_vpss_mv310_dei(struct histb_vpss *vpss,
 	writel(MV310_VPSS_INT_ALL, vpss->regs + HISTB_VPSS_INT_CLEAR);
 	dma_wmb();
 	writel(lower_32_bits(vpss->node_dma), vpss->regs + HISTB_VPSS_NEXT);
+	/* Order PNEXT write before starting the engine. */
 	wmb();
 	writel(1, vpss->regs + HISTB_VPSS_START);
 
@@ -2347,10 +2386,417 @@ static void histb_vpss_gk6323_solo_wchn(struct histb_vpss *vpss,
 	histb_vpss_gk6323_solo_wchn_at(vpss, 0, ch, addr, width, height, stride);
 }
 
+/*
+ * GK6323 VPSS LCHDR tone-mapping LUTs extracted verbatim from 802
+ * (pq_hal_get_lchdr_hdr2_sdrcfg @ 0x005163e8,
+ *  pq_hal_get_lchdr_hdr2_hlgcfg @ 0x005165b4,
+ *  pq_hal_get_lchdr_hlg2_sdrcfg @ 0x0051677c).
+ */
+struct histb_vpss_gk6323_lchdr_cfg {
+	u32 regs[9];
+	const u16 *y_lim;
+	const u16 *sat_lim;
+	const u16 *y_full;
+	const u16 *sat_full;
+};
+
+static const u16 histb_vpss_gk6323_lchdr_hdr10_sdr_y_lim[64] = {
+	 256,  256,  268,  278,  288,  298,  320,  343,
+	 368,  395,  425,  457,  491,  529,  569,  612,
+	 659,  709,  763,  821,  882,  949, 1019, 1095,
+	1175, 1261, 1352, 1448, 1551, 1658, 1772, 1890,
+	2014, 2143, 2276, 2412, 2551, 2690, 2828, 2964,
+	3095, 3219, 3333, 3435, 3523, 3596, 3653, 3695,
+	3724, 3742, 3752, 3757, 3759, 3760, 3760, 3760,
+	3760, 3760, 3760, 3760, 3760, 3760, 3760, 3760,
+};
+
+static const u16 histb_vpss_gk6323_lchdr_hdr10_sdr_sat_lim[65] = {
+	 102,  102,  102,  102,  102,  115,  136,  160,
+	 179,  191,  197,  200,  203,  208,  217,  227,
+	 236,  241,  244,  243,  241,  244,  259,  289,
+	 332,  384,  441,  499,  558,  614,  666,  711,
+	 746,  772,  791,  807,  824,  846,  872,  898,
+	 922,  941,  961,  986, 1015, 1023, 1023, 1023,
+	1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023,
+	1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023,
+	1023,
+};
+
+static const u16 histb_vpss_gk6323_lchdr_hdr10_sdr_y_full[64] = {
+	   0,   13,   23,   32,   42,   53,   63,   74,
+	  86,   97,  109,  122,  135,  148,  162,  177,
+	 192,  207,  223,  240,  257,  274,  293,  372,
+	 462,  564,  678,  807,  952, 1114, 1293, 1491,
+	1709, 1945, 2199, 2467, 2744, 3021, 3157, 3289,
+	3414, 3533, 3641, 3739, 3825, 3897, 3956, 4002,
+	4036, 4060, 4075, 4084, 4088, 4091, 4092, 4092,
+	4092, 4092, 4092, 4092, 4092, 4092, 4092, 4092,
+};
+
+static const u16 histb_vpss_gk6323_lchdr_hdr10_sdr_sat_full[65] = {
+	 307,  314,  321,  327,  331,  334,  335,  336,
+	 337,  337,  338,  340,  343,  345,  346,  347,
+	 350,  361,  379,  402,  426,  448,  466,  482,
+	 496,  508,  518,  529,  539,  550,  562,  576,
+	 592,  610,  628,  645,  658,  667,  670,  672,
+	 677,  689,  712,  741,  769,  791,  807,  819,
+	 828,  835,  839,  842,  844,  845,  845,  845,
+	 845,  846,  847,  849,  853,  858,  866,  876,
+	 888,
+};
+
+static const u16 histb_vpss_gk6323_lchdr_hdr10_hlg_y_lim[64] = {
+	 256,  257,  300,  336,  372,  409,  449,  492,
+	 539,  588,  639,  693,  752,  816,  883,  955,
+	1032, 1112, 1199, 1292, 1389, 1493, 1604, 1723,
+	1848, 1984, 2120, 2248, 2368, 2484, 2592, 2699,
+	2751, 2803, 2855, 2904, 2953, 3004, 3052, 3100,
+	3148, 3196, 3243, 3288, 3336, 3383, 3428, 3473,
+	3520, 3565, 3611, 3656, 3701, 3744, 3761, 3760,
+	3760, 3760, 3760, 3760, 3760, 3760, 3760, 3760,
+};
+
+static const u16 histb_vpss_gk6323_lchdr_hdr10_hlg_sat_lim[65] = {
+	 102,  102,  102,  102,  102,  119,  133,  144,
+	 154,  164,  179,  202,  229,  257,  282,  307,
+	 333,  360,  389,  416,  443,  467,  489,  509,
+	 525,  538,  545,  548,  548,  546,  543,  540,
+	 537,  536,  536,  537,  538,  538,  537,  537,
+	 538,  539,  539,  535,  527,  515,  499,  479,
+	 457,  434,  410,  385,  361,  338,  316,  294,
+	 275,  257,  241,  227,  216,  208,  204,  202,
+	 205,
+};
+
+static const u16 histb_vpss_gk6323_lchdr_hdr10_hlg_y_full[64] = {
+	   0,   26,   46,   62,   81,   99,  116,  135,
+	 154,  172,  192,  212,  232,  254,  275,  323,
+	 370,  419,  472,  530,  589,  653,  719,  791,
+	 865,  945, 1026, 1114, 1208, 1304, 1408, 1515,
+	1630, 1750, 1877, 2014, 2152, 2280, 2404, 2519,
+	2636, 2743, 2850, 2953, 3057, 3154, 3254, 3350,
+	3446, 3537, 3633, 3724, 3816, 3906, 3997, 4082,
+	4088, 4092, 4093, 4093, 4093, 4092, 4092, 4092,
+};
+
+static const u16 histb_vpss_gk6323_lchdr_hdr10_hlg_sat_full[65] = {
+	 256,  290,  321,  348,  372,  393,  411,  427,
+	 441,  453,  464,  473,  482,  489,  496,  504,
+	 511,  518,  527,  536,  546,  558,  571,  586,
+	 600,  613,  623,  631,  639,  646,  656,  668,
+	 683,  700,  718,  733,  745,  752,  751,  743,
+	 723,  692,  647,  586,  508,  416,  329,  270,
+	 253,  256,  252,  244,  239,  237,  235,  234,
+	 233,  232,  231,  231,  231,  230,  230,  230,
+	 230,
+};
+
+static const u16 histb_vpss_gk6323_lchdr_hlg_sdr_y_lim[64] = {
+	 256,  256,  273,  292,  312,  332,  375,  418,
+	 463,  508,  555,  601,  648,  696,  744,  792,
+	 841,  890,  938,  988, 1037, 1086, 1136, 1185,
+	1235, 1284, 1333, 1383, 1432, 1481, 1530, 1580,
+	1632, 1688, 1747, 1809, 1875, 1945, 2017, 2094,
+	2173, 2256, 2343, 2432, 2524, 2618, 2715, 2813,
+	2912, 3012, 3111, 3208, 3304, 3396, 3484, 3567,
+	3643, 3713, 3721, 3729, 3737, 3745, 3752, 3760,
+};
+
+static const u16 histb_vpss_gk6323_lchdr_hlg_sdr_sat_lim[65] = {
+	 216,  221,  225,  228,  230,  232,  234,  235,
+	 236,  236,  237,  237,  237,  237,  238,  238,
+	 239,  240,  240,  241,  241,  241,  241,  242,
+	 244,  246,  248,  250,  251,  250,  248,  247,
+	 248,  253,  261,  274,  290,  308,  329,  350,
+	 371,  392,  412,  430,  445,  460,  472,  483,
+	 493,  502,  510,  517,  524,  530,  536,  541,
+	 547,  552,  558,  565,  572,  580,  588,  598,
+	 609,
+};
+
+static const u16 histb_vpss_gk6323_lchdr_hlg_sdr_y_full[64] = {
+	   0,   17,   35,   55,   75,   96,  117,  138,
+	 160,  182,  204,  226,  249,  272,  294,  317,
+	 341,  364,  387,  411,  434,  458,  482,  577,
+	 674,  772,  870,  968, 1067, 1166, 1265, 1364,
+	1462, 1562, 1671, 1791, 1923, 2066, 2143, 2222,
+	2304, 2389, 2477, 2567, 2660, 2754, 2850, 2948,
+	3047, 3146, 3246, 3345, 3442, 3538, 3631, 3721,
+	3807, 3888, 3964, 4033, 4065, 4092, 4092, 4092,
+};
+
+static const u16 histb_vpss_gk6323_lchdr_hlg_sdr_sat_full[65] = {
+	 230,  232,  234,  235,  236,  236,  236,  237,
+	 237,  237,  237,  237,  238,  238,  239,  240,
+	 240,  241,  241,  241,  241,  242,  242,  244,
+	 246,  248,  250,  251,  251,  249,  248,  247,
+	 248,  252,  259,  269,  282,  297,  314,  332,
+	 351,  370,  388,  406,  422,  436,  450,  462,
+	 473,  482,  491,  499,  507,  513,  519,  525,
+	 530,  535,  540,  545,  550,  555,  560,  566,
+	 572,
+};
+
+static const struct histb_vpss_gk6323_lchdr_cfg histb_vpss_gk6323_lchdr_cfgs[] = {
+	[HISTB_VPSS_LCHDR_HDR10_TO_SDR] = {
+		.regs = {
+			0x15550000u, 0x00002000u, 0x000000d8u, 0x00006341u,
+			0x01043406u, (64u << 16) | 96u, (928u << 16) | 940u,
+			0x00000000u, 0x0000ffffu,
+		},
+		.y_lim = histb_vpss_gk6323_lchdr_hdr10_sdr_y_lim,
+		.sat_lim = histb_vpss_gk6323_lchdr_hdr10_sdr_sat_lim,
+		.y_full = histb_vpss_gk6323_lchdr_hdr10_sdr_y_full,
+		.sat_full = histb_vpss_gk6323_lchdr_hdr10_sdr_sat_full,
+	},
+	[HISTB_VPSS_LCHDR_HDR10_TO_HLG] = {
+		.regs = {
+			0x1ccd0000u, 0x00002000u, 0x000000d8u, 0x00006438u,
+			0x011e1701u, (64u << 16) | 544u, (728u << 16) | 984u,
+			0x00000000u, 0x0000ffffu,
+		},
+		.y_lim = histb_vpss_gk6323_lchdr_hdr10_hlg_y_lim,
+		.sat_lim = histb_vpss_gk6323_lchdr_hdr10_hlg_sat_lim,
+		.y_full = histb_vpss_gk6323_lchdr_hdr10_hlg_y_full,
+		.sat_full = histb_vpss_gk6323_lchdr_hdr10_hlg_sat_full,
+	},
+	[HISTB_VPSS_LCHDR_HLG_TO_SDR] = {
+		.regs = {
+			0x20000000u, 0x00003333u, 0x000000d8u, 0x00006341u,
+			0x01043406u, (64u << 16) | 96u, (928u << 16) | 940u,
+			0x00000000u, 0x0000ffffu,
+		},
+		.y_lim = histb_vpss_gk6323_lchdr_hlg_sdr_y_lim,
+		.sat_lim = histb_vpss_gk6323_lchdr_hlg_sdr_sat_lim,
+		.y_full = histb_vpss_gk6323_lchdr_hlg_sdr_y_full,
+		.sat_full = histb_vpss_gk6323_lchdr_hlg_sdr_sat_full,
+	},
+};
+
+static void histb_vpss_gk6323_configure_lchdr(struct histb_vpss *vpss,
+					      u8 mode, bool full_range)
+{
+	const struct histb_vpss_gk6323_lchdr_cfg *cfg;
+	const u16 *ylut, *satlut;
+	unsigned int i;
+
+	if (mode == HISTB_VPSS_LCHDR_OFF ||
+	    mode >= ARRAY_SIZE(histb_vpss_gk6323_lchdr_cfgs))
+		return;
+
+	cfg = &histb_vpss_gk6323_lchdr_cfgs[mode];
+	ylut = full_range ? cfg->y_full : cfg->y_lim;
+	satlut = full_range ? cfg->sat_full : cfg->sat_lim;
+
+	histb_vpss_node_write(vpss, GK6323_VPSS_HDR_CFG_ADDR,
+			      lower_32_bits(vpss->node_dma +
+					    GK6323_VPSS_HDR_PARAM_BASE));
+	histb_vpss_node_write(vpss, GK6323_VPSS_HDR_PARAM_BASE,
+			      full_range ? 0x7fu : 0x5fu);
+	for (i = 0; i < ARRAY_SIZE(cfg->regs); i++)
+		histb_vpss_node_write(vpss,
+				      GK6323_VPSS_HDR_PARAM_BASE + (i + 1) * 4,
+				      cfg->regs[i]);
+	for (i = 0; i < 32; i++) {
+		histb_vpss_node_write(vpss,
+				      GK6323_VPSS_HDR_YLUT_BASE + i * 4,
+				      ((u32)ylut[i * 2] << 16) |
+				      ylut[i * 2 + 1]);
+		histb_vpss_node_write(vpss,
+				      GK6323_VPSS_HDR_SATLUT_BASE + i * 4,
+				      ((u32)satlut[i * 2] << 16) |
+				      satlut[i * 2 + 1]);
+	}
+	/* 65th SAT-LUT entry (pq_load_lut @ 0x00516368). */
+	histb_vpss_node_write(vpss, GK6323_VPSS_HDR_SATLUT_BASE + 32 * 4,
+			      satlut[64]);
+	histb_vpss_node_write(vpss, GK6323_VPSS_HDR_SATLUT_LAST, satlut[64]);
+}
+
+/*
+ * Parse GK6323 hardware STT write-back counters (vpss->stt_cpu) to drive
+ * next-frame adaptive TNR/SNR/DB/DM parameters (matching 802
+ * pq_mng_update_mcnrcfg @ 0x004f01f8, pq_mng_mcnd_get_noise_level @ 0x004ef15c,
+ * and pq_mng_dbcalc_config_cfg @ 0x004f4dec).
+ */
+static void
+histb_vpss_gk6323_pq_update_from_stt(struct histb_vpss *vpss,
+				     struct histb_vpss_gk6323_pq_state *pq,
+				     u32 width)
+{
+	const __le32 *mcnr;
+	u32 c[7], db_word;
+	u64 num, denom;
+	u8 nl, blk;
+	unsigned int i;
+
+	if (!pq || !vpss->stt_cpu)
+		return;
+
+	dma_rmb();
+	mcnr = vpss->stt_cpu + GK6323_VPSS_STT_MCNR_BASE;
+	for (i = 0; i < ARRAY_SIZE(c); i++)
+		c[i] = le32_to_cpu(mcnr[i]);
+
+	num = (u64)c[4] + 2ULL * c[5] + 3ULL * c[6];
+	if (width > 720)
+		denom = (u64)c[0] + 2ULL * c[1] + 3ULL * c[2];
+	else
+		denom = 3ULL * ((u64)c[1] + c[2]);
+
+	if (denom)
+		nl = clamp_t(u64, div64_u64(num * 31ULL, denom), 0, 31);
+	else
+		nl = 8;
+
+	if (pq->valid)
+		pq->noise_level = (pq->noise_level * 3 + nl) / 4;
+	else
+		pq->noise_level = nl;
+
+	db_word = le32_to_cpu(*(const __le32 *)(vpss->stt_cpu +
+						GK6323_VPSS_STT_DB_CNT_OFF));
+	blk = db_word & 0x7fU;
+	if (blk <= 63) {
+		if (pq->valid)
+			pq->db_blockiness = (pq->db_blockiness * 3 + blk) / 4;
+		else
+			pq->db_blockiness = blk;
+	}
+	pq->db_edges = (db_word >> 16) & 0x0fffU;
+	pq->valid = true;
+}
+
+/*
+ * Apply STT-adapted SNR/DB/DM soft registers (802 pq_hal_update_snr_soft_reg
+ * @ 0x004eebe8, pq_hal_set_dbapi_reg @ 0x004f3ac8, pq_hal_set_dmapi_reg
+ * @ 0x004f7a48).
+ */
+static void
+histb_vpss_gk6323_pq_apply_snr_db_dm(struct histb_vpss *vpss,
+				     const struct histb_vpss_gk6323_pq_state *pq)
+{
+	u32 val, snr_edge, snr_str, db_str, db_lvl, dm_str, dm_mode;
+	bool db_on;
+
+	if (!pq || !pq->valid)
+		return;
+
+	snr_edge = clamp_t(u32, pq->noise_level, 8, 32);
+	snr_str = clamp_t(u32, pq->noise_level * 2, 0, 63);
+	val = histb_vpss_node_read(vpss, 0x2354);
+	histb_vpss_node_write(vpss, 0x2354, (val & ~0x3fu) | snr_edge);
+	val = histb_vpss_node_read(vpss, 0x2350);
+	histb_vpss_node_write(vpss, 0x2350, (val & ~0xffu) | snr_str);
+
+	db_on = pq->db_blockiness > 3 || pq->db_edges > 32;
+	val = histb_vpss_node_read(vpss, 0x2100);
+	if (db_on)
+		val |= BIT(3);
+	else
+		val &= ~BIT(3);
+	histb_vpss_node_write(vpss, 0x2100, val);
+
+	db_str = clamp_t(u32, 8 + pq->db_blockiness / 3, 8, 31);
+	val = histb_vpss_node_read(vpss, 0x2108);
+	val = (val & ~0x1f1fu) | db_str | (db_str << 8);
+	histb_vpss_node_write(vpss, 0x2108, val);
+
+	val = histb_vpss_node_read(vpss, 0x210c);
+	histb_vpss_node_write(vpss, 0x210c,
+			      (val & ~0x7fu) | (pq->db_blockiness & 0x7fu));
+
+	db_lvl = clamp_t(u32, pq->db_blockiness / 16, 0, 3);
+	val = histb_vpss_node_read(vpss, 0x2110);
+	val = (val & ~0x0303u) | db_lvl | (db_lvl << 8);
+	histb_vpss_node_write(vpss, 0x2110, val);
+
+	dm_str = clamp_t(u32, 0x10 + pq->noise_level, 0x10, 0x3f);
+	val = histb_vpss_node_read(vpss, 0x2190);
+	histb_vpss_node_write(vpss, 0x2190, (val & ~0xff00u) | (dm_str << 8));
+
+	dm_mode = pq->noise_level >= 16 ? 2u : 1u;
+	val = histb_vpss_node_read(vpss, 0x2194);
+	histb_vpss_node_write(vpss, 0x2194,
+			      (val & ~0x7u) | (dm_mode << 1) | 1u);
+}
+
+/*
+ * Apply STT-adapted TNR soft registers (802 pq_hal_update_tnr_soft_reg
+ * @ 0x004ee520 and pq_mng_mcnr_update_timing_param @ 0x004ef850).
+ */
+static void
+histb_vpss_gk6323_pq_apply_tnr(struct histb_vpss *vpss,
+			       const struct histb_vpss_gk6323_pq_state *pq)
+{
+	u32 nl, shift1, shift2, th, gain, tf_max, tf_word, gth, val;
+	unsigned int i;
+
+	if (!pq || !pq->valid)
+		return;
+
+	nl = pq->noise_level;
+	shift1 = clamp_t(int, (int)nl - 3, 0, 4);
+	shift2 = clamp_t(int, (int)nl - 9, 0, 4);
+
+	val = histb_vpss_node_read(vpss, 0x3804);
+	val &= ~(GENMASK(22, 17));
+	val |= (shift1 << 17) | (shift2 << 20);
+	histb_vpss_node_write(vpss, 0x3804, val);
+
+	th = clamp_t(u32, 12 + nl, 12, 48);
+	val = histb_vpss_node_read(vpss, 0x3808);
+	val = (val & ~GENMASK(23, 0)) | th | (th << 6) | (th << 12) | (th << 18);
+	histb_vpss_node_write(vpss, 0x3808, val);
+
+	val = histb_vpss_node_read(vpss, 0x3814);
+	histb_vpss_node_write(vpss, 0x3814,
+			      (val & ~GENMASK(7, 5)) | (shift1 << 5));
+
+	gain = clamp_t(u32, 32 + nl * 3, 32, 127);
+	histb_vpss_node_write(vpss, 0x3818,
+			      (gain << 24) | ((gain >> 1) << 16) |
+			      (gain << 8) | (gain >> 1));
+
+	tf_max = clamp_t(u32, 16 + nl / 2, 16, 31);
+	tf_word = tf_max | (tf_max << 5) | (tf_max << 10) |
+		  (tf_max << 15) | (tf_max << 20) | (tf_max << 25);
+	histb_vpss_node_write(vpss, 0x381c, tf_word);
+	histb_vpss_node_write(vpss, 0x3824, tf_word);
+
+	gth = clamp_t(u32, 8 + nl / 2, 8, 28);
+	val = histb_vpss_node_read(vpss, 0x3838);
+	val &= ~(GENMASK(22, 1));
+	val |= (gth << 1) | (gth << 6) | (gth << 12) | (gth << 17);
+	histb_vpss_node_write(vpss, 0x3838, val);
+
+	val = histb_vpss_node_read(vpss, 0x383c);
+	histb_vpss_node_write(vpss, 0x383c, (val & ~GENMASK(5, 1)) | (gth << 1));
+
+	for (i = 0; i < 16; i++) {
+		u32 base = (i & 7) * 4;
+		u32 w = 0;
+		unsigned int k;
+
+		for (k = 0; k < 4; k++) {
+			u32 idx = base + k;
+			u32 floor = clamp_t(int, 16 - (int)nl / 2, 4, 16);
+			u32 a = clamp_t(u32, floor + (idx * (31 - floor)) / 31,
+					4, 31);
+
+			w |= a << (k * 5);
+		}
+		histb_vpss_node_write(vpss, 0x3940 + i * 4, w);
+	}
+}
+
 static void histb_vpss_gk6323_nr_configure(struct histb_vpss *vpss,
 					   const struct histb_vpss_frame *frame,
 					   const struct histb_vpss_nr *nr,
 					   dma_addr_t nr_iova,
+					   dma_addr_t stt_iova,
+					   const struct histb_vpss_gk6323_pq_state *pq,
 					   u32 width, u32 height)
 {
 	dma_addr_t frame_in = nr->valid ?
@@ -2366,11 +2812,11 @@ static void histb_vpss_gk6323_nr_configure(struct histb_vpss *vpss,
 	dma_addr_t mad_in = mad_base + (nr->next ^ 1) * nr->mad_size;
 	dma_addr_t mad_out = mad_base + nr->next * nr->mad_size;
 	u32 ref_stride = nr->valid ? nr->stride : frame->input_stride;
+	u32 ctrl;
+	unsigned int i;
 
 	if (!nr->valid)
 		memset(nr->cpu + 2 * nr->frame_size, 0, 2 * nr->mad_size);
-	u32 ctrl;
-	unsigned int i;
 
 	if (width <= 720) {
 		for (i = 0; i < ARRAY_SIZE(histb_vpss_gk6323_tnr_sd_pq); i++)
@@ -2383,14 +2829,21 @@ static void histb_vpss_gk6323_nr_configure(struct histb_vpss *vpss,
 					      histb_vpss_gk6323_tnr_hd_pq[i].reg,
 					      histb_vpss_gk6323_tnr_hd_pq[i].val);
 	}
+	histb_vpss_gk6323_pq_apply_tnr(vpss, pq);
 
 	histb_vpss_node_write(vpss, GK6323_VPSS_TNR_CFG_ADDR,
 			      lower_32_bits(vpss->node_dma +
 					    GK6323_VPSS_TNR_PARAM_BASE));
-	histb_vpss_node_write(vpss, MV310_VPSS_STT_ADDR,
-			      lower_32_bits(vpss->stt_dma));
-	histb_vpss_node_write(vpss, GK6323_VPSS_WCH_BYPASS,
-			      GK6323_VPSS_WCH_STT_BYPASS);
+	if (stt_iova) {
+		histb_vpss_node_write(vpss, MV310_VPSS_STT_ADDR,
+				      lower_32_bits(stt_iova));
+		histb_vpss_node_write(vpss, GK6323_VPSS_WCH_BYPASS, 0);
+	} else {
+		histb_vpss_node_write(vpss, MV310_VPSS_STT_ADDR,
+				      lower_32_bits(vpss->stt_dma));
+		histb_vpss_node_write(vpss, GK6323_VPSS_WCH_BYPASS,
+				      GK6323_VPSS_WCH_STT_BYPASS);
+	}
 
 	/* RCHN[2] (P2) reads previous denoised reference frame via SMMU. */
 	histb_vpss_node_write(vpss, MV310_VPSS_P2_CTRL,
@@ -2657,7 +3110,8 @@ static void histb_vpss_gk6323_build_node(struct histb_vpss *vpss,
 					 const struct histb_vpss_frame *frame,
 					 dma_addr_t output_dma, u32 output_stride,
 					 const struct histb_vpss_transform *transform,
-					 dma_addr_t snr_mad_iova, u32 snr_mad_stride)
+					 dma_addr_t snr_mad_iova, u32 snr_mad_stride,
+					 dma_addr_t stt_iova)
 {
 	u32 iw = frame->input_width ?: frame->width;
 	u32 ih = frame->input_height ?: frame->height;
@@ -2665,39 +3119,91 @@ static void histb_vpss_gk6323_build_node(struct histb_vpss *vpss,
 	u32 oh = frame->height;
 	const struct v4l2_rect *crop = (transform && transform->crop.width) ?
 		&transform->crop : NULL;
-	u32 sw = crop ? crop->width : iw;
-	u32 sh = crop ? crop->height : ih;
-	bool do_crop = crop && (crop->left || crop->top ||
-				crop->width != iw || crop->height != ih);
+	bool tile = frame->input_layout == HISTB_VPSS_INPUT_GK6323_TILE;
+	bool packed_in = frame->input_packed_yuv ||
+		(transform && transform->input_format > HISTB_VPSS_SP422);
+	bool packed_out = frame->output_packed_yuv ||
+		(transform && transform->output_format > HISTB_VPSS_SP422);
+	bool in_422 = packed_in ||
+		(transform && transform->input_format == HISTB_VPSS_SP422);
+	bool out_422 = packed_out ||
+		(transform && transform->output_format == HISTB_VPSS_SP422);
+	bool read_10bit = tile ?
+		(frame->input_ten_bit &&
+		 (frame->output_ten_bit || frame->input_low_stride > 0)) :
+		frame->input_ten_bit;
+	bool lchdr = frame->lchdr_mode != HISTB_VPSS_LCHDR_OFF;
+	bool use_snr = transform && transform->snr && snr_mad_iova;
+	bool implicit_crop = frame->output_ten_bit && !crop &&
+		(ow < iw || oh < ih);
+	u32 sw = crop ? crop->width : (implicit_crop ? ow : iw);
+	u32 sh = crop ? crop->height : (implicit_crop ? oh : ih);
+	bool do_crop = implicit_crop ||
+		(crop && (crop->left || crop->top ||
+			  crop->width != iw || crop->height != ih));
 	bool do_scale = sw != ow || sh != oh;
+	bool cts10 = read_10bit && frame->output_ten_bit &&
+		!do_scale && !lchdr;
+	bool enable_zme;
 	u32 ctrl = HISTB_VPSS_CTRL_OUTPUT_EN;
 	u32 ctrl3 = 0;
-	u32 format = transform ? transform->input_format : HISTB_VPSS_SP420;
-	u32 channel_fmt = FIELD_PREP(GK6323_VPSS_CH_FORMAT, format);
-	u32 wch_ctrl = GK6323_VPSS_WCH_EN | channel_fmt;
-	u32 c_off = frame->input_c_offset ?: (frame->input_stride * ih);
-	u32 c_stride = frame->input_c_stride ?: frame->input_stride;
+	u32 rch_ctrl, wch_ctrl;
+	u32 rows = ALIGN(ih, frame->input_height_align ?: 1U);
+	u32 c_off = packed_in ? frame->input_y_offset :
+		(frame->input_c_offset ?: (frame->input_stride * rows));
+	u32 c_stride = packed_in ? frame->input_stride :
+		(frame->input_c_stride ?: frame->input_stride);
+	u8 in_order = frame->input_packed_order;
+	u8 out_order = frame->output_packed_order;
+	bool in_vu = packed_in ? false : frame->input_nv21;
+	bool out_vu = packed_out ? (out_order == 1) : frame->output_nv21;
 
 	memset(vpss->node, 0, HISTB_VPSS_NODE_SIZE);
 
-	/* 4-pixel mode is enabled when input width > 1920 or scaling down/up. */
-	if (iw > 1920 || do_scale)
+	/*
+	 * 802 vpss_sys_config_check (0x008212b4..0x0082150c):
+	 *   - FOUR_PIX is required for iw > 1920 and CTS10 10-bit output,
+	 *   - FOUR_PIX must remain 0 for PACKAGE input/output and SNR/TNR.
+	 */
+	if (!packed_in && !packed_out && !use_snr &&
+	    (iw > 1920 || frame->output_ten_bit || do_scale))
 		ctrl |= HISTB_VPSS_CTRL_FOUR_PIX;
 
-	if (do_crop || do_scale) {
+	if (cts10)
+		ctrl |= GK6323_VPSS_CTRL_BIT10_BYPASS;
+
+	/*
+	 * Enable ZME for scaling, 4:2:0 <-> 4:2:2 chroma conversion, or when
+	 * LCHDR runs under FOUR_PIX (802 vpss_sys_config_check @ 0x00821454).
+	 */
+	enable_zme = !cts10 && (do_scale || in_422 != out_422 ||
+				(lchdr && (ctrl & HISTB_VPSS_CTRL_FOUR_PIX)));
+
+	if (do_crop || enable_zme) {
 		ctrl3 |= HISTB_VPSS_CTRL3_VHD0_CROP_EN;
 		histb_vpss_node_write(vpss, GK6323_VPSS_VHD0_CROP_POS,
-				      do_crop ? (((u32)crop->top << 16) | crop->left) : 0);
+				      crop ? (((u32)crop->top << 16) |
+					      crop->left) : 0);
 		histb_vpss_node_write(vpss, GK6323_VPSS_VHD0_CROP_SIZE,
 				      ((sh - 1) << 16) | (sw - 1));
 	}
 
-	if (do_scale) {
-		u32 hratio = div_u64((u64)sw * HISTB_VPSS_ZME_H_RATIO_PRECISION, ow);
-		u32 vratio = div_u64((u64)sh * HISTB_VPSS_ZME_V_RATIO_PRECISION, oh);
+	if (enable_zme) {
+		u32 hratio = div_u64((u64)sw * HISTB_VPSS_ZME_H_RATIO_PRECISION,
+				     ow);
+		u32 vratio = div_u64((u64)sh * HISTB_VPSS_ZME_V_RATIO_PRECISION,
+				     oh);
 		u32 hcoef = histb_vpss_mv310_hcoef_offset(sw, ow);
 		u32 ccoef = histb_vpss_mv310_vcoef_offset(sw, ow);
 		u32 vcoef = histb_vpss_mv310_vcoef_offset(sh, oh);
+		u32 vsp = HISTB_VPSS_ZME_V_LUMA_EN |
+			  HISTB_VPSS_ZME_V_CHROMA_EN |
+			  HISTB_VPSS_ZME_V_LUMA_FIR_EN |
+			  HISTB_VPSS_ZME_V_CHROMA_FIR_EN;
+
+		/* 802 pq_hal_vpss_zme_reg_cfg: VSP[21]=1 for 4:2:0, 0 for 4:2:2. */
+		if (!out_422)
+			vsp |= HISTB_VPSS_ZME_FMT_420_OUT;
 
 		ctrl3 |= HISTB_VPSS_CTRL3_ZME_EN;
 		histb_vpss_node_write(vpss, GK6323_VPSS_VHD0_ZME_OSIZE,
@@ -2711,7 +3217,8 @@ static void histb_vpss_gk6323_build_node(struct histb_vpss *vpss,
 		histb_vpss_node_write(vpss, GK6323_VPSS_VHD0_SCL_CV,
 				      lower_32_bits(vpss->zme_coef_dma + vcoef));
 		histb_vpss_node_write(vpss, GK6323_VPSS_ZME_CFG_ADDR,
-				      lower_32_bits(vpss->node_dma + HISTB_VPSS_ZME_HSP));
+				      lower_32_bits(vpss->node_dma +
+						    HISTB_VPSS_ZME_HSP));
 		histb_vpss_node_write(vpss, HISTB_VPSS_ZME_HSP,
 				      HISTB_VPSS_ZME_H_LUMA_EN |
 				      HISTB_VPSS_ZME_H_CHROMA_EN |
@@ -2720,23 +3227,26 @@ static void histb_vpss_gk6323_build_node(struct histb_vpss *vpss,
 				      hratio);
 		histb_vpss_node_write(vpss, HISTB_VPSS_ZME_HL_OFFSET, 0);
 		histb_vpss_node_write(vpss, HISTB_VPSS_ZME_HC_OFFSET, 0);
-		histb_vpss_node_write(vpss, HISTB_VPSS_ZME_VSP,
-				      HISTB_VPSS_ZME_V_LUMA_EN |
-				      HISTB_VPSS_ZME_V_CHROMA_EN |
-				      HISTB_VPSS_ZME_V_LUMA_FIR_EN |
-				      HISTB_VPSS_ZME_V_CHROMA_FIR_EN |
-				      HISTB_VPSS_ZME_FMT_420_OUT);
+		histb_vpss_node_write(vpss, HISTB_VPSS_ZME_VSP, vsp);
 		histb_vpss_node_write(vpss, HISTB_VPSS_ZME_VSR, vratio);
 		histb_vpss_node_write(vpss, HISTB_VPSS_ZME_V_OFFSET, 0);
 	}
 
-	if (transform && transform->snr && snr_mad_iova) {
+	if (lchdr) {
+		histb_vpss_gk6323_configure_lchdr(vpss, frame->lchdr_mode,
+						  transform &&
+						  transform->lchdr_full_range);
+		ctrl |= GK6323_VPSS_CTRL_HDR_IN;
+	}
+
+	if (use_snr) {
 		unsigned int i;
 
 		for (i = 0; i < ARRAY_SIZE(histb_vpss_gk6323_snr_pq); i++)
 			histb_vpss_node_write(vpss,
 					      histb_vpss_gk6323_snr_pq[i].reg,
 					      histb_vpss_gk6323_snr_pq[i].val);
+		histb_vpss_gk6323_pq_apply_snr_db_dm(vpss, transform->pq_state);
 		histb_vpss_node_write(vpss, GK6323_VPSS_SNR_CFG_ADDR,
 				      lower_32_bits(vpss->node_dma +
 						    GK6323_VPSS_SNR_PARAM_BASE));
@@ -2752,35 +3262,97 @@ static void histb_vpss_gk6323_build_node(struct histb_vpss *vpss,
 			GK6323_VPSS_CTRL_MAD_VFIR_EN;
 	}
 
-	/* Always point STT at stt_dma and bypass SMMU (stock vpss_hal_set_2d_frame_node). */
-	histb_vpss_node_write(vpss, MV310_VPSS_STT_ADDR,
-			      lower_32_bits(vpss->stt_dma));
+	/*
+	 * Always keep STT_ADDR valid (never 0). When STT feedback is enabled,
+	 * clear WCH_BYPASS[7] so hardware writes real stats via SMMU.
+	 */
+	if (stt_iova) {
+		histb_vpss_node_write(vpss, MV310_VPSS_STT_ADDR,
+				      lower_32_bits(stt_iova));
+		histb_vpss_node_write(vpss, GK6323_VPSS_WCH_BYPASS, 0);
+	} else {
+		histb_vpss_node_write(vpss, MV310_VPSS_STT_ADDR,
+				      lower_32_bits(vpss->stt_dma));
+		histb_vpss_node_write(vpss, GK6323_VPSS_WCH_BYPASS,
+				      GK6323_VPSS_WCH_STT_BYPASS);
+	}
 	histb_vpss_node_write(vpss, HISTB_VPSS_CTRL, ctrl);
 	histb_vpss_node_write(vpss, HISTB_VPSS_CTRL3, ctrl3);
-	/* SMMU enabled (bypass = 0) for CUR Y/C read and VHD0 Y/C write; bypass STT. */
+	/* All RCHN channels (data, HFBC headers, low-2b planes) use SMMU. */
 	histb_vpss_node_write(vpss, GK6323_VPSS_RCH_BYPASS, 0);
-	histb_vpss_node_write(vpss, GK6323_VPSS_WCH_BYPASS,
-			      GK6323_VPSS_WCH_STT_BYPASS);
 
 	/* MAC config: non-secure prot=2, progressive img_pro_mode=0, burst=0. */
 	histb_vpss_node_write(vpss, MV310_VPSS_CHN_CFG,
 			      GK6323_VPSS_MAC_CFG_DEFAULT);
 
-	/* CUR and VHD0 use the same chroma subsampling. */
-	histb_vpss_node_write(vpss, MV310_VPSS_CF_CTRL,
-			      GK6323_VPSS_RCH_EN |
-			      GK6323_VPSS_RCH_LM_RMODE_PROG | channel_fmt);
+	/* RCHN_CF (0x5080): dbypass/hbypass/2b_bypass all 0 (SMMU enabled). */
+	rch_ctrl = GK6323_VPSS_RCH_EN | GK6323_VPSS_RCH_LM_RMODE_PROG |
+		   FIELD_PREP(GK6323_VPSS_CH_FORMAT,
+			      in_422 ? HISTB_VPSS_SP422 : HISTB_VPSS_SP420);
+	if (tile)
+		rch_ctrl |= FIELD_PREP(GK6323_VPSS_RCH_TYPE,
+				       GK6323_VPSS_DATA_TYPE_TILE);
+	else if (packed_in)
+		rch_ctrl |= FIELD_PREP(GK6323_VPSS_RCH_TYPE,
+				       GK6323_VPSS_DATA_TYPE_PACKAGE) |
+			    FIELD_PREP(GK6323_VPSS_RCH_ORDER, in_order);
+	if (read_10bit)
+		rch_ctrl |= FIELD_PREP(GK6323_VPSS_RCH_BITW, 1);
+	if (frame->input_hfbc)
+		rch_ctrl |= FIELD_PREP(GK6323_VPSS_RCH_DCMP, 1);
+
+	histb_vpss_node_write(vpss, MV310_VPSS_CF_CTRL, rch_ctrl);
 	histb_vpss_node_write(vpss, MV310_VPSS_CF_SIZE,
 			      ((ih - 1) << 16) | (iw - 1));
 	histb_vpss_node_write(vpss, MV310_VPSS_CF_Y,
-			      lower_32_bits(frame->input_dma + frame->input_y_offset));
+			      lower_32_bits(frame->input_dma +
+					    frame->input_y_offset));
 	histb_vpss_node_write(vpss, MV310_VPSS_CF_C,
 			      lower_32_bits(frame->input_dma + c_off));
 	histb_vpss_node_write(vpss, MV310_VPSS_CF_STRIDE,
 			      (c_stride << 16) | frame->input_stride);
 
-	/* VHD0 can exchange U and V independently of the sampling mode. */
-	if (frame->input_nv21 != frame->output_nv21)
+	if (frame->input_hfbc) {
+		histb_vpss_node_write(vpss, GK6323_VPSS_RCH_HEAD_Y,
+				      lower_32_bits(frame->input_dma +
+						    frame->input_head_y_offset));
+		histb_vpss_node_write(vpss, GK6323_VPSS_RCH_HEAD_C,
+				      lower_32_bits(frame->input_dma +
+						    frame->input_head_c_offset));
+		histb_vpss_node_write(vpss, GK6323_VPSS_RCH_HEAD_STRIDE,
+				      (frame->input_head_stride << 16) |
+				      frame->input_head_stride);
+	}
+
+	if (tile && read_10bit) {
+		histb_vpss_node_write(vpss, MV310_VPSS_CF_LOW_Y,
+				      lower_32_bits(frame->input_dma +
+						    frame->input_low_y_offset));
+		histb_vpss_node_write(vpss, MV310_VPSS_CF_LOW_C,
+				      lower_32_bits(frame->input_dma +
+						    frame->input_low_c_offset));
+		histb_vpss_node_write(vpss, MV310_VPSS_CF_LOW_STRIDE,
+				      (frame->input_low_stride << 16) |
+				      frame->input_low_stride);
+	}
+
+	/* WCHN_OUT0 (0x5800): linear 4:2:0/4:2:2, packed 4:2:2, or CTS10 10-bit. */
+	wch_ctrl = GK6323_VPSS_WCH_EN |
+		   FIELD_PREP(GK6323_VPSS_CH_FORMAT,
+			      out_422 ? HISTB_VPSS_SP422 : HISTB_VPSS_SP420);
+	if (packed_out)
+		wch_ctrl |= FIELD_PREP(GK6323_VPSS_WCH_TYPE,
+				       GK6323_VPSS_DATA_TYPE_PACKAGE);
+	if (frame->output_ten_bit) {
+		wch_ctrl |= FIELD_PREP(GK6323_VPSS_WCH_BITW, 1);
+		if (cts10)
+			wch_ctrl |= GK6323_VPSS_WCH_CTS10;
+	} else if (read_10bit) {
+		/* Enable hardware dithering for 10-bit -> 8-bit conversion. */
+		wch_ctrl |= GK6323_VPSS_WCH_DITHER_EN |
+			    GK6323_VPSS_WCH_DITHER_MODE;
+	}
+	if (in_vu != out_vu)
 		wch_ctrl |= GK6323_VPSS_WCH_UV_INVERT;
 	if (transform) {
 		if (transform->flips & HISTB_VPSS_OUTPUT_MIRROR)
@@ -2794,7 +3366,8 @@ static void histb_vpss_gk6323_build_node(struct histb_vpss *vpss,
 	histb_vpss_node_write(vpss, MV310_VPSS_OUT_Y,
 			      lower_32_bits(output_dma));
 	histb_vpss_node_write(vpss, MV310_VPSS_OUT_C,
-			      lower_32_bits(output_dma + output_stride * oh));
+			      lower_32_bits(packed_out ? output_dma :
+					    output_dma + output_stride * oh));
 	histb_vpss_node_write(vpss, MV310_VPSS_OUT_STRIDE,
 			      (output_stride << 16) | output_stride);
 	histb_vpss_node_write(vpss, HISTB_VPSS_NEXT, 0);
@@ -3162,12 +3735,14 @@ int histb_vpss_dei(struct histb_vpss *vpss,
 
 	if (frame->pq.sharpness && frame->pq.sharpness != 50) {
 		u32 boost = (frame->pq.sharpness > 50) ? (frame->pq.sharpness - 50) : 0;
+
 		histb_vpss_node_write(vpss, HISTB_VPSS_DEI_PARAM_BASE + 0x08,
 				      0xfec00200u + (boost << 8));
 	}
 	if (frame->pq.brightness && frame->pq.brightness != 50) {
 		s32 b_offset = ((s32)frame->pq.brightness - 50) * 4;
 		u32 bk = 0x02080200;
+
 		if (b_offset > 0)
 			bk += (u32)b_offset;
 		else
@@ -3390,6 +3965,7 @@ int histb_vpss_dei(struct histb_vpss *vpss,
 	       vpss->regs + HISTB_VPSS_VHD0CROP_SIZE);
 	/* Publish the complete node before starting the engine. */
 	writel(lower_32_bits(vpss->node_dma), vpss->regs + HISTB_VPSS_NEXT);
+	/* Order PNEXT write before starting the engine. */
 	wmb();
 	writel(1, vpss->regs + HISTB_VPSS_START);
 	/* Match VPSS_DRV_Set_VPSS_PNEXT()'s posted-write readback. */
@@ -3504,6 +4080,7 @@ unlock:
 	mutex_unlock(&vpss->lock);
 	return ret;
 }
+EXPORT_SYMBOL_GPL(histb_vpss_dei);
 
 
 static bool histb_vpss_cv200_scale_valid(u32 iw, u32 ih, u32 ow, u32 oh)
@@ -3738,16 +4315,390 @@ static int histb_vpss_gk6323_rotate(struct histb_vpss *vpss,
 	return histb_vpss_submit(vpss);
 }
 
+static int histb_vpss_gk6323_process(struct histb_vpss *vpss,
+				     const struct histb_vpss_frame *frame,
+				     struct histb_vpss_nr *nr,
+				     const struct histb_vpss_transform *transform)
+{
+	struct histb_media_smmu_mapping input_map = { }, output_map = { };
+	struct histb_media_smmu_mapping nr_map = { }, snr_mad_map = { };
+	struct histb_media_smmu_mapping stt_map = { };
+	struct histb_vpss_frame mapped_frame;
+	struct histb_vpss_gk6323_pq_state *pq_state =
+		transform ? transform->pq_state : NULL;
+	const struct v4l2_rect *crop =
+		(transform && transform->crop.width) ? &transform->crop : NULL;
+	u32 rotate = transform ? transform->rotation : 0;
+	bool use_snr = transform && transform->snr;
+	bool tile, linear, packed_in, packed_out, in_sp422, out_sp422;
+	bool read_10bit, direct_output, use_stt;
+	bool nr_mapped = false, snr_mad_mapped = false, stt_mapped = false;
+	bool pm_active = false, need_reset = false;
+	u32 iw, ih, ow, oh, sw, sh, halign, rows, crows;
+	u32 min_in_stride, c_stride, c_off, min_out_stride;
+	u32 output_stride, snr_mad_stride = 0;
+	size_t required_output_size, map_output_size;
+	dma_addr_t output_dma, stt_iova = 0;
+	int ret;
+
+	if (!frame)
+		return -EINVAL;
+	tile = frame->input_layout == HISTB_VPSS_INPUT_GK6323_TILE;
+	linear = frame->input_layout == HISTB_VPSS_INPUT_GK6323_LINEAR;
+	if (!tile && !linear)
+		return -EOPNOTSUPP;
+	if (frame->lchdr_mode > HISTB_VPSS_LCHDR_HLG_TO_SDR)
+		return -EINVAL;
+
+	packed_in = frame->input_packed_yuv ||
+		(transform && transform->input_format > HISTB_VPSS_SP422);
+	packed_out = frame->output_packed_yuv ||
+		(transform && transform->output_format > HISTB_VPSS_SP422);
+	in_sp422 = !packed_in && transform &&
+		transform->input_format == HISTB_VPSS_SP422;
+	out_sp422 = !packed_out && transform &&
+		transform->output_format == HISTB_VPSS_SP422;
+
+	iw = frame->input_width ?: frame->width;
+	ih = frame->input_height ?: frame->height;
+	ow = frame->width;
+	oh = frame->height;
+	if (!iw || !ih || !ow || !oh || !frame->input_stride ||
+	    iw < 32 || iw > 4096 || ih < 16 || ih > 2304 ||
+	    ow < 32 || ow > 4096 || oh < 8 || oh > 2304 ||
+	    ((iw | ow) & 3) || ((ih | oh) & 1))
+		return -EINVAL;
+
+	halign = frame->input_height_align ?: (tile ? 64U : 1U);
+	if (!is_power_of_2(halign) || halign > 256 || (tile && halign < 16))
+		return -EINVAL;
+	if ((frame->input_hfbc && (ih & 3)) || (iw > 1920 && (ih & 3)))
+		return -EINVAL;
+
+	if (packed_in && (!linear || frame->input_ten_bit || frame->input_hfbc ||
+			  rotate || nr || use_snr || iw > 1920 ||
+			  frame->input_packed_order > 2))
+		return -EINVAL;
+	if (packed_out && (frame->output_ten_bit || frame->output_packed_ten_bit ||
+			   rotate || nr || use_snr || ow > 1920 ||
+			   frame->output_packed_order > 2))
+		return -EINVAL;
+	if (frame->input_hfbc && (!tile || packed_in || in_sp422 ||
+				  rotate || nr || use_snr))
+		return -EINVAL;
+	if (frame->output_ten_bit) {
+		if (!frame->input_ten_bit || packed_out || out_sp422 ||
+		    rotate || nr || use_snr)
+			return -EOPNOTSUPP;
+		if (crop) {
+			if (crop->width != ow || crop->height != oh)
+				return -EOPNOTSUPP;
+		} else if (ow > iw || oh > ih) {
+			return -EOPNOTSUPP;
+		}
+	}
+	if (frame->output_packed_ten_bit &&
+	    (!frame->output_ten_bit || !frame->output_dma ||
+	     !IS_ALIGNED(frame->output_dma, 64) ||
+	     frame->output_stride != histb_vpss_output_stride(frame)))
+		return -EOPNOTSUPP;
+
+	if (rotate) {
+		if (!linear || packed_in || packed_out || in_sp422 || out_sp422 ||
+		    frame->input_ten_bit || frame->output_ten_bit ||
+		    frame->input_hfbc ||
+		    frame->lchdr_mode != HISTB_VPSS_LCHDR_OFF ||
+		    frame->input_nv21 != frame->output_nv21 ||
+		    (rotate != 90 && rotate != 270) ||
+		    nr || use_snr || crop ||
+		    iw > HISTB_VPSS_CV200_MAX_WIDTH ||
+		    ih > HISTB_VPSS_CV200_MAX_HEIGHT ||
+		    !histb_vpss_rotation_valid(iw, ih, ow, oh))
+			return -EINVAL;
+	} else if (!frame->output_ten_bit) {
+		sw = crop ? crop->width : iw;
+		sh = crop ? crop->height : ih;
+		if (!histb_vpss_cv200_scale_valid(sw, sh, ow, oh))
+			return -EINVAL;
+	}
+
+	if ((nr || use_snr) &&
+	    (iw > HISTB_VPSS_CV200_MAX_WIDTH ||
+	     ih > HISTB_VPSS_CV200_MAX_HEIGHT ||
+	     in_sp422 || out_sp422 ||
+	     frame->input_ten_bit || frame->output_ten_bit))
+		return -EINVAL;
+
+	read_10bit = tile ?
+		(frame->input_ten_bit &&
+		 (frame->output_ten_bit || frame->input_low_stride > 0)) :
+		frame->input_ten_bit;
+	rows = ALIGN(ih, halign);
+	crows = in_sp422 ? rows : rows / 2;
+	min_in_stride = packed_in ? iw * 2 :
+		(!tile && frame->input_ten_bit ? DIV_ROUND_UP(iw, 4) * 5 : iw);
+	c_stride = packed_in ? frame->input_stride :
+		(frame->input_c_stride ?: frame->input_stride);
+	c_off = packed_in ? frame->input_y_offset :
+		(frame->input_c_offset ?: frame->input_stride * rows);
+
+	if (frame->input_stride < min_in_stride || frame->input_stride > U16_MAX ||
+	    !IS_ALIGNED(frame->input_stride, tile ? 64 : 16) ||
+	    c_stride < min_in_stride || c_stride > U16_MAX ||
+	    !IS_ALIGNED(c_stride, 16) ||
+	    !frame->input_size || upper_32_bits(frame->input_dma))
+		return -EINVAL;
+	if (!histb_vpss_dma_valid(vpss, frame->input_dma, frame->input_size))
+		return -ERANGE;
+	if (!histb_vpss_mv310_plane_valid(frame, frame->input_y_offset,
+					  frame->input_stride, rows) ||
+	    (!packed_in && !histb_vpss_mv310_plane_valid(frame, c_off,
+							 c_stride, crows)))
+		return -ERANGE;
+	if (frame->input_hfbc &&
+	    (!frame->input_head_stride || frame->input_head_stride > U16_MAX ||
+	     !IS_ALIGNED(frame->input_head_stride, 16) ||
+	     !histb_vpss_mv310_plane_valid(frame, frame->input_head_y_offset,
+					   frame->input_head_stride, rows / 2) ||
+	     !histb_vpss_mv310_plane_valid(frame, frame->input_head_c_offset,
+					   frame->input_head_stride, crows / 2)))
+		return -EINVAL;
+	if (tile && read_10bit &&
+	    (frame->input_low_stride < DIV_ROUND_UP(iw, 4) ||
+	     frame->input_low_stride > U16_MAX ||
+	     !IS_ALIGNED(frame->input_low_stride, 16) ||
+	     !histb_vpss_mv310_plane_valid(frame, frame->input_low_y_offset,
+					   frame->input_low_stride, rows) ||
+	     !histb_vpss_mv310_plane_valid(frame, frame->input_low_c_offset,
+					   frame->input_low_stride, crows)))
+		return -EINVAL;
+
+	min_out_stride = frame->output_packed_ten_bit ?
+		histb_vpss_output_stride(frame) :
+		(frame->output_ten_bit || packed_out) ? ow * 2 : ow;
+	if (frame->output_stride < min_out_stride ||
+	    frame->output_stride > U16_MAX || upper_32_bits(frame->output_dma))
+		return -EINVAL;
+	if (packed_out) {
+		required_output_size = (size_t)frame->output_stride * oh;
+	} else if (out_sp422) {
+		if (oh & 3)
+			return -EINVAL;
+		required_output_size = (size_t)frame->output_stride * oh * 2;
+	} else {
+		ret = histb_vpss_output_size(frame, &required_output_size);
+		if (ret)
+			return ret;
+	}
+	if (frame->output_size < required_output_size)
+		return -EINVAL;
+
+	direct_output = (!frame->output_ten_bit ||
+			 frame->output_packed_ten_bit) && frame->output_dma;
+	if (direct_output) {
+		if (!IS_ALIGNED(frame->output_stride, 16) ||
+		    !IS_ALIGNED(frame->output_dma, 16))
+			return -EINVAL;
+		if (!histb_vpss_dma_valid(vpss, frame->output_dma,
+					  required_output_size))
+			return -ERANGE;
+		if (frame->input_dma < frame->output_dma + required_output_size &&
+		    frame->output_dma < frame->input_dma + frame->input_size)
+			return -EINVAL;
+	} else {
+		if (!frame->output_cpu || packed_out || out_sp422)
+			return -EINVAL;
+		if (histb_vpss_output_stride(frame) > U16_MAX)
+			return -ERANGE;
+	}
+
+	use_stt = nr != NULL || use_snr;
+
+	mutex_lock(&vpss->lock);
+	if (vpss->quiescing) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+	if (direct_output) {
+		output_dma = frame->output_dma;
+		output_stride = frame->output_stride;
+		map_output_size = required_output_size;
+	} else {
+		ret = histb_vpss_prepare_staging(vpss, frame);
+		if (ret)
+			goto unlock;
+		output_dma = vpss->staging_dma;
+		output_stride = histb_vpss_output_stride(frame);
+		map_output_size = (size_t)output_stride * oh * 3 / 2;
+	}
+
+	ret = histb_media_smmu_map_phys(&vpss->smmu, frame->input_dma,
+					frame->input_size, SZ_4K, &input_map);
+	if (ret)
+		goto unlock;
+	ret = histb_media_smmu_map_phys(&vpss->smmu, output_dma,
+					map_output_size, SZ_4K, &output_map);
+	if (ret)
+		goto unmap_input;
+
+	if (nr) {
+		ret = histb_media_smmu_map_phys(&vpss->smmu, nr->dma,
+						histb_vpss_nr_size(nr),
+						SZ_4K, &nr_map);
+		if (ret)
+			goto unmap_output;
+		nr_mapped = true;
+	} else if (use_snr) {
+		ret = histb_vpss_prepare_snr_mad(vpss, iw, ih, &snr_mad_stride);
+		if (ret)
+			goto unmap_output;
+		ret = histb_media_smmu_map_phys(&vpss->smmu, vpss->snr_mad_dma,
+						vpss->snr_mad_size,
+						SZ_4K, &snr_mad_map);
+		if (ret)
+			goto unmap_output;
+		snr_mad_mapped = true;
+	}
+	if (use_stt) {
+		ret = histb_media_smmu_map_phys(&vpss->smmu, vpss->stt_dma,
+						GK6323_VPSS_STT_W_SIZE,
+						SZ_4K, &stt_map);
+		if (ret)
+			goto unmap_aux;
+		stt_mapped = true;
+		stt_iova = stt_map.iova;
+	}
+
+	mapped_frame = *frame;
+	mapped_frame.input_dma = input_map.iova;
+	mapped_frame.input_height_align = halign;
+	output_dma = output_map.iova;
+
+	ret = pm_runtime_resume_and_get(vpss->dev);
+	if (ret < 0)
+		goto cleanup_mapping;
+	pm_active = true;
+	if (vpss->engine_faulted) {
+		ret = -EIO;
+		goto cleanup_mapping;
+	}
+
+	if (rotate) {
+		ret = histb_vpss_gk6323_rotate(vpss, &mapped_frame,
+					       output_dma, output_stride,
+					       rotate);
+	} else if (nr && use_snr) {
+		/*
+		 * GK6323 TNR and SNR share Solo RCHN[5] (MAD read) and cannot
+		 * run in one pass. Run TNR first (producing RFR, MAD, and MCNR
+		 * STT), update PQ state from STT, then run the SNR pass.
+		 */
+		struct histb_vpss_transform pass1_xform = *transform;
+		struct histb_vpss_frame pass2_frame = mapped_frame;
+		dma_addr_t rfr_out = nr_map.iova + nr->next * nr->frame_size;
+		dma_addr_t mad_out = nr_map.iova + 2 * nr->frame_size +
+				     nr->next * nr->mad_size;
+
+		pass1_xform.snr = false;
+		if (vpss->stt_cpu)
+			memset(vpss->stt_cpu + GK6323_VPSS_STT_DB_CNT_OFF, 0,
+			       0x320);
+		histb_vpss_gk6323_build_node(vpss, &mapped_frame, output_dma,
+					     output_stride, &pass1_xform,
+					     0, 0, stt_iova);
+		histb_vpss_gk6323_nr_configure(vpss, &mapped_frame, nr,
+					       nr_map.iova, stt_iova,
+					       pq_state, iw, ih);
+		ret = histb_vpss_submit(vpss);
+		if (!ret) {
+			histb_vpss_gk6323_pq_update_from_stt(vpss, pq_state, iw);
+			pass2_frame.input_layout = HISTB_VPSS_INPUT_GK6323_LINEAR;
+			pass2_frame.input_dma = rfr_out;
+			pass2_frame.input_y_offset = 0;
+			pass2_frame.input_c_offset = 0;
+			pass2_frame.input_stride = nr->stride;
+			pass2_frame.input_c_stride = 0;
+			pass2_frame.input_height_align = 1;
+			pass2_frame.input_hfbc = false;
+			if (vpss->stt_cpu)
+				memset(vpss->stt_cpu +
+				       GK6323_VPSS_STT_DB_CNT_OFF, 0, 0x320);
+			histb_vpss_gk6323_build_node(vpss, &pass2_frame,
+						     output_dma, output_stride,
+						     transform, mad_out,
+						     nr->mad_stride * 2,
+						     stt_iova);
+			ret = histb_vpss_submit(vpss);
+			if (!ret)
+				histb_vpss_gk6323_pq_update_from_stt(vpss,
+								     pq_state,
+								     iw);
+		}
+	} else {
+		if (use_stt && vpss->stt_cpu)
+			memset(vpss->stt_cpu + GK6323_VPSS_STT_DB_CNT_OFF, 0,
+			       0x320);
+		histb_vpss_gk6323_build_node(vpss, &mapped_frame, output_dma,
+					     output_stride, transform,
+					     snr_mad_map.iova, snr_mad_stride,
+					     stt_iova);
+		if (nr)
+			histb_vpss_gk6323_nr_configure(vpss, &mapped_frame, nr,
+						       nr_map.iova, stt_iova,
+						       pq_state, iw, ih);
+		if (!direct_output)
+			dma_sync_single_for_device(vpss->dev,
+						   vpss->staging_dma,
+						   vpss->staging_size,
+						   DMA_FROM_DEVICE);
+		ret = histb_vpss_submit(vpss);
+		if (!ret && use_stt)
+			histb_vpss_gk6323_pq_update_from_stt(vpss, pq_state, iw);
+		if (!ret && !direct_output) {
+			dma_sync_single_for_cpu(vpss->dev, vpss->staging_dma,
+						vpss->staging_size,
+						DMA_FROM_DEVICE);
+			if (frame->output_ten_bit)
+				histb_vpss_unpack_p010(vpss, frame);
+			else
+				histb_vpss_copy_nv12(vpss, frame);
+		}
+	}
+	need_reset = ret != 0;
+
+cleanup_mapping:
+	if (need_reset)
+		histb_vpss_reset(vpss);
+	if (pm_active) {
+		pm_runtime_mark_last_busy(vpss->dev);
+		pm_runtime_put_autosuspend(vpss->dev);
+	}
+	if (stt_mapped)
+		histb_media_smmu_unmap(&stt_map);
+unmap_aux:
+	if (snr_mad_mapped)
+		histb_media_smmu_unmap(&snr_mad_map);
+	if (nr_mapped)
+		histb_media_smmu_unmap(&nr_map);
+unmap_output:
+	histb_media_smmu_unmap(&output_map);
+unmap_input:
+	histb_media_smmu_unmap(&input_map);
+unlock:
+	if (nr) {
+		nr->valid = !ret;
+		if (!ret)
+			nr->next ^= 1;
+	}
+	mutex_unlock(&vpss->lock);
+	return ret;
+}
+
 static int histb_vpss_process(struct histb_vpss *vpss,
 			      const struct histb_vpss_frame *frame,
 			      struct histb_vpss_nr *nr,
 			      const struct histb_vpss_transform *transform)
 {
-	struct histb_media_smmu_mapping input_map = { }, output_map = { };
-	struct histb_media_smmu_mapping nr_map = { }, snr_mad_map = { };
-	struct histb_vpss_frame mapped_frame;
-	const struct histb_vpss_frame *hwframe = frame;
-	u32 snr_mad_stride = 0;
 	size_t required_input_size;
 	size_t required_output_size;
 	u32 input_width;
@@ -3759,9 +4710,6 @@ static int histb_vpss_process(struct histb_vpss *vpss,
 	bool linear;
 	bool uhd;
 	bool direct_output;
-	bool gk_mapped = false;
-	bool gk_nr_mapped = false;
-	bool gk_snr_mad_mapped = false;
 	bool pm_active = false;
 	bool need_reset = false;
 	dma_addr_t output_dma;
@@ -3771,12 +4719,8 @@ static int histb_vpss_process(struct histb_vpss *vpss,
 	if (vpss && vpss->backend->detile)
 		return vpss->backend->detile(vpss, frame);
 
-	if (vpss && vpss->backend->gk6323 &&
-	    (!frame || frame->input_layout != HISTB_VPSS_INPUT_GK6323_LINEAR ||
-	     frame->input_ten_bit || frame->output_ten_bit ||
-	     frame->output_packed_ten_bit || frame->input_packed_yuv ||
-	     frame->output_packed_yuv))
-		return -EOPNOTSUPP;
+	if (vpss && vpss->backend->gk6323)
+		return histb_vpss_gk6323_process(vpss, frame, nr, transform);
 
 	if (!vpss || !frame || !frame->width || !frame->height ||
 	    !frame->input_stride || frame->width & 3 ||
@@ -3796,12 +4740,9 @@ static int histb_vpss_process(struct histb_vpss *vpss,
 						      crop ? crop->height : input_height,
 						      frame->width, frame->height)))
 		return -EINVAL;
-	linear = frame->input_layout == HISTB_VPSS_INPUT_CV200_LINEAR ||
-		  frame->input_layout == HISTB_VPSS_INPUT_GK6323_LINEAR;
+	linear = frame->input_layout == HISTB_VPSS_INPUT_CV200_LINEAR;
 	uhd = linear && histb_vpss_cv200_uhd_input(input_width, input_height);
 	if (rotate && (!linear || uhd || (rotate != 90 && rotate != 270) ||
-		       (vpss->backend->gk6323 &&
-			frame->input_nv21 != frame->output_nv21) ||
 		       !histb_vpss_rotation_valid(input_width, input_height,
 						 frame->width, frame->height)))
 		return -EINVAL;
@@ -3908,53 +4849,6 @@ static int histb_vpss_process(struct histb_vpss *vpss,
 		output_dma = vpss->staging_dma;
 		output_stride = histb_vpss_output_stride(frame);
 	}
-	if (vpss->backend->gk6323) {
-		ret = histb_media_smmu_map_phys(&vpss->smmu, frame->input_dma,
-					required_input_size, SZ_4K, &input_map);
-		if (ret)
-			goto unlock;
-		ret = histb_media_smmu_map_phys(&vpss->smmu, output_dma,
-					required_output_size, SZ_4K, &output_map);
-		if (ret) {
-			histb_media_smmu_unmap(&input_map);
-			goto unlock;
-		}
-		if (nr) {
-			ret = histb_media_smmu_map_phys(&vpss->smmu, nr->dma,
-							histb_vpss_nr_size(nr),
-							SZ_4K, &nr_map);
-			if (ret) {
-				histb_media_smmu_unmap(&output_map);
-				histb_media_smmu_unmap(&input_map);
-				goto unlock;
-			}
-			gk_nr_mapped = true;
-		} else if (transform && transform->snr) {
-			ret = histb_vpss_prepare_snr_mad(vpss, input_width,
-							 input_height,
-							 &snr_mad_stride);
-			if (ret) {
-				histb_media_smmu_unmap(&output_map);
-				histb_media_smmu_unmap(&input_map);
-				goto unlock;
-			}
-			ret = histb_media_smmu_map_phys(&vpss->smmu,
-							vpss->snr_mad_dma,
-							vpss->snr_mad_size,
-							SZ_4K, &snr_mad_map);
-			if (ret) {
-				histb_media_smmu_unmap(&output_map);
-				histb_media_smmu_unmap(&input_map);
-				goto unlock;
-			}
-			gk_snr_mad_mapped = true;
-		}
-		mapped_frame = *frame;
-		mapped_frame.input_dma = input_map.iova;
-		output_dma = output_map.iova;
-		hwframe = &mapped_frame;
-		gk_mapped = true;
-	}
 
 	ret = pm_runtime_resume_and_get(vpss->dev);
 	if (ret < 0)
@@ -3966,79 +4860,19 @@ static int histb_vpss_process(struct histb_vpss *vpss,
 	}
 
 	if (rotate) {
-		if (vpss->backend->gk6323)
-			ret = histb_vpss_gk6323_rotate(vpss, hwframe,
-						       output_dma,
-						       output_stride, rotate);
-		else
-			ret = histb_vpss_rotate(vpss, frame, rotate);
+		ret = histb_vpss_rotate(vpss, frame, rotate);
 	} else {
-		if (vpss->backend->gk6323 && nr && transform && transform->snr) {
-			/*
-			 * GK6323 TNR and SNR share Solo RCHN[5] (MAD read) and
-			 * cannot run in a single node pass. Run TNR first (producing
-			 * the denoised RFR frame and real MAD) then feed both into
-			 * a second SNR pass.
-			 */
-			struct histb_vpss_transform pass1_xform = *transform;
-			struct histb_vpss_frame pass2_frame = *hwframe;
-			dma_addr_t rfr_out = nr_map.iova + nr->next * nr->frame_size;
-			dma_addr_t mad_out = nr_map.iova + 2 * nr->frame_size +
-					     nr->next * nr->mad_size;
-
-			pass1_xform.snr = false;
-			histb_vpss_gk6323_build_node(vpss, hwframe, output_dma,
-						     output_stride,
-						     &pass1_xform, 0, 0);
-			histb_vpss_gk6323_nr_configure(vpss, hwframe, nr,
-						       nr_map.iova,
-						       input_width,
-						       input_height);
-			ret = histb_vpss_submit(vpss);
-			if (!ret) {
-				pass2_frame.input_dma = rfr_out;
-				pass2_frame.input_y_offset = 0;
-				pass2_frame.input_c_offset = 0;
-				pass2_frame.input_stride = nr->stride;
-				pass2_frame.input_c_stride = 0;
-				histb_vpss_gk6323_build_node(vpss, &pass2_frame,
-							     output_dma,
-							     output_stride,
-							     transform, mad_out,
-							     nr->mad_stride * 2);
-				ret = histb_vpss_submit(vpss);
-			}
-		} else {
-			if (vpss->backend->gk6323)
-				histb_vpss_gk6323_build_node(vpss, hwframe,
-							     output_dma,
-							     output_stride,
-							     transform,
-							     snr_mad_map.iova,
-							     snr_mad_stride);
-			else
-				histb_vpss_build_node(vpss, frame, output_dma,
-						      output_stride, !!nr,
-						      transform);
-			if (nr) {
-				if (vpss->backend->gk6323)
-					histb_vpss_gk6323_nr_configure(vpss,
-								       hwframe, nr,
-								       nr_map.iova,
-								       input_width,
-								       input_height);
-				else
-					histb_vpss_nr_configure(vpss, frame, nr,
-								input_width,
-								input_height);
-			}
-			if (!direct_output)
-				dma_sync_single_for_device(vpss->dev,
-							   vpss->staging_dma,
-							   vpss->staging_size,
-							   DMA_FROM_DEVICE);
-			ret = histb_vpss_submit(vpss);
-		}
+		histb_vpss_build_node(vpss, frame, output_dma,
+				      output_stride, !!nr, transform);
+		if (nr)
+			histb_vpss_nr_configure(vpss, frame, nr,
+						input_width, input_height);
+		if (!direct_output)
+			dma_sync_single_for_device(vpss->dev,
+						   vpss->staging_dma,
+						   vpss->staging_size,
+						   DMA_FROM_DEVICE);
+		ret = histb_vpss_submit(vpss);
 		if (!ret && !direct_output) {
 			dma_sync_single_for_cpu(vpss->dev, vpss->staging_dma,
 						vpss->staging_size, DMA_FROM_DEVICE);
@@ -4052,14 +4886,6 @@ static int histb_vpss_process(struct histb_vpss *vpss,
 cleanup_mapping:
 	if (need_reset)
 		histb_vpss_reset(vpss);
-	if (gk_snr_mad_mapped)
-		histb_media_smmu_unmap(&snr_mad_map);
-	if (gk_nr_mapped)
-		histb_media_smmu_unmap(&nr_map);
-	if (gk_mapped) {
-		histb_media_smmu_unmap(&output_map);
-		histb_media_smmu_unmap(&input_map);
-	}
 	if (pm_active) {
 		pm_runtime_mark_last_busy(vpss->dev);
 		pm_runtime_put_autosuspend(vpss->dev);
@@ -4080,7 +4906,6 @@ int histb_vpss_detile(struct histb_vpss *vpss, const struct histb_vpss_frame *fr
 	return histb_vpss_process(vpss, frame, NULL, NULL);
 }
 EXPORT_SYMBOL_GPL(histb_vpss_detile);
-EXPORT_SYMBOL_GPL(histb_vpss_dei);
 
 struct histb_vpss_mcdi_strip {
 	u32 in_off;
@@ -4405,8 +5230,10 @@ static void histb_vpss_mcdi_node(struct histb_vpss *vpss, const struct histb_vps
 	if (field->bottom)
 		ctrl |= HISTB_VPSS_CTRL_BFIELD_MODE;
 
-	/* The BSP startup blits NEXT2 before reading the four fields. Our
-	 * CAPTURE buffers are already linear, so use the original address. */
+	/*
+	 * The BSP startup blits NEXT2 before reading the four fields. Our
+	 * CAPTURE buffers are already linear, so use the original address.
+	 */
 	histb_vpss_build_node(vpss, &frame, output, dei->output_stride, true, NULL);
 	histb_vpss_node_write(vpss, HISTB_VPSS_CTRL, ctrl);
 	histb_vpss_node_write(vpss, HISTB_VPSS_REFSIZE,
@@ -4425,8 +5252,10 @@ static void histb_vpss_mcdi_node(struct histb_vpss *vpss, const struct histb_vps
 		u32 reg = ctrl_regs[i], stride = raw ? dei->stride : pitch;
 		unsigned int slot = h + i;
 
-		/* Cold start: [new,new,new,new], [old,old,old,new],
-		 * then [old,old,prev,new]; the normal ring takes over next. */
+		/*
+		 * Cold start: [new,new,new,new], [old,old,old,new],
+		 * then [old,old,prev,new]; the normal ring takes over next.
+		 */
 		if (prime && ((h == 1 && i < 3) || (h == 2 && i < 2)))
 			slot = 3;
 		histb_vpss_dei_field(vpss, reg, reg + 4, reg + 8, reg + 12,
@@ -5125,6 +5954,7 @@ struct histb_vpss_ctx {
 	struct v4l2_ctrl *rotate;
 	struct histb_vpss_transform transform;
 	struct histb_vpss_nr nr;
+	struct histb_vpss_gk6323_pq_state pq_state;
 	struct histb_vpss_mcdi *mcdi;
 	void *dei_prev_cpu;
 	dma_addr_t dei_prev_dma;
@@ -5245,6 +6075,49 @@ static void histb_vpss_grab_controls(struct histb_vpss_ctx *ctx, bool grab)
 	v4l2_ctrl_grab(ctx->rotate, grab);
 }
 
+static bool histb_vpss_is_packed(u32 fourcc)
+{
+	return fourcc == V4L2_PIX_FMT_YUYV ||
+	       fourcc == V4L2_PIX_FMT_YVYU ||
+	       fourcc == V4L2_PIX_FMT_UYVY;
+}
+
+static u8 histb_vpss_packed_order(u32 fourcc)
+{
+	switch (fourcc) {
+	case V4L2_PIX_FMT_YVYU:
+		return 1;
+	case V4L2_PIX_FMT_UYVY:
+		return 2;
+	default:
+		return 0;
+	}
+}
+
+static u32 histb_vpss_gk6323_vdh_pitch(u32 width)
+{
+	if (width & 255U)
+		return (width & ~255U) + ((width & 256U) ? 512U : 256U);
+	return width;
+}
+
+static u8 histb_vpss_gk6323_lchdr_mode(const struct v4l2_pix_format *src,
+				       const struct v4l2_pix_format *dst)
+{
+	if (src->xfer_func == V4L2_XFER_FUNC_SMPTE2084) {
+		if (dst->xfer_func == V4L2_XFER_FUNC_ARIB_STD_B67)
+			return HISTB_VPSS_LCHDR_HDR10_TO_HLG;
+		if (dst->xfer_func != V4L2_XFER_FUNC_SMPTE2084)
+			return HISTB_VPSS_LCHDR_HDR10_TO_SDR;
+	} else if (src->xfer_func == V4L2_XFER_FUNC_ARIB_STD_B67) {
+		if (dst->xfer_func != V4L2_XFER_FUNC_ARIB_STD_B67 &&
+		    dst->xfer_func != V4L2_XFER_FUNC_SMPTE2084)
+			return HISTB_VPSS_LCHDR_HLG_TO_SDR;
+	}
+
+	return HISTB_VPSS_LCHDR_OFF;
+}
+
 static int histb_vpss_m2m_prepare_streaming(struct vb2_queue *vq)
 {
 	struct histb_vpss_ctx *ctx = vb2_get_drv_priv(vq);
@@ -5277,6 +6150,7 @@ static int histb_vpss_m2m_prepare_streaming(struct vb2_queue *vq)
 	ctx->use_dei = false;
 	ctx->use_mcdi = false;
 	ctx->dei_prev_valid = false;
+	memset(&ctx->pq_state, 0, sizeof(ctx->pq_state));
 
 	if (interlaced) {
 		if (src->pixelformat != V4L2_PIX_FMT_NV12 ||
@@ -5314,13 +6188,76 @@ static int histb_vpss_m2m_prepare_streaming(struct vb2_queue *vq)
 		return 0;
 	}
 
-	/* The GK6323 scaler is configured for 4:2:0 only. */
-	if (gk6323 && fmt_in != fmt_out)
-		return -EINVAL;
-	if (gk6323 && fmt_in == HISTB_VPSS_SP422 &&
-	    ((ctx->crop.width ?: src->width) != dst->width ||
-	     (ctx->crop.height ?: src->height) != dst->height))
-		return -EINVAL;
+	if (gk6323) {
+		bool ht10_in = src->pixelformat == V4L2_PIX_FMT_HISTB_TILED_10;
+		bool p010_out = dst->pixelformat == V4L2_PIX_FMT_P010;
+		bool packed_in = histb_vpss_is_packed(src->pixelformat);
+		bool packed_out = histb_vpss_is_packed(dst->pixelformat);
+		u32 sw = ctx->crop.width ?: src->width;
+		u32 sh = ctx->crop.height ?: src->height;
+
+		if (rotate == 180) {
+			flips ^= HISTB_VPSS_OUTPUT_MIRROR | HISTB_VPSS_OUTPUT_FLIP;
+			rotate = 0;
+		}
+		if (rotate) {
+			if (flips || tnr || snr || ctx->crop.width ||
+			    ht10_in || p010_out || packed_in || packed_out ||
+			    fmt_in != HISTB_VPSS_SP420 ||
+			    src->pixelformat != dst->pixelformat ||
+			    histb_vpss_gk6323_lchdr_mode(src, dst) !=
+			    HISTB_VPSS_LCHDR_OFF ||
+			    src->width > HISTB_VPSS_CV200_MAX_WIDTH ||
+			    src->height > HISTB_VPSS_CV200_MAX_HEIGHT ||
+			    !histb_vpss_rotation_valid(src->width, src->height,
+						       dst->width, dst->height))
+				return -EINVAL;
+			ctx->transform = (struct histb_vpss_transform) {
+				.rotation = rotate,
+			};
+			return 0;
+		}
+		if (p010_out) {
+			if (!ht10_in || tnr || snr)
+				return -EINVAL;
+			if (ctx->crop.width) {
+				if (sw != dst->width || sh != dst->height)
+					return -EINVAL;
+			} else if (dst->width > src->width ||
+				   dst->height > src->height) {
+				return -EINVAL;
+			}
+		}
+		if ((packed_in || packed_out) &&
+		    (tnr || snr || p010_out ||
+		     src->width > HISTB_VPSS_CV200_MAX_WIDTH ||
+		     dst->width > HISTB_VPSS_CV200_MAX_WIDTH))
+			return -EINVAL;
+		if ((tnr || snr) &&
+		    (ht10_in || p010_out || fmt_in || fmt_out ||
+		     src->width > HISTB_VPSS_CV200_MAX_WIDTH ||
+		     src->height > HISTB_VPSS_CV200_MAX_HEIGHT))
+			return -EINVAL;
+		if (!p010_out &&
+		    !histb_vpss_cv200_scale_valid(sw, sh, dst->width, dst->height))
+			return -EINVAL;
+
+		ctx->transform = (struct histb_vpss_transform) {
+			.flips = flips,
+			.input_format = fmt_in,
+			.output_format = fmt_out,
+			.snr = snr,
+			.lchdr_full_range =
+				src->quantization == V4L2_QUANTIZATION_FULL_RANGE,
+			.crop = ctx->crop,
+			.pq_state = (tnr || snr) ? &ctx->pq_state : NULL,
+		};
+		if (tnr)
+			return histb_vpss_nr_alloc(ctx->vpss, &ctx->nr,
+						   src->width, src->height);
+		return 0;
+	}
+
 	if ((fmt_in || fmt_out) && (tnr || snr || rotate == 90 || rotate == 270 ||
 				   histb_vpss_cv200_uhd_input(src->width, src->height)))
 		return -EINVAL;
@@ -5349,8 +6286,6 @@ static int histb_vpss_m2m_prepare_streaming(struct vb2_queue *vq)
 		.snr = snr,
 		.crop = ctx->crop,
 	};
-	if (gk6323 && snr && histb_vpss_cv200_uhd_input(src->width, src->height))
-		return -EINVAL;
 	if (tnr) {
 		if (histb_vpss_cv200_uhd_input(src->width, src->height))
 			return -EINVAL;
@@ -5379,6 +6314,7 @@ static void histb_vpss_m2m_unprepare_streaming(struct vb2_queue *vq)
 	ctx->dei_prev_valid = false;
 	ctx->use_dei = false;
 	ctx->use_mcdi = false;
+	memset(&ctx->pq_state, 0, sizeof(ctx->pq_state));
 	if (!vb2_is_streaming(histb_vpss_other_queue(ctx, vq)))
 		histb_vpss_grab_controls(ctx, false);
 }
@@ -5391,6 +6327,7 @@ static int histb_vpss_m2m_start_streaming(struct vb2_queue *vq, unsigned int cou
 		ctx->src_sequence = 0;
 	else
 		ctx->dst_sequence = 0;
+	memset(&ctx->pq_state, 0, sizeof(ctx->pq_state));
 
 	return 0;
 }
@@ -5452,10 +6389,51 @@ static void histb_vpss_m2m_device_run(void *priv)
 		frame.input_c_offset = frame.input_stride * frame.input_height;
 		frame.input_c_stride = frame.input_stride;
 	} else if (vpss->backend->gk6323) {
-		frame.input_layout = HISTB_VPSS_INPUT_GK6323_LINEAR;
-		frame.input_c_offset = frame.input_stride * frame.input_height;
-		frame.input_c_stride = frame.input_stride;
-		frame.output_nv21 = histb_vpss_vu(ctx->dst_fmt.pixelformat);
+		if (ctx->src_fmt.pixelformat == V4L2_PIX_FMT_HISTB_TILED_10) {
+			u32 alloc_h = ALIGN(frame.input_height, 64U);
+
+			frame.input_layout = HISTB_VPSS_INPUT_GK6323_TILE;
+			frame.input_ten_bit = true;
+			frame.input_height_align = 64U;
+			frame.input_nv21 = true;
+			frame.input_y_offset = 0;
+			frame.input_c_offset = frame.input_stride * alloc_h;
+			frame.input_c_stride = frame.input_stride;
+			frame.input_low_y_offset =
+				frame.input_stride * alloc_h * 3 / 2;
+			frame.input_low_stride = frame.input_stride / 4;
+			frame.input_low_c_offset =
+				frame.input_low_y_offset +
+				frame.input_low_stride * alloc_h;
+		} else if (histb_vpss_is_packed(ctx->src_fmt.pixelformat)) {
+			frame.input_layout = HISTB_VPSS_INPUT_GK6323_LINEAR;
+			frame.input_packed_yuv = true;
+			frame.input_packed_order =
+				histb_vpss_packed_order(ctx->src_fmt.pixelformat);
+			frame.input_c_offset = 0;
+			frame.input_c_stride = frame.input_stride;
+		} else {
+			frame.input_layout = HISTB_VPSS_INPUT_GK6323_LINEAR;
+			frame.input_c_offset =
+				frame.input_stride * frame.input_height;
+			frame.input_c_stride = frame.input_stride;
+		}
+
+		if (ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_P010) {
+			frame.output_ten_bit = true;
+			frame.output_nv21 = false;
+			frame.output_cpu = vb2_plane_vaddr(&dst_buf->vb2_buf, 0);
+		} else if (histb_vpss_is_packed(ctx->dst_fmt.pixelformat)) {
+			frame.output_packed_yuv = true;
+			frame.output_packed_order =
+				histb_vpss_packed_order(ctx->dst_fmt.pixelformat);
+		} else {
+			frame.output_nv21 =
+				histb_vpss_vu(ctx->dst_fmt.pixelformat);
+		}
+
+		frame.lchdr_mode = histb_vpss_gk6323_lchdr_mode(&ctx->src_fmt,
+								&ctx->dst_fmt);
 	} else {
 		frame.input_layout = HISTB_VPSS_INPUT_CV200_LINEAR;
 		frame.output_nv21 = histb_vpss_vu(ctx->dst_fmt.pixelformat);
@@ -5552,23 +6530,49 @@ static const u32 histb_vpss_formats[] = {
 	V4L2_PIX_FMT_YUYV, V4L2_PIX_FMT_YVYU, V4L2_PIX_FMT_UYVY,
 };
 
-static unsigned int histb_vpss_num_formats(const struct histb_vpss_ctx *ctx, bool output)
+static const u32 histb_vpss_gk6323_out_formats[] = {
+	V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_NV21, V4L2_PIX_FMT_NV16, V4L2_PIX_FMT_NV61,
+	V4L2_PIX_FMT_YUYV, V4L2_PIX_FMT_YVYU, V4L2_PIX_FMT_UYVY,
+	V4L2_PIX_FMT_HISTB_TILED_10,
+};
+
+static const u32 histb_vpss_gk6323_cap_formats[] = {
+	V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_NV21, V4L2_PIX_FMT_NV16, V4L2_PIX_FMT_NV61,
+	V4L2_PIX_FMT_YUYV, V4L2_PIX_FMT_YVYU, V4L2_PIX_FMT_UYVY,
+	V4L2_PIX_FMT_P010,
+};
+
+static const u32 *histb_vpss_format_table(const struct histb_vpss_ctx *ctx,
+					  bool output, unsigned int *count)
 {
-	if (ctx->vpss->backend->gk6323)
-		return 4;
-	if (ctx->vpss->backend->mv310)
-		return output ? 2 : 1;
-	return output ? ARRAY_SIZE(histb_vpss_formats) : 4;
+	if (ctx->vpss->backend->gk6323) {
+		if (output) {
+			*count = ARRAY_SIZE(histb_vpss_gk6323_out_formats);
+			return histb_vpss_gk6323_out_formats;
+		}
+		*count = ARRAY_SIZE(histb_vpss_gk6323_cap_formats);
+		return histb_vpss_gk6323_cap_formats;
+	}
+	if (ctx->vpss->backend->mv310) {
+		*count = output ? 2 : 1;
+		return histb_vpss_formats;
+	}
+	*count = output ? ARRAY_SIZE(histb_vpss_formats) : 4;
+	return histb_vpss_formats;
 }
 
 static int histb_vpss_m2m_enum_fmt(struct file *file, void *priv,
 				   struct v4l2_fmtdesc *f)
 {
 	struct histb_vpss_ctx *ctx = fh_to_vpss_ctx(file_to_v4l2_fh(file));
+	unsigned int count;
+	const u32 *fmts = histb_vpss_format_table(ctx,
+						  V4L2_TYPE_IS_OUTPUT(f->type),
+						  &count);
 
-	if (f->index >= histb_vpss_num_formats(ctx, V4L2_TYPE_IS_OUTPUT(f->type)))
+	if (f->index >= count)
 		return -EINVAL;
-	f->pixelformat = histb_vpss_formats[f->index];
+	f->pixelformat = fmts[f->index];
 	return 0;
 }
 
@@ -5588,7 +6592,8 @@ static int histb_vpss_m2m_g_fmt(struct file *file, void *priv,
 	struct histb_vpss_ctx *ctx = fh_to_vpss_ctx(file_to_v4l2_fh(file));
 
 	f->fmt.pix = V4L2_TYPE_IS_OUTPUT(f->type) ? ctx->src_fmt : ctx->dst_fmt;
-	if (!ctx->vpss->backend->mv310 && !V4L2_TYPE_IS_OUTPUT(f->type))
+	if (!ctx->vpss->backend->mv310 && !ctx->vpss->backend->gk6323 &&
+	    !V4L2_TYPE_IS_OUTPUT(f->type))
 		histb_vpss_m2m_capture_colorimetry(ctx, &f->fmt.pix);
 	return 0;
 }
@@ -5601,14 +6606,15 @@ static int histb_vpss_m2m_try_fmt(struct file *file, void *priv,
 	bool output = V4L2_TYPE_IS_OUTPUT(f->type);
 	bool mv310 = ctx->vpss->backend->mv310;
 	bool gk6323 = ctx->vpss->backend->gk6323;
-	unsigned int i, rows;
+	unsigned int i, rows, count;
+	const u32 *fmts = histb_vpss_format_table(ctx, output, &count);
 
-	for (i = 0; i < histb_vpss_num_formats(ctx, output); i++)
-		if (pix->pixelformat == histb_vpss_formats[i])
+	for (i = 0; i < count; i++)
+		if (pix->pixelformat == fmts[i])
 			break;
-	if (i == histb_vpss_num_formats(ctx, output))
+	if (i == count)
 		pix->pixelformat = V4L2_PIX_FMT_NV12;
-	if (gk6323 && output &&
+	if (gk6323 && output && pix->pixelformat == V4L2_PIX_FMT_NV12 &&
 	    (pix->field == V4L2_FIELD_INTERLACED_TB ||
 	     pix->field == V4L2_FIELD_INTERLACED_BT ||
 	     pix->field == V4L2_FIELD_INTERLACED)) {
@@ -5620,21 +6626,61 @@ static int histb_vpss_m2m_try_fmt(struct file *file, void *priv,
 	if (gk6323) {
 		int angle = v4l2_ctrl_g_ctrl(ctx->rotate);
 		bool rotate = angle == 90 || angle == 270;
+		bool ht10 = pix->pixelformat == V4L2_PIX_FMT_HISTB_TILED_10;
+		bool p010 = pix->pixelformat == V4L2_PIX_FMT_P010;
+		bool packed = histb_vpss_is_packed(pix->pixelformat);
 		bool sp422 = histb_vpss_format(pix->pixelformat) == HISTB_VPSS_SP422;
-		u32 max_w = HISTB_VPSS_CV200_MAX_WIDTH;
-		u32 max_h = HISTB_VPSS_CV200_MAX_HEIGHT;
+		u32 max_w, max_h, h_align, min_pitch;
 
-		if (rotate && !output)
-			swap(max_w, max_h);
+		if (rotate && !ht10 && !p010 && !packed && !sp422) {
+			max_w = HISTB_VPSS_CV200_MAX_WIDTH;
+			max_h = HISTB_VPSS_CV200_MAX_HEIGHT;
+			if (!output)
+				swap(max_w, max_h);
+		} else if (packed || sp422) {
+			max_w = HISTB_VPSS_CV200_MAX_WIDTH;
+			max_h = HISTB_VPSS_CV200_MAX_HEIGHT;
+		} else {
+			max_w = 4096;
+			max_h = 2304;
+		}
+
 		pix->width = ALIGN(clamp_t(u32, pix->width,
 					   HISTB_VPSS_CV200_MIN_DIM, max_w),
-				   rotate ? HISTB_VPSS_CV200_ROTATE_ALIGN : 4);
+				   (rotate && !ht10 && !p010 && !packed && !sp422) ?
+				   HISTB_VPSS_CV200_ROTATE_ALIGN : 4);
+		h_align = (rotate && !ht10 && !p010 && !packed && !sp422) ?
+			  HISTB_VPSS_CV200_ROTATE_ALIGN :
+			  (ht10 || sp422 || pix->width > 1920) ? 4 : 2;
 		pix->height = ALIGN(clamp_t(u32, pix->height,
 					    HISTB_VPSS_CV200_MIN_DIM, max_h),
-				    rotate ? HISTB_VPSS_CV200_ROTATE_ALIGN :
-				    sp422 ? 4 : 2);
-		pix->bytesperline = ALIGN(pix->width, 64);
-		rows = pix->height + (sp422 ? pix->height : pix->height / 2);
+				    h_align);
+
+		if (ht10) {
+			u32 alloc_h = ALIGN(pix->height, 64U);
+			u32 def_pitch = histb_vpss_gk6323_vdh_pitch(pix->width);
+
+			if (pix->bytesperline >= ALIGN(pix->width, 64U))
+				pix->bytesperline = ALIGN(min_t(u32,
+								pix->bytesperline,
+								round_down(U16_MAX, 64)),
+							  64);
+			else
+				pix->bytesperline = def_pitch;
+			pix->sizeimage = (size_t)pix->bytesperline * alloc_h * 15 / 8;
+			return 0;
+		}
+
+		min_pitch = pix->width * ((p010 || packed) ? 2 : 1);
+		pix->bytesperline = ALIGN(clamp_t(u32, pix->bytesperline,
+						  min_pitch,
+						  round_down(U16_MAX, 64)), 64);
+		if (packed)
+			rows = pix->height;
+		else if (sp422)
+			rows = pix->height * 2;
+		else
+			rows = pix->height + pix->height / 2;
 	} else if (mv310) {
 		pix->width = clamp_t(u32, ALIGN(pix->width, 16), 32, 1920);
 		pix->height = clamp_t(u32, ALIGN(pix->height, 16), 16, 1088);
@@ -5963,6 +7009,7 @@ static int histb_vpss_probe(struct platform_device *pdev)
 						  GK6323_VPSS_STT_W_SIZE))
 				return dev_err_probe(dev, -ERANGE,
 						     "invalid WSTT DMA range\n");
+			vpss->stt_cpu = stt;
 		}
 	}
 

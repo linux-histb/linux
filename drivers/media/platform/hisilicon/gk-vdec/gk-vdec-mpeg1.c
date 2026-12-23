@@ -234,6 +234,7 @@ static void gk_mpeg1_init_common_msg(struct gk_vdec_ctx *ctx,
 	/* The factory MPEG-2 fallback stream window includes the 24-bit lookahead. */
 	{
 		__le32 *pic = down + GK_VDEC_DOWN_PIC_OFF;
+
 		pic[8] = 0;
 		pic[9] = cpu_to_le32((payload * 8U + 24U) |
 				((u32)((ctx->bitstream.dma - stream_base) * 8U) << 24));
@@ -393,13 +394,16 @@ static void gk_mpeg1_emit(struct gk_vdec_ctx *ctx, struct gk_vdec_mpeg1 *mp)
 {
 	struct vb2_v4l2_buffer *dst;
 	struct gk_vdec_frame_buf *surface;
+	int pret;
 
 	dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
 	if (!dst || !mp->output_valid)
 		return;
 	surface = &mp->surface[mp->output.slot];
 	dst = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
-	gk_vdec_present_frame(ctx, surface, dst);
+	pret = gk_vdec_present_frame(ctx, surface, dst);
+	if (pret)
+		dst->flags |= V4L2_BUF_FLAG_ERROR;
 	dst->vb2_buf.timestamp = mp->output.timestamp;
 	dst->sequence = ctx->dst_seq++;
 	dst->field = V4L2_FIELD_NONE;
@@ -413,15 +417,15 @@ static void gk_mpeg1_emit(struct gk_vdec_ctx *ctx, struct gk_vdec_mpeg1 *mp)
 						   &mp->output) > 0;
 	if (mp->drain && !mp->output_valid) {
 		histb_mpeg1_clear_dpb(&mp->decoder);
-			mp->drain = false;
-			if (mp->eos) {
-				dst->flags |= V4L2_BUF_FLAG_LAST;
-				v4l2_m2m_mark_stopped(ctx->fh.m2m_ctx);
-				v4l2_event_queue_fh(&ctx->fh, &gk_vdec_eos_event);
-				mp->eos = false;
-			}
+		mp->drain = false;
+		if (mp->eos) {
+			dst->flags |= V4L2_BUF_FLAG_LAST;
+			v4l2_m2m_mark_stopped(ctx->fh.m2m_ctx);
+			v4l2_event_queue_fh(&ctx->fh, &gk_vdec_eos_event);
+			mp->eos = false;
+		}
 	}
-	v4l2_m2m_buf_done(dst, VB2_BUF_STATE_DONE);
+	v4l2_m2m_buf_done(dst, pret ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
 }
 
 int gk_vdec_mpeg1_alloc(struct gk_vdec_ctx *ctx)
@@ -617,6 +621,7 @@ void gk_vdec_mpeg1_device_run(struct gk_vdec_ctx *ctx)
 			ret = gk_mpeg1_build_msg(ctx, mp, cur, forward, backward,
 						 mp->au.size);
 		if (!ret) {
+			cur->decode_error = false;
 			gk_vdec_dma_sync_for_device(vdec, &cur->recon);
 			gk_vdec_dma_sync_for_device(vdec, &cur->pmv);
 			gk_vdec_dma_sync_for_device(vdec, &mp->pmv_top);
@@ -628,10 +633,22 @@ void gk_vdec_mpeg1_device_run(struct gk_vdec_ctx *ctx)
 				gk_vdec_dma_sync_for_device(vdec, &backward->recon);
 				gk_vdec_dma_sync_for_device(vdec, &backward->pmv);
 			}
+			gk_vdec_set_job_repair(ctx, cur, forward ?: backward,
+					       width / 16U, height / 16U, 4U, 0U);
 			ret = gk_vdec_hw_submit(vdec, ctx->down_msg.dma,
 						ctx->job_inner_ram, &res);
-			if (!ret)
+			if (!ret && res.needs_repair) {
+				int rret = gk_vdec_mdma_repair(ctx, &res);
+
+				if (rret) {
+					atomic64_inc(&vdec->jobs_err);
+					cur->decode_error = true;
+					if (rret != -EINVAL)
+						ret = rret;
+				}
+			} else if (!ret) {
 				ret = gk_mpeg1_check_report(ctx, &res);
+			}
 		}
 	}
 source_done:

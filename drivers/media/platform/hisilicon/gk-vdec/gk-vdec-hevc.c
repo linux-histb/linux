@@ -386,6 +386,7 @@ int gk_vdec_hevc_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 {
 	struct gk_vdec_dev *vdec = ctx->vdec;
 	struct gk_vdec_frame_buf *frame = vb2_to_gk_frame(dst);
+	struct gk_vdec_frame_buf *repair_ref = NULL;
 	const struct v4l2_ctrl_hevc_decode_params *decode;
 	const struct v4l2_ctrl_hevc_sps *sps;
 	const struct v4l2_ctrl_hevc_pps *pps;
@@ -402,7 +403,7 @@ int gk_vdec_hevc_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 	u32 pitch, padded_h, y_bytes, field_gap;
 	u32 stride_2b, offset_2b, y_bytes_2b, frame_end_off;
 	u32 uv_order, pub_cfg0, pub_cfg1, val, indep_addr = 0;
-	bool ten_bit, pcm_en, scaling_en, tiles_en, linear_en, inner_ram;
+	bool ten_bit, pcm_en, scaling_en, tiles_en, hfbc_en, linear_en, inner_ram;
 	dma_addr_t down_dma, ext_dma, scratch_dma, recon_dma, cur_pmv, fallback_dma;
 	dma_addr_t stream_base;
 	void *down;
@@ -431,7 +432,8 @@ int gk_vdec_hevc_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 		return -EINVAL;
 
 	ten_bit = (sps->bit_depth_luma_minus8 == 2);
-	if (ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_P010 && !ten_bit)
+	if ((ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_P010 ||
+	     ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_HISTB_TILED_10) && !ten_bit)
 		return -EINVAL;
 
 	min_cb_log2 = sps->log2_min_luma_coding_block_size_minus3 + 3U;
@@ -478,11 +480,24 @@ int gk_vdec_hevc_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 		return ret;
 	}
 
-	/* Always native 64x16 tiled mode (bit-exact across all inter frames & 10-bit) */
-	linear_en = (!ten_bit && gk_vdec_force_linear == 1);
+	for (i = 0; i < GK_VDEC_DPB_SIZE; i++) {
+		if (ctx->apc[i] && ctx->apc[i] != frame &&
+		    ctx->apc[i]->recon_valid) {
+			repair_ref = ctx->apc[i];
+			break;
+		}
+	}
 
-	ret = gk_vdec_ensure_frame_buf(ctx, frame, dst, width, height,
-				       linear_en, ten_bit, true);
+	hfbc_en = gk_vdec_want_hfbc(ctx, width, height, true);
+	linear_en = gk_vdec_want_linear(ctx, width, height, ten_bit, true,
+					hfbc_en);
+	if (repair_ref) {
+		hfbc_en = repair_ref->hfbc;
+		linear_en = repair_ref->linear;
+	}
+
+	ret = gk_vdec_ensure_frame_buf_ex(ctx, frame, dst, width, height,
+					  linear_en, ten_bit, hfbc_en, true);
 	if (ret)
 		return ret;
 	frame->monochrome = false;
@@ -510,7 +525,7 @@ int gk_vdec_hevc_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 	pitch = frame->pitch;
 	padded_h = ALIGN(height, 64U);
 	y_bytes = frame->y_bytes;
-	field_gap = pitch * (padded_h - height);
+	field_gap = pitch * (padded_h - height) + frame->head_y_size;
 	stride_2b = frame->stride_2b;
 	offset_2b = frame->offset_2b;
 	y_bytes_2b = frame->y_bytes_2b;
@@ -531,19 +546,20 @@ int gk_vdec_hevc_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 	pub_cfg1 = 13U | (cur_pmv ? 0xc000U : 0x4000U) | 0x00030000U;
 	if (linear_en)
 		pub_cfg1 |= BIT(29);
+	if (hfbc_en)
+		pub_cfg1 |= BIT(30);
 	gk_vdec_down_put(down, 0x0c, pub_cfg1);
 
 	gk_vdec_down_put(down, 0x10,
 			 lower_32_bits(down_dma + GK_VDEC_DOWN_PIC_OFF) >> 4);
 	gk_vdec_down_put(down, 0x18, lower_32_bits(stream_base) >> 4);
 
-	uv_order = (gk_vdec_uv_order_override >= 0) ?
-		   (u32)gk_vdec_uv_order_override : 1U;
+	uv_order = gk_vdec_uv_order(ctx, linear_en, hfbc_en);
 	gk_vdec_down_put(down, 0x20, uv_order);
 	gk_vdec_down_put(down, 0x24, lower_32_bits(recon_dma) >> 4);
 	gk_vdec_down_put(down, 0x28, pitch);
 	gk_vdec_down_put(down, 0x30, y_bytes);
-	gk_vdec_down_put(down, 0x34, 0);
+	gk_vdec_down_put(down, 0x34, frame->head_y_size);
 	gk_vdec_down_put(down, 0x38, stride_2b);
 	gk_vdec_down_put(down, 0x3c, offset_2b);
 	gk_vdec_down_put(down, 0x40, y_bytes_2b);
@@ -909,6 +925,8 @@ int gk_vdec_hevc_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 	frame->ref_ts = src->vb2_buf.timestamp;
 	ctx->job_inner_ram = inner_ram;
 	ctx->job_total_units = total_ctbs;
+	gk_vdec_set_job_repair(ctx, frame, repair_ref, ctb_w, ctb_h,
+			       (u8)ctb_log2, 0U);
 	*run_hw = true;
 	return 0;
 }

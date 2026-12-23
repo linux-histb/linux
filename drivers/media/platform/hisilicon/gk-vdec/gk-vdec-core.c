@@ -6,7 +6,9 @@
  * HiSilicon platforms have zero regression surface.
  */
 
+#include <linux/bitfield.h>
 #include <linux/dma-mapping.h>
+#include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -22,16 +24,29 @@
 
 #include "gk-vdec.h"
 
+/* Factory pdt_init / pdt_get_dec_cap (0x007728b8, 0x00773a44) OTP SKU gate */
+#define GK_SC_SYSID_OFF		0x0ee0U
+#define GK_SC_SYSID_GK6323V100C	0xc3010200U
+#define GK_PERI_OTP_OFF		0x0840U
+#define GK_PERI_OTP_SKU_MASK	GENMASK(20, 16)
+
 int gk_vdec_uv_order_override = -1;
 module_param_named(uv_order, gk_vdec_uv_order_override, int, 0644);
-MODULE_PARM_DESC(uv_order, "Override VDH DOWN+0x20 uv_order (-1=default NV21, 0/1/2/3=test)");
+MODULE_PARM_DESC(uv_order, "Override VDH DOWN+0x20 uv_order (-1=auto, 0=NV12, 1=NV21)");
 
 int gk_vdec_force_linear = -1;
 module_param_named(force_linear, gk_vdec_force_linear, int, 0644);
-MODULE_PARM_DESC(force_linear, "Override VDH linear output (-1=auto tiled, 0=tiled, 1=linear)");
+MODULE_PARM_DESC(force_linear,
+		 "Override VDH linear output (-1=auto linear 8-bit progressive, 0=tiled, 1=linear)");
+
+int gk_vdec_hfbc = -1;
+module_param_named(hfbc, gk_vdec_hfbc, int, 0644);
+MODULE_PARM_DESC(hfbc,
+		 "VDH HFBC lossless compression (-1=auto >=4K with VPSS, 0=off, 1=force with VPSS)");
 
 static const u32 gk_vdec_out_formats[] = {
 	V4L2_PIX_FMT_H264_SLICE,
+	V4L2_PIX_FMT_H264_MVC,
 	V4L2_PIX_FMT_HEVC_SLICE,
 	V4L2_PIX_FMT_VP9_FRAME,
 	V4L2_PIX_FMT_MPEG2_SLICE,
@@ -41,21 +56,31 @@ static const u32 gk_vdec_out_formats[] = {
 	V4L2_PIX_FMT_VC1_ANNEX_L,
 	V4L2_PIX_FMT_VP6,
 	V4L2_PIX_FMT_VP6F,
+	V4L2_PIX_FMT_VP6A,
 	V4L2_PIX_FMT_VP8_FRAME,
 	V4L2_PIX_FMT_AVS_SLICE,
 	V4L2_PIX_FMT_AVS2,
 };
 
-
 static const u32 gk_vdec_cap_formats[] = {
 	V4L2_PIX_FMT_NV12,
 	V4L2_PIX_FMT_NV21,
 	V4L2_PIX_FMT_P010,
+	V4L2_PIX_FMT_HISTB_TILED_10,
 };
 
 const struct v4l2_event gk_vdec_eos_event = {
 	.type = V4L2_EVENT_EOS,
 };
+
+static bool gk_vdec_out_fmt_enabled(const struct gk_vdec_dev *vdec, u32 fourcc)
+{
+	if (fourcc == V4L2_PIX_FMT_VP9_FRAME && vdec->disable_vp9)
+		return false;
+	if (fourcc == V4L2_PIX_FMT_AVS2 && vdec->disable_avs2)
+		return false;
+	return true;
+}
 
 bool gk_vdec_src_is_stateful(u32 fourcc)
 {
@@ -65,15 +90,66 @@ bool gk_vdec_src_is_stateful(u32 fourcc)
 	       fourcc == V4L2_PIX_FMT_VC1_ANNEX_G ||
 	       fourcc == V4L2_PIX_FMT_VC1_ANNEX_L ||
 	       fourcc == V4L2_PIX_FMT_VP6 ||
-	       fourcc == V4L2_PIX_FMT_VP6F;
+	       fourcc == V4L2_PIX_FMT_VP6F ||
+	       fourcc == V4L2_PIX_FMT_VP6A;
 }
-
 
 static bool gk_vdec_src_supports_10bit(u32 fourcc)
 {
 	return fourcc == V4L2_PIX_FMT_HEVC_SLICE ||
 	       fourcc == V4L2_PIX_FMT_VP9_FRAME ||
 	       fourcc == V4L2_PIX_FMT_AVS2;
+}
+
+bool gk_vdec_want_hfbc(struct gk_vdec_ctx *ctx, u32 width, u32 height,
+		       bool progressive)
+{
+	struct gk_vdec_dev *vdec = ctx->vdec;
+	u32 fourcc = ctx->src_fmt.pixelformat;
+	u64 aligned_px;
+
+	if (!progressive || !vdec->vpss || vdec->hfbc_vpss_broken)
+		return false;
+	if (ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_HISTB_TILED_10)
+		return false;
+	if (gk_vdec_force_linear == 1)
+		return false;
+	if (fourcc != V4L2_PIX_FMT_H264_SLICE &&
+	    fourcc != V4L2_PIX_FMT_HEVC_SLICE &&
+	    fourcc != V4L2_PIX_FMT_VP9_FRAME &&
+	    fourcc != V4L2_PIX_FMT_AVS2)
+		return false;
+	if (gk_vdec_hfbc == 0)
+		return false;
+	if (gk_vdec_hfbc == 1)
+		return true;
+
+	aligned_px = (u64)ALIGN(width, 64U) * ALIGN(height, 64U);
+	return aligned_px > GK_VDEC_HFBC_PIX_THRESH;
+}
+
+bool gk_vdec_want_linear(struct gk_vdec_ctx *ctx, u32 width, u32 height,
+			 bool ten_bit, bool progressive, bool hfbc)
+{
+	if (ten_bit || hfbc || !progressive)
+		return false;
+	if (ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_P010 ||
+	    ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_HISTB_TILED_10)
+		return false;
+	if (gk_vdec_force_linear >= 0)
+		return !!gk_vdec_force_linear;
+	if (ctx->src_fmt.pixelformat == V4L2_PIX_FMT_H264_MVC)
+		return false;
+	return true;
+}
+
+u32 gk_vdec_uv_order(const struct gk_vdec_ctx *ctx, bool linear, bool hfbc)
+{
+	if (gk_vdec_uv_order_override >= 0)
+		return (u32)gk_vdec_uv_order_override;
+	if (linear && !hfbc && ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_NV12)
+		return 0U;
+	return 1U;
 }
 
 /* ---------- DMA & frame buffer management ---------- */
@@ -218,49 +294,65 @@ static void gk_vdec_reclaim_frame_bufs(struct gk_vdec_ctx *ctx,
 	}
 }
 
-int gk_vdec_ensure_frame_buf(struct gk_vdec_ctx *ctx,
-			     struct gk_vdec_frame_buf *frame,
-			     struct vb2_v4l2_buffer *dst,
-			     u32 width, u32 height, bool linear, bool ten_bit,
-			     bool reclaim_non_apc)
+int gk_vdec_ensure_frame_buf_ex(struct gk_vdec_ctx *ctx,
+				struct gk_vdec_frame_buf *frame,
+				struct vb2_v4l2_buffer *dst,
+				u32 width, u32 height, bool linear,
+				bool ten_bit, bool hfbc,
+				bool reclaim_non_apc)
 {
 	struct gk_vdec_dev *vdec = ctx->vdec;
 	u32 pitch = gk_vdec_vdh_pitch(width);
 	u32 padded_h = ALIGN(height, 64U);
-	u32 y_bytes = pitch * (linear ? ALIGN(height, 2) : padded_h);
+	u32 head_stride = hfbc ? gk_vdec_hfbc_head_stride(width) : 0U;
+	u32 head_y_size = hfbc ? gk_vdec_hfbc_head_y_size(width, height) : 0U;
+	u32 y_bytes = pitch * (linear ? ALIGN(height, 2U) : padded_h) +
+		      head_y_size;
 	u32 stride_2b = ten_bit ? (pitch >> 2) : 0U;
 	u32 offset_2b = ten_bit ? (y_bytes * 3U / 2U) : 0U;
 	u32 y_bytes_2b = ten_bit ? ((pitch * padded_h) >> 2) : 0U;
-	size_t recon_size = gk_vdec_recon_size(pitch, height, ten_bit);
+	size_t recon_size = gk_vdec_recon_size_hfbc(pitch, width, height,
+						    ten_bit, hfbc);
 	size_t pmv_size = ALIGN((size_t)ALIGN(width, 64U) * padded_h / 4U + 256U, 128U);
 	dma_addr_t dst_dma = vb2_dma_contig_plane_dma_addr(&dst->vb2_buf, 0);
 	size_t dst_size = vb2_plane_size(&dst->vb2_buf, 0);
+	u32 uv_order = gk_vdec_uv_order(ctx, linear, hfbc);
 	bool want_direct;
 	int ret;
 
 	/*
-	 * Direct zero-copy decode into CAPTURE vb2 buffer when:
-	 *  - 8-bit linear output enabled
-	 *  - CAPTURE format matches VDH native NV21 (or NV12 if uv_order==0 test)
-	 *  - CAPTURE buffer stride == VDH pitch and size covers VDH padded layout
+	 * Direct zero-copy decode into CAPTURE vb2 buffer when either:
+	 *  - 8-bit uncompressed linear output matching CAPTURE pitch & UV order, or
+	 *  - 10-bit uncompressed tiled output for V4L2_PIX_FMT_HISTB_TILED_10.
 	 */
-	want_direct = linear && !ten_bit &&
-		      ctx->dst_fmt.bytesperline == pitch &&
-		      ctx->dst_fmt.height == ALIGN(height, 2) &&
-		      dst_size >= recon_size &&
-		      gk_vdec_dma_ok(dst_dma, dst_size) &&
-		      IS_ALIGNED(dst_dma, 16) &&
-		      (ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_NV21 ||
-		       (ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_NV12 &&
-			gk_vdec_uv_order_override == 0));
+	if (ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_HISTB_TILED_10) {
+		want_direct = !linear && ten_bit && !hfbc &&
+			      ctx->dst_fmt.bytesperline == pitch &&
+			      dst_size >= recon_size &&
+			      gk_vdec_dma_ok(dst_dma, dst_size) &&
+			      IS_ALIGNED(dst_dma, 16);
+	} else {
+		want_direct = linear && !ten_bit && !hfbc &&
+			      ctx->dst_fmt.bytesperline == pitch &&
+			      ctx->dst_fmt.height == ALIGN(height, 2U) &&
+			      dst_size >= recon_size &&
+			      gk_vdec_dma_ok(dst_dma, dst_size) &&
+			      IS_ALIGNED(dst_dma, 16) &&
+			      ((ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_NV21 &&
+				uv_order != 0U) ||
+			       (ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_NV12 &&
+				uv_order == 0U));
+	}
 
 	if (frame->recon_valid &&
 	    frame->width == width && frame->height == height &&
 	    frame->pitch == pitch && frame->linear == linear &&
-	    frame->ten_bit == ten_bit &&
+	    frame->ten_bit == ten_bit && frame->hfbc == hfbc &&
+	    frame->uv_order_nv12 == (uv_order == 0U) &&
 	    frame->direct_capture == want_direct &&
 	    frame->pmv.size >= pmv_size &&
 	    (want_direct || frame->recon.size >= recon_size)) {
+		frame->decode_error = false;
 		gk_vdec_reclaim_frame_bufs(ctx, frame, recon_size, pmv_size,
 					   want_direct, reclaim_non_apc);
 		return 0;
@@ -271,7 +363,7 @@ int gk_vdec_ensure_frame_buf(struct gk_vdec_ctx *ctx,
 				   want_direct, reclaim_non_apc);
 
 	if (!want_direct && !frame->recon.cpu) {
-		/* Cached non-coherent recon enables fast CPU detile+UV swap */
+		/* Cached non-coherent recon enables fast CPU detile fallback */
 		ret = gk_vdec_dma_alloc(vdec, &frame->recon, recon_size, true);
 		if (ret)
 			return ret;
@@ -292,10 +384,15 @@ int gk_vdec_ensure_frame_buf(struct gk_vdec_ctx *ctx,
 	frame->stride_2b = stride_2b;
 	frame->offset_2b = offset_2b;
 	frame->y_bytes_2b = y_bytes_2b;
+	frame->head_stride = head_stride;
+	frame->head_y_size = head_y_size;
 	frame->linear = linear;
 	frame->ten_bit = ten_bit;
+	frame->hfbc = hfbc;
+	frame->uv_order_nv12 = (uv_order == 0U);
 	frame->direct_capture = want_direct;
 	frame->recon_valid = true;
+	frame->decode_error = false;
 	return 0;
 }
 
@@ -310,8 +407,271 @@ void gk_vdec_release_frame_buf(struct gk_vdec_ctx *ctx,
 	frame->avs.valid = false;
 	frame->recon_valid = false;
 	frame->direct_capture = false;
+	frame->hfbc = false;
+	frame->head_stride = 0;
+	frame->head_y_size = 0;
+	frame->uv_order_nv12 = false;
+	frame->decode_error = false;
 	gk_vdec_dma_free(ctx->vdec, &frame->recon);
 	gk_vdec_dma_free(ctx->vdec, &frame->pmv);
+}
+
+/* ---------- Hardware MDMA0 Copy & Error Concealment ---------- */
+
+static void gk_vdec_mdma_write_hdr(__le32 *msg, dma_addr_t src_dma,
+				   dma_addr_t dst_dma,
+				   const struct gk_vdec_frame_buf *fmt,
+				   u32 units_w, u32 units_h,
+				   u32 num_ranges, u8 log2_unit, u8 pic_struct)
+{
+	u32 bit_depth = fmt->ten_bit ? 10U : 8U;
+	u32 d7;
+
+	msg[0] = cpu_to_le32(lower_32_bits(src_dma) >> 4);
+	msg[1] = cpu_to_le32(lower_32_bits(src_dma + fmt->y_bytes) >> 4);
+	msg[2] = cpu_to_le32(lower_32_bits(dst_dma) >> 4);
+	msg[3] = cpu_to_le32(lower_32_bits(dst_dma + fmt->y_bytes) >> 4);
+	msg[4] = cpu_to_le32(fmt->pitch);
+	msg[5] = cpu_to_le32(fmt->head_y_size);
+	msg[6] = cpu_to_le32(((units_w - 1U) & 0x7ffU) |
+			     (((units_h - 1U) & 0x7ffU) << 16));
+
+	/* Verified against 802 mdma_repair_hal_write_msg (0x006afe68) */
+	d7 = ((num_ranges - 1U) & 0x7ffffU) |
+	     (fmt->hfbc ? BIT(19) : 0U) |
+	     (((u32)pic_struct & 3U) << 20) |
+	     (((u32)pic_struct & 3U) << 22) |
+	     (((u32)log2_unit & 3U) << 24) |
+	     ((bit_depth & 0xfU) << 26) |
+	     (fmt->linear ? BIT(30) : 0U);
+	msg[7] = cpu_to_le32(d7);
+	msg[8] = cpu_to_le32(fmt->stride_2b);
+	msg[9] = cpu_to_le32(fmt->y_bytes_2b);
+	msg[10] = cpu_to_le32(fmt->y_bytes_2b);
+	msg[11] = cpu_to_le32(fmt->pitch);
+}
+
+static int gk_vdec_mdma_copy_to_dma(struct gk_vdec_ctx *ctx,
+				    dma_addr_t dst_dma,
+				    struct gk_vdec_frame_buf *src,
+				    u8 log2_unit, u8 pic_struct)
+{
+	__le32 *msg = ctx->down_msg.cpu;
+	dma_addr_t src_dma;
+	u32 unit = 1U << log2_unit;
+	u32 units_w, units_h, range_h;
+
+	if (!msg || !src || !src->recon_valid || !dst_dma ||
+	    !IS_ALIGNED(dst_dma, 16) || log2_unit < 4U || log2_unit > 6U)
+		return -EINVAL;
+
+	src_dma = gk_vdec_frame_dma(src);
+	if (!src_dma || !IS_ALIGNED(src_dma, 16))
+		return -EINVAL;
+
+	units_w = DIV_ROUND_UP(src->width, unit);
+	units_h = DIV_ROUND_UP(src->height, unit);
+	range_h = (pic_struct == 1U || pic_struct == 2U) ?
+		  DIV_ROUND_UP(units_h, 2U) : units_h;
+	if (!units_w || !units_h || !range_h)
+		return -EINVAL;
+
+	memset(msg, 0, 14U * sizeof(__le32));
+	gk_vdec_mdma_write_hdr(msg, src_dma, dst_dma, src,
+			       units_w, units_h, 1U, log2_unit, pic_struct);
+	msg[12] = 0;
+	msg[13] = cpu_to_le32(((units_w - 1U) & 0x7ffU) |
+			      (((range_h - 1U) & 0x7ffU) << 16));
+
+	if (!src->direct_capture)
+		gk_vdec_dma_sync_for_device(ctx->vdec, &src->recon);
+	return gk_vdec_hw_mdma(ctx->vdec, ctx->down_msg.dma);
+}
+
+int gk_vdec_mdma_copy_frame(struct gk_vdec_ctx *ctx,
+			    struct gk_vdec_frame_buf *dst,
+			    struct gk_vdec_frame_buf *src,
+			    u8 log2_unit, u8 pic_struct)
+{
+	dma_addr_t dst_dma;
+	int ret;
+
+	if (!dst || !src || dst == src || !dst->recon_valid || !src->recon_valid ||
+	    src->width != dst->width || src->height != dst->height ||
+	    src->pitch != dst->pitch || src->y_bytes != dst->y_bytes ||
+	    src->linear != dst->linear || src->ten_bit != dst->ten_bit ||
+	    src->hfbc != dst->hfbc)
+		return -EINVAL;
+
+	dst_dma = gk_vdec_frame_dma(dst);
+	if (!dst->direct_capture)
+		gk_vdec_dma_sync_for_device(ctx->vdec, &dst->recon);
+
+	ret = gk_vdec_mdma_copy_to_dma(ctx, dst_dma, src, log2_unit, pic_struct);
+	if (!ret)
+		return 0;
+
+	/* Safe CPU fallback only for uncompressed non-direct recon surfaces */
+	if (dst->hfbc || src->hfbc || dst->direct_capture || src->direct_capture ||
+	    !dst->recon.cpu || !src->recon.cpu)
+		return ret;
+
+	gk_vdec_dma_sync_for_cpu(ctx->vdec, &src->recon);
+	gk_vdec_dma_sync_for_cpu(ctx->vdec, &dst->recon);
+	memcpy(dst->recon.cpu, src->recon.cpu,
+	       min(dst->recon.size, src->recon.size));
+	gk_vdec_dma_sync_for_device(ctx->vdec, &dst->recon);
+	return 0;
+}
+
+void gk_vdec_set_job_repair(struct gk_vdec_ctx *ctx,
+			    struct gk_vdec_frame_buf *cur,
+			    struct gk_vdec_frame_buf *ref,
+			    u32 units_w, u32 units_h,
+			    u8 log2_unit, u8 pic_struct)
+{
+	ctx->job_repair.cur = cur;
+	ctx->job_repair.ref = ref;
+	ctx->job_repair.units_w = units_w;
+	ctx->job_repair.units_h = units_h;
+	ctx->job_repair.log2_unit = log2_unit;
+	ctx->job_repair.pic_struct = pic_struct;
+	ctx->job_repair.valid = (cur && ref && cur != ref &&
+				 units_w > 0 && units_h > 0 &&
+				 log2_unit >= 4U && log2_unit <= 6U);
+}
+
+static bool gk_vdec_mdma_append_gap(__le32 *msg, u32 *num_ranges,
+				    u32 *last_end_u, u32 g_start, u32 g_end,
+				    u32 units_w, u32 total_units, u32 align_u)
+{
+	u32 a_start = round_down(g_start, align_u);
+	u32 a_end = min(total_units - 1U, round_up(g_end + 1U, align_u) - 1U);
+	u32 sx, sy, ex, ey;
+
+	if (*num_ranges > 0 && a_start <= *last_end_u + 1U) {
+		if (a_end <= *last_end_u)
+			return true;
+		ex = a_end % units_w;
+		ey = a_end / units_w;
+		msg[12U + (*num_ranges - 1U) * 2U + 1U] =
+			cpu_to_le32((ex & 0x7ffU) | ((ey & 0x7ffU) << 16));
+		*last_end_u = a_end;
+		return true;
+	}
+
+	if (*num_ranges >= GK_VDEC_MDMA_MAX_RANGES)
+		return false;
+
+	sx = a_start % units_w;
+	sy = a_start / units_w;
+	ex = a_end % units_w;
+	ey = a_end / units_w;
+	msg[12U + (*num_ranges) * 2U] =
+		cpu_to_le32((sx & 0x7ffU) | ((sy & 0x7ffU) << 16));
+	msg[12U + (*num_ranges) * 2U + 1U] =
+		cpu_to_le32((ex & 0x7ffU) | ((ey & 0x7ffU) << 16));
+	(*num_ranges)++;
+	*last_end_u = a_end;
+	return true;
+}
+
+int gk_vdec_mdma_repair(struct gk_vdec_ctx *ctx,
+			const struct gk_vdec_hw_result *res)
+{
+	struct gk_vdec_repair_info *ri = &ctx->job_repair;
+	struct gk_vdec_frame_buf *cur = ri->cur;
+	struct gk_vdec_frame_buf *ref = ri->ref;
+	const __le32 *rep = ctx->down_msg.cpu + GK_VDEC_DOWN_REPORT_OFF;
+	__le32 *msg = ctx->down_msg.cpu;
+	u32 count = min_t(u32, res->reports, GK_VDEC_MAX_UP_REPORTS);
+	u32 units_w = ri->units_w;
+	u32 units_h = ri->units_h;
+	u32 range_h, total_units, align_u;
+	u32 num_ranges = 0, last_end_u = 0, i;
+	s32 prev_end = -1;
+	bool any_valid = false, full_frame = false;
+	dma_addr_t src_dma, dst_dma;
+
+	if (!ri->valid || !cur || !ref || cur == ref ||
+	    !cur->recon_valid || !ref->recon_valid ||
+	    cur->width != ref->width || cur->height != ref->height ||
+	    cur->pitch != ref->pitch || cur->y_bytes != ref->y_bytes ||
+	    cur->linear != ref->linear || cur->ten_bit != ref->ten_bit ||
+	    cur->hfbc != ref->hfbc)
+		return -EINVAL;
+
+	src_dma = gk_vdec_frame_dma(ref);
+	dst_dma = gk_vdec_frame_dma(cur);
+	if (!src_dma || !dst_dma || !IS_ALIGNED(src_dma, 16) ||
+	    !IS_ALIGNED(dst_dma, 16))
+		return -EINVAL;
+
+	range_h = (ri->pic_struct == 1U || ri->pic_struct == 2U) ?
+		  DIV_ROUND_UP(units_h, 2U) : units_h;
+	total_units = units_w * range_h;
+	if (!total_units)
+		return -EINVAL;
+
+	/* Tile-aligned granularity (802 mdma_repair_cfg_not_full_repair) */
+	align_u = (ri->log2_unit <= 4U) ? 8U :
+		  (ri->log2_unit == 5U) ? 4U : 2U;
+
+	/*
+	 * Parse UP-msg decoded intervals before overwriting msg[0..511].
+	 * GK_VDEC_DOWN_REPORT_OFF (0x32e80) is disjoint from msg[0..511].
+	 */
+	for (i = 0; i < count && !full_frame; i++) {
+		u32 s = le32_to_cpu(rep[i * 4U + 1U]) & GENMASK(19, 0);
+		u32 e = le32_to_cpu(rep[i * 4U + 2U]) & GENMASK(19, 0);
+
+		if (s > e || e >= total_units)
+			continue;
+		any_valid = true;
+		if ((s32)s > prev_end + 1) {
+			if (!gk_vdec_mdma_append_gap(msg, &num_ranges,
+						     &last_end_u,
+						     (u32)(prev_end + 1),
+						     s - 1U, units_w,
+						     total_units, align_u))
+				full_frame = true;
+		}
+		if ((s32)e > prev_end)
+			prev_end = (s32)e;
+	}
+
+	if (!any_valid) {
+		full_frame = true;
+	} else if (!full_frame && prev_end + 1 < (s32)total_units) {
+		if (!gk_vdec_mdma_append_gap(msg, &num_ranges, &last_end_u,
+					     (u32)(prev_end + 1),
+					     total_units - 1U, units_w,
+					     total_units, align_u))
+			full_frame = true;
+	}
+
+	if (!num_ranges && res->needs_repair)
+		full_frame = true;
+	if (!num_ranges && !full_frame)
+		return 0;
+
+	if (full_frame) {
+		num_ranges = 1U;
+		msg[12] = 0;
+		msg[13] = cpu_to_le32(((units_w - 1U) & 0x7ffU) |
+				      (((range_h - 1U) & 0x7ffU) << 16));
+	}
+
+	gk_vdec_mdma_write_hdr(msg, src_dma, dst_dma, cur,
+			       units_w, units_h, num_ranges,
+			       ri->log2_unit, ri->pic_struct);
+
+	if (!ref->direct_capture)
+		gk_vdec_dma_sync_for_device(ctx->vdec, &ref->recon);
+	if (!cur->direct_capture)
+		gk_vdec_dma_sync_for_device(ctx->vdec, &cur->recon);
+
+	return gk_vdec_hw_mdma(ctx->vdec, ctx->down_msg.dma);
 }
 
 void gk_vdec_reset_apc(struct gk_vdec_ctx *ctx)
@@ -503,45 +863,161 @@ static void gk_vdec_detile_p010(__le16 *dst, u32 dst_stride_u16, u32 dst_h,
 	}
 }
 
-void gk_vdec_present_frame(struct gk_vdec_ctx *ctx,
-			   struct gk_vdec_frame_buf *frame,
-			   struct vb2_v4l2_buffer *dst)
+static int gk_vdec_vpss_detile(struct gk_vdec_ctx *ctx,
+			       struct gk_vdec_frame_buf *frame,
+			       struct vb2_v4l2_buffer *dst,
+			       u32 copy_w, u32 copy_h)
+{
+	struct histb_vpss_frame vframe = {};
+	dma_addr_t dst_dma = vb2_dma_contig_plane_dma_addr(&dst->vb2_buf, 0);
+	size_t dst_size = vb2_plane_size(&dst->vb2_buf, 0);
+
+	if (!ctx->vdec->vpss || !dst_dma || !frame->recon.dma)
+		return -ENODEV;
+
+	vframe.input_dma = frame->recon.dma;
+	vframe.input_size = frame->recon.size;
+	vframe.output_dma = dst_dma;
+	vframe.output_cpu = vb2_plane_vaddr(&dst->vb2_buf, 0);
+	vframe.output_size = dst_size;
+	vframe.input_width = frame->width;
+	vframe.input_height = frame->height;
+	vframe.width = copy_w;
+	vframe.height = copy_h;
+	vframe.input_stride = frame->pitch;
+	vframe.input_height_align = 64U;
+	vframe.output_stride = ctx->dst_fmt.bytesperline;
+	vframe.input_ten_bit = frame->ten_bit;
+	vframe.output_ten_bit = (ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_P010);
+	vframe.input_layout = HISTB_VPSS_INPUT_GK6323_TILE;
+	vframe.input_c_stride = frame->pitch;
+	vframe.input_nv21 = !frame->uv_order_nv12;
+	vframe.output_nv21 = (ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_NV21);
+
+	/*
+	 * Verified against 802 vdec_convert_frm (0x007793e0):
+	 *   HFBC Y header @ +0, Y payload @ +head_y_size,
+	 *   C header @ +y_bytes, C payload @ +y_bytes + head_y_size/2.
+	 */
+	if (frame->hfbc) {
+		vframe.input_hfbc = true;
+		vframe.input_head_y_offset = 0U;
+		vframe.input_head_c_offset = frame->y_bytes;
+		vframe.input_head_stride = frame->head_stride;
+		vframe.input_y_offset = frame->head_y_size;
+		vframe.input_c_offset = frame->y_bytes +
+					(frame->head_y_size >> 1);
+	} else {
+		vframe.input_y_offset = 0U;
+		vframe.input_c_offset = frame->y_bytes;
+	}
+
+	if (frame->ten_bit) {
+		vframe.input_low_y_offset = frame->offset_2b;
+		vframe.input_low_c_offset = frame->offset_2b +
+					    frame->y_bytes_2b;
+		vframe.input_low_stride = frame->stride_2b;
+	}
+
+	return histb_vpss_detile(ctx->vdec->vpss, &vframe);
+}
+
+int gk_vdec_present_frame(struct gk_vdec_ctx *ctx,
+			  struct gk_vdec_frame_buf *frame,
+			  struct vb2_v4l2_buffer *dst)
 {
 	u32 dst_stride = ctx->dst_fmt.bytesperline;
 	u32 dst_h = ctx->dst_fmt.height;
-	size_t payload = (size_t)dst_stride * (dst_h + DIV_ROUND_UP(dst_h, 2U));
+	size_t payload;
 	u32 copy_w = min(frame->width, ctx->dst_fmt.width);
 	u32 copy_h = min(frame->height, dst_h);
 	u8 *dst_cpu, *src_cpu, *src_uv, *dst_uv;
 	u32 y;
 	bool swap_uv;
 
+	if (frame->decode_error)
+		dst->flags |= V4L2_BUF_FLAG_ERROR;
+
+	if (ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_HISTB_TILED_10)
+		payload = ctx->dst_fmt.sizeimage;
+	else
+		payload = (size_t)dst_stride * (dst_h + DIV_ROUND_UP(dst_h, 2U));
+
 	if (frame->direct_capture) {
 		vb2_set_plane_payload(&dst->vb2_buf, 0, payload);
-		return;
+		return 0;
+	}
+
+	/* Native 10-bit tiled output from internal DPB slot (e.g. AVS2) */
+	if (ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_HISTB_TILED_10 &&
+	    frame->ten_bit && !frame->linear && !frame->hfbc) {
+		dma_addr_t dst_dma = vb2_dma_contig_plane_dma_addr(&dst->vb2_buf, 0);
+		size_t copy_bytes = min(frame->recon.size,
+					vb2_plane_size(&dst->vb2_buf, 0));
+
+		if (!gk_vdec_mdma_copy_to_dma(ctx, dst_dma, frame, 6U, 0U)) {
+			vb2_set_plane_payload(&dst->vb2_buf, 0, payload);
+			return 0;
+		}
+		dst_cpu = vb2_plane_vaddr(&dst->vb2_buf, 0);
+		if (!dst_cpu || !frame->recon.cpu) {
+			vb2_set_plane_payload(&dst->vb2_buf, 0, 0);
+			return -EIO;
+		}
+		gk_vdec_dma_sync_for_cpu(ctx->vdec, &frame->recon);
+		memcpy(dst_cpu, frame->recon.cpu, copy_bytes);
+		vb2_set_plane_payload(&dst->vb2_buf, 0, payload);
+		return 0;
+	}
+
+	/* Hardware detile / HFBC decompress via VPSS when available */
+	if ((!frame->linear || frame->hfbc) && ctx->vdec->vpss &&
+	    !frame->monochrome) {
+		int vret = gk_vdec_vpss_detile(ctx, frame, dst, copy_w, copy_h);
+
+		if (!vret) {
+			vb2_set_plane_payload(&dst->vb2_buf, 0, payload);
+			return 0;
+		}
+		if (frame->hfbc) {
+			if (vret == -EOPNOTSUPP) {
+				ctx->vdec->hfbc_vpss_broken = true;
+				dev_warn_once(ctx->vdec->dev,
+					      "VPSS rejected HFBC input (%d), disabling HFBC\n",
+					      vret);
+			}
+			vb2_set_plane_payload(&dst->vb2_buf, 0, 0);
+			return vret;
+		}
+	}
+
+	/* Never attempt CPU detile on HFBC-compressed recon buffers */
+	if (frame->hfbc) {
+		vb2_set_plane_payload(&dst->vb2_buf, 0, 0);
+		return -EOPNOTSUPP;
 	}
 
 	dst_cpu = vb2_plane_vaddr(&dst->vb2_buf, 0);
 	if (!dst_cpu || !frame->recon.cpu) {
 		vb2_set_plane_payload(&dst->vb2_buf, 0, 0);
-		return;
+		return -EFAULT;
 	}
 
 	gk_vdec_dma_sync_for_cpu(ctx->vdec, &frame->recon);
 
 	if (ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_P010 && frame->ten_bit) {
-		swap_uv = (gk_vdec_uv_order_override != 0);
+		swap_uv = !frame->uv_order_nv12;
 		gk_vdec_detile_p010((__le16 *)dst_cpu, dst_stride / sizeof(__le16),
 				    dst_h, frame, copy_w, copy_h, swap_uv);
 		vb2_set_plane_payload(&dst->vb2_buf, 0, payload);
-		return;
+		return 0;
 	}
 
 	src_cpu = frame->recon.cpu;
 	src_uv = src_cpu + frame->y_bytes;
 	dst_uv = dst_cpu + (size_t)dst_stride * dst_h;
-	swap_uv = (ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_NV12) &&
-		  (gk_vdec_uv_order_override != 0);
+	swap_uv = (ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_NV12) ?
+		  !frame->uv_order_nv12 : frame->uv_order_nv12;
 
 	if (!frame->linear) {
 		gk_vdec_detile_y(dst_cpu, dst_stride, src_cpu, frame->pitch,
@@ -553,7 +1029,7 @@ void gk_vdec_present_frame(struct gk_vdec_ctx *ctx,
 					  frame->pitch, copy_w,
 					  DIV_ROUND_UP(copy_h, 2U), swap_uv);
 		vb2_set_plane_payload(&dst->vb2_buf, 0, payload);
-		return;
+		return 0;
 	}
 
 	if (dst_stride == frame->pitch && copy_h == frame->height) {
@@ -589,6 +1065,7 @@ void gk_vdec_present_frame(struct gk_vdec_ctx *ctx,
 	}
 
 	vb2_set_plane_payload(&dst->vb2_buf, 0, payload);
+	return 0;
 }
 
 void *gk_vdec_find_ctrl_data(struct gk_vdec_ctx *ctx, u32 id)
@@ -614,7 +1091,8 @@ struct gk_vdec_frame_buf *gk_vdec_find_ref_by_ts(struct gk_vdec_ctx *ctx,
 
 static bool gk_vdec_src_mb_aligned(u32 fourcc)
 {
-	return fourcc == V4L2_PIX_FMT_H264_SLICE;
+	return fourcc == V4L2_PIX_FMT_H264_SLICE ||
+	       fourcc == V4L2_PIX_FMT_H264_MVC;
 }
 
 void gk_vdec_fill_cap_fmt(struct v4l2_pix_format *pix,
@@ -623,8 +1101,10 @@ void gk_vdec_fill_cap_fmt(struct v4l2_pix_format *pix,
 	bool mb_align = gk_vdec_src_mb_aligned(src->pixelformat);
 	u32 w = pix->width ?: src->width;
 	u32 h = pix->height ?: src->height;
-	bool p010 = (pix->pixelformat == V4L2_PIX_FMT_P010) &&
-		    gk_vdec_src_supports_10bit(src->pixelformat);
+	bool supports_10 = gk_vdec_src_supports_10bit(src->pixelformat);
+	bool p010 = (pix->pixelformat == V4L2_PIX_FMT_P010) && supports_10;
+	bool ht10 = (pix->pixelformat == V4L2_PIX_FMT_HISTB_TILED_10) &&
+		    supports_10;
 
 	if (mb_align) {
 		w = ALIGN(w, 16U);
@@ -633,14 +1113,21 @@ void gk_vdec_fill_cap_fmt(struct v4l2_pix_format *pix,
 	w = clamp_t(u32, w, GK_VDEC_MIN_WIDTH, GK_VDEC_MAX_WIDTH);
 	h = clamp_t(u32, h, GK_VDEC_MIN_HEIGHT, GK_VDEC_MAX_HEIGHT);
 
-	if (p010) {
+	if (ht10) {
+		u32 pitch = gk_vdec_vdh_pitch(w);
+
+		pix->pixelformat = V4L2_PIX_FMT_HISTB_TILED_10;
+		pix->bytesperline = pitch;
+		pix->sizeimage = gk_vdec_recon_size(pitch, h, true);
+	} else if (p010) {
 		pix->pixelformat = V4L2_PIX_FMT_P010;
 		pix->bytesperline = ALIGN(w, 2U) * 2U;
 		pix->sizeimage = pix->bytesperline * (h + DIV_ROUND_UP(h, 2U));
 	} else {
 		if (pix->pixelformat != V4L2_PIX_FMT_NV21)
 			pix->pixelformat = V4L2_PIX_FMT_NV12;
-		if (gk_vdec_force_linear == 1) {
+		if (gk_vdec_force_linear != 0 &&
+		    src->pixelformat != V4L2_PIX_FMT_H264_MVC) {
 			u32 pitch = gk_vdec_vdh_pitch(w);
 
 			pix->bytesperline = pitch;
@@ -660,7 +1147,8 @@ void gk_vdec_fill_cap_fmt(struct v4l2_pix_format *pix,
 	pix->xfer_func = src->xfer_func;
 }
 
-static void gk_vdec_fill_out_fmt(struct v4l2_pix_format *pix)
+static void gk_vdec_fill_out_fmt(const struct gk_vdec_dev *vdec,
+				 struct v4l2_pix_format *pix)
 {
 	u32 fourcc = pix->pixelformat;
 	u32 w = pix->width ?: GK_VDEC_DEFAULT_WIDTH;
@@ -669,7 +1157,8 @@ static void gk_vdec_fill_out_fmt(struct v4l2_pix_format *pix)
 	bool valid = false;
 
 	for (i = 0; i < ARRAY_SIZE(gk_vdec_out_formats); i++) {
-		if (gk_vdec_out_formats[i] == fourcc) {
+		if (gk_vdec_out_formats[i] == fourcc &&
+		    gk_vdec_out_fmt_enabled(vdec, fourcc)) {
 			valid = true;
 			break;
 		}
@@ -731,6 +1220,7 @@ static int gk_vdec_job_ready(void *priv)
 		return gk_vdec_vc1_job_ready(ctx);
 	case V4L2_PIX_FMT_VP6:
 	case V4L2_PIX_FMT_VP6F:
+	case V4L2_PIX_FMT_VP6A:
 		return gk_vdec_vp6_job_ready(ctx);
 	default:
 		return 1;
@@ -766,7 +1256,8 @@ static void gk_vdec_device_run(void *priv)
 		return;
 	}
 	if (ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VP6 ||
-	    ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VP6F) {
+	    ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VP6F ||
+	    ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VP6A) {
 		gk_vdec_vp6_device_run(ctx);
 		return;
 	}
@@ -776,12 +1267,14 @@ static void gk_vdec_device_run(void *priv)
 	if (!src || !dst)
 		return;
 
+	ctx->job_repair.valid = false;
 	src_req = src->vb2_buf.req_obj.req;
 	if (src_req)
 		v4l2_ctrl_request_setup(src_req, &ctx->ctrl_handler);
 
 	switch (ctx->src_fmt.pixelformat) {
 	case V4L2_PIX_FMT_H264_SLICE:
+	case V4L2_PIX_FMT_H264_MVC:
 		ret = gk_vdec_h264_run(ctx, src, dst, &run_hw);
 		break;
 	case V4L2_PIX_FMT_HEVC_SLICE:
@@ -832,6 +1325,24 @@ static void gk_vdec_device_run(void *priv)
 	}
 
 	ret = gk_vdec_hw_submit(vdec, ctx->down_msg.dma, ctx->job_inner_ram, &res);
+	if (!ret && res.needs_repair) {
+		int rret = gk_vdec_mdma_repair(ctx, &res);
+
+		if (rret) {
+			dev_warn_ratelimited(vdec->dev,
+					     "VDH partial/error concealment failed: %d\n",
+					     rret);
+			dst->flags |= V4L2_BUF_FLAG_ERROR;
+			atomic64_inc(&vdec->jobs_err);
+			/*
+			 * If no reference exists (-EINVAL), preserve the good
+			 * macroblocks VDH wrote and still present with ERROR
+			 * flag; fail the frame only on MDMA hardware failure.
+			 */
+			if (rret != -EINVAL)
+				ret = rret;
+		}
+	}
 	if (!ret) {
 		switch (ctx->src_fmt.pixelformat) {
 		case V4L2_PIX_FMT_HEVC_SLICE:
@@ -858,18 +1369,26 @@ static void gk_vdec_device_run(void *priv)
 		}
 	}
 
-	held = (ctx->src_fmt.pixelformat == V4L2_PIX_FMT_H264_SLICE) &&
+	held = (ctx->src_fmt.pixelformat == V4L2_PIX_FMT_H264_SLICE ||
+		ctx->src_fmt.pixelformat == V4L2_PIX_FMT_H264_MVC) &&
 	       ctx->h264_pending_field;
 
 	v4l2_m2m_buf_copy_metadata(src, dst, true);
 	src->sequence = ctx->src_seq++;
+
+	if (!ret && !held) {
+		ret = gk_vdec_present_frame(ctx, vb2_to_gk_frame(dst), dst);
+		if (ret) {
+			vb2_to_gk_frame(dst)->recon_valid = false;
+			dst->flags |= V4L2_BUF_FLAG_ERROR;
+		}
+	}
 
 	if (!ret) {
 		if (held) {
 			src->flags |= V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF;
 		} else {
 			src->flags &= ~V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF;
-			gk_vdec_present_frame(ctx, vb2_to_gk_frame(dst), dst);
 			dst->sequence = ctx->dst_seq++;
 		}
 		v4l2_m2m_buf_done_and_job_finish(vdec->m2m_dev, ctx->fh.m2m_ctx,
@@ -1011,7 +1530,8 @@ static int gk_vdec_start_streaming(struct vb2_queue *vq, unsigned int count)
 			if (ret)
 				return ret;
 		} else if (ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VP6 ||
-			   ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VP6F) {
+			   ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VP6F ||
+			   ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VP6A) {
 			int ret = gk_vdec_vp6_alloc(ctx);
 
 			if (ret)
@@ -1031,7 +1551,8 @@ static int gk_vdec_start_streaming(struct vb2_queue *vq, unsigned int count)
 	    ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VC1_ANNEX_L)
 		gk_vdec_vc1_start_streaming(ctx, is_output);
 	if (ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VP6 ||
-	    ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VP6F)
+	    ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VP6F ||
+	    ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VP6A)
 		gk_vdec_vp6_start_streaming(ctx, is_output);
 	return 0;
 }
@@ -1052,7 +1573,8 @@ static void gk_vdec_stop_streaming(struct vb2_queue *vq)
 	    ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VC1_ANNEX_L)
 		gk_vdec_vc1_stop_streaming(ctx, is_output);
 	if (ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VP6 ||
-	    ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VP6F)
+	    ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VP6F ||
+	    ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VP6A)
 		gk_vdec_vp6_stop_streaming(ctx, is_output);
 
 	if (is_output) {
@@ -1146,10 +1668,19 @@ static int gk_vdec_querycap(struct file *file, void *priv,
 static int gk_vdec_enum_fmt_out(struct file *file, void *priv,
 				struct v4l2_fmtdesc *f)
 {
-	if (f->index >= ARRAY_SIZE(gk_vdec_out_formats))
-		return -EINVAL;
-	f->pixelformat = gk_vdec_out_formats[f->index];
-	return 0;
+	struct gk_vdec_ctx *ctx = fh_to_gk_ctx(file_to_v4l2_fh(file));
+	unsigned int i, idx = 0;
+
+	for (i = 0; i < ARRAY_SIZE(gk_vdec_out_formats); i++) {
+		if (!gk_vdec_out_fmt_enabled(ctx->vdec, gk_vdec_out_formats[i]))
+			continue;
+		if (idx == f->index) {
+			f->pixelformat = gk_vdec_out_formats[i];
+			return 0;
+		}
+		idx++;
+	}
+	return -EINVAL;
 }
 
 static int gk_vdec_enum_fmt_cap(struct file *file, void *priv,
@@ -1157,8 +1688,7 @@ static int gk_vdec_enum_fmt_cap(struct file *file, void *priv,
 {
 	struct gk_vdec_ctx *ctx = fh_to_gk_ctx(file_to_v4l2_fh(file));
 	u32 count = gk_vdec_src_supports_10bit(ctx->src_fmt.pixelformat) ?
-		    ARRAY_SIZE(gk_vdec_cap_formats) :
-		    (ARRAY_SIZE(gk_vdec_cap_formats) - 1U);
+		    ARRAY_SIZE(gk_vdec_cap_formats) : 2U;
 
 	if (f->index >= count)
 		return -EINVAL;
@@ -1182,7 +1712,7 @@ static int gk_vdec_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
 	struct gk_vdec_ctx *ctx = fh_to_gk_ctx(file_to_v4l2_fh(file));
 
 	if (V4L2_TYPE_IS_OUTPUT(f->type))
-		gk_vdec_fill_out_fmt(&f->fmt.pix);
+		gk_vdec_fill_out_fmt(ctx->vdec, &f->fmt.pix);
 	else
 		gk_vdec_fill_cap_fmt(&f->fmt.pix, &ctx->src_fmt);
 	return 0;
@@ -1204,7 +1734,7 @@ static int gk_vdec_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 		if (vb2_is_busy(peer_vq))
 			return -EBUSY;
 
-		gk_vdec_fill_out_fmt(&f->fmt.pix);
+		gk_vdec_fill_out_fmt(ctx->vdec, &f->fmt.pix);
 		ctx->src_fmt = f->fmt.pix;
 		stateful = gk_vdec_src_is_stateful(ctx->src_fmt.pixelformat);
 		vq->supports_requests = !stateful;
@@ -1232,7 +1762,8 @@ static int gk_vdec_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 		    ctx->src_fmt.pixelformat != V4L2_PIX_FMT_VC1_ANNEX_L)
 			gk_vdec_vc1_free(ctx);
 		if (ctx->src_fmt.pixelformat != V4L2_PIX_FMT_VP6 &&
-		    ctx->src_fmt.pixelformat != V4L2_PIX_FMT_VP6F)
+		    ctx->src_fmt.pixelformat != V4L2_PIX_FMT_VP6F &&
+		    ctx->src_fmt.pixelformat != V4L2_PIX_FMT_VP6A)
 			gk_vdec_vp6_free(ctx);
 
 		ctx->dst_fmt.width = ctx->src_fmt.width;
@@ -1251,7 +1782,8 @@ static int gk_vdec_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 		    ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VC1_ANNEX_L)
 			gk_vdec_vc1_set_capture_configured(ctx);
 		if (ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VP6 ||
-		    ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VP6F)
+		    ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VP6F ||
+		    ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VP6A)
 			gk_vdec_vp6_set_capture_configured(ctx);
 	}
 	return 0;
@@ -1260,6 +1792,7 @@ static int gk_vdec_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 static int gk_vdec_enum_framesizes(struct file *file, void *priv,
 				   struct v4l2_frmsizeenum *fsize)
 {
+	struct gk_vdec_ctx *ctx = fh_to_gk_ctx(file_to_v4l2_fh(file));
 	unsigned int i;
 	bool found = false;
 
@@ -1267,7 +1800,8 @@ static int gk_vdec_enum_framesizes(struct file *file, void *priv,
 		return -EINVAL;
 
 	for (i = 0; i < ARRAY_SIZE(gk_vdec_out_formats); i++)
-		if (gk_vdec_out_formats[i] == fsize->pixel_format)
+		if (gk_vdec_out_formats[i] == fsize->pixel_format &&
+		    gk_vdec_out_fmt_enabled(ctx->vdec, fsize->pixel_format))
 			found = true;
 	for (i = 0; i < ARRAY_SIZE(gk_vdec_cap_formats); i++)
 		if (gk_vdec_cap_formats[i] == fsize->pixel_format)
@@ -1347,7 +1881,8 @@ static int gk_vdec_decoder_cmd(struct file *file, void *priv,
 	    ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VC1_ANNEX_L)
 		return gk_vdec_vc1_decoder_cmd(ctx, dc);
 	if (ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VP6 ||
-	    ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VP6F)
+	    ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VP6F ||
+	    ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VP6A)
 		return gk_vdec_vp6_decoder_cmd(ctx, dc);
 
 	return v4l2_m2m_ioctl_stateless_decoder_cmd(file, priv, dc);
@@ -1418,8 +1953,10 @@ static const struct v4l2_ctrl_config gk_vdec_ctrls[] = {
 	{
 		.id = V4L2_CID_MPEG_VIDEO_H264_PROFILE,
 		.min = V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE,
-		.max = V4L2_MPEG_VIDEO_H264_PROFILE_HIGH,
-		.menu_skip_mask = BIT_ULL(V4L2_MPEG_VIDEO_H264_PROFILE_EXTENDED),
+		.max = V4L2_MPEG_VIDEO_H264_PROFILE_MULTIVIEW_HIGH,
+		.menu_skip_mask = BIT_ULL(V4L2_MPEG_VIDEO_H264_PROFILE_EXTENDED) |
+				  GENMASK_ULL(V4L2_MPEG_VIDEO_H264_PROFILE_SCALABLE_HIGH_INTRA,
+					      V4L2_MPEG_VIDEO_H264_PROFILE_HIGH_10),
 		.def = V4L2_MPEG_VIDEO_H264_PROFILE_HIGH,
 	},
 	{
@@ -1562,7 +2099,7 @@ static int gk_vdec_open(struct file *file)
 		return -ENOMEM;
 
 	ctx->vdec = vdec;
-	gk_vdec_fill_out_fmt(&ctx->src_fmt);
+	gk_vdec_fill_out_fmt(vdec, &ctx->src_fmt);
 	gk_vdec_fill_cap_fmt(&ctx->dst_fmt, &ctx->src_fmt);
 
 	v4l2_fh_init(&ctx->fh, video_devdata(file));
@@ -1627,9 +2164,59 @@ static const struct media_device_ops gk_vdec_media_ops = {
 
 /* ---------- Platform Driver ---------- */
 
+static void gk_vdec_put_vpss(void *data)
+{
+	histb_vpss_put(data);
+}
+
+static int gk_vdec_read_otp_caps(struct gk_vdec_dev *vdec)
+{
+	struct regmap *sysctrl, *peri;
+	u32 sysid = 0, peri_val = 0, otp;
+	int ret;
+
+	sysctrl = syscon_regmap_lookup_by_phandle_optional(vdec->dev->of_node,
+							   "hisilicon,sysctrl");
+	if (IS_ERR(sysctrl))
+		return PTR_ERR(sysctrl) == -EPROBE_DEFER ? -EPROBE_DEFER : 0;
+
+	peri = syscon_regmap_lookup_by_phandle_optional(vdec->dev->of_node,
+							"goke,peri");
+	if (IS_ERR(peri))
+		return PTR_ERR(peri) == -EPROBE_DEFER ? -EPROBE_DEFER : 0;
+
+	if (!sysctrl || !peri)
+		return 0;
+
+	ret = regmap_read(sysctrl, GK_SC_SYSID_OFF, &sysid);
+	if (ret)
+		return 0;
+	ret = regmap_read(peri, GK_PERI_OTP_OFF, &peri_val);
+	if (ret)
+		return 0;
+
+	/*
+	 * Verified against 802 pdt_init (0x007728b8) & pdt_get_dec_cap
+	 * (0x00773a44): reads 16-bit halfword at +2 of PERI_CHIP_ID (bits
+	 * [20:16]), matching histb-socinfo GK6323_CHIP_ID_HIGH.
+	 */
+	if (sysid == GK_SC_SYSID_GK6323V100C) {
+		otp = FIELD_GET(GK_PERI_OTP_SKU_MASK, peri_val);
+		if (otp == 24U) {
+			vdec->disable_vp9 = true;
+			dev_info(vdec->dev, "OTP SKU %u disables VP9\n", otp);
+		} else if (otp == 25U || otp == 26U) {
+			vdec->disable_avs2 = true;
+			dev_info(vdec->dev, "OTP SKU %u disables AVS2\n", otp);
+		}
+	}
+	return 0;
+}
+
 static int gk_vdec_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	struct device_node *vpss_np;
 	struct gk_vdec_dev *vdec;
 	int ret;
 
@@ -1644,6 +2231,35 @@ static int gk_vdec_probe(struct platform_device *pdev)
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 	if (ret)
 		return ret;
+
+	ret = gk_vdec_read_otp_caps(vdec);
+	if (ret)
+		return ret;
+
+	vpss_np = of_parse_phandle(dev->of_node, "hisilicon,vpss", 0);
+	if (vpss_np) {
+		bool avail = of_device_is_available(vpss_np);
+
+		of_node_put(vpss_np);
+		if (avail) {
+			vdec->vpss = histb_vpss_get(dev);
+			if (IS_ERR(vdec->vpss)) {
+				ret = PTR_ERR(vdec->vpss);
+				if (ret == -EPROBE_DEFER)
+					return ret;
+				dev_warn(dev,
+					 "VPSS unavailable (%d), using CPU fallback\n",
+					 ret);
+				vdec->vpss = NULL;
+			} else if (vdec->vpss) {
+				ret = devm_add_action_or_reset(dev,
+							       gk_vdec_put_vpss,
+							       vdec->vpss);
+				if (ret)
+					return ret;
+			}
+		}
+	}
 
 	ret = gk_vdec_hw_init(vdec, pdev);
 	if (ret)

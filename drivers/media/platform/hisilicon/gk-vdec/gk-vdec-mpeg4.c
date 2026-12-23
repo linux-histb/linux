@@ -18,16 +18,20 @@
 #include "gk-vdec.h"
 #include "../histb-vdec-mpeg4.h"
 
-/* Keep the reviewed parser/builders in one translation unit; histb is not
- * edited and this file has no dependency on its runtime queue code. */
+/*
+ * Keep the reviewed parser/builders in one translation unit; histb is not
+ * edited and this file has no dependency on its runtime queue code.
+ */
 #include "../histb-vdec-mpeg4.c"
 
 #define GK_MPEG4_SLOTS                 8U
 #define GK_MPEG4_MAX_SLICES            HISTB_MPEG4_MAX_SLICES
 #define GK_MPEG4_SLICE_MSG_SIZE        (HISTB_MPEG4_SLICE_MSG_WORDS * sizeof(__le32))
 
-/* HiSTB's MPEG-4 auxiliary buffers are the only local size evidence for the
- * PIC fields not covered by the shared GK ext arena. */
+/*
+ * HiSTB's MPEG-4 auxiliary buffers are the only local size evidence for the
+ * PIC fields not covered by the shared GK ext arena.
+ */
 #define GK_MPEG4_ITRANS_SIZE           45056U
 #define GK_MPEG4_DNR_SIZE              SZ_64K
 #define GK_MPEG4_PMV_TOP_SIZE          SZ_1M
@@ -245,6 +249,7 @@ static void gk_mpeg4_emit(struct gk_vdec_ctx *ctx, struct gk_vdec_mpeg4 *mp)
 	struct vb2_v4l2_buffer *dst;
 	struct gk_mpeg4_output out;
 	struct gk_vdec_frame_buf *surface;
+	int pret;
 
 	if (!mp->output_count)
 		return;
@@ -257,7 +262,9 @@ static void gk_mpeg4_emit(struct gk_vdec_ctx *ctx, struct gk_vdec_mpeg4 *mp)
 	mp->output_count--;
 	surface = &mp->surface[out.slot];
 	dst = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
-	gk_vdec_present_frame(ctx, surface, dst);
+	pret = gk_vdec_present_frame(ctx, surface, dst);
+	if (pret)
+		dst->flags |= V4L2_BUF_FLAG_ERROR;
 	dst->vb2_buf.timestamp = out.timestamp;
 	dst->sequence = ctx->dst_seq++;
 	dst->field = V4L2_FIELD_NONE;
@@ -273,7 +280,7 @@ static void gk_mpeg4_emit(struct gk_vdec_ctx *ctx, struct gk_vdec_mpeg4 *mp)
 		v4l2_event_queue_fh(&ctx->fh, &gk_vdec_eos_event);
 		mp->eos = false;
 	}
-	v4l2_m2m_buf_done(dst, VB2_BUF_STATE_DONE);
+	v4l2_m2m_buf_done(dst, pret ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
 }
 
 static void gk_mpeg4_init_common_msg(struct gk_vdec_ctx *ctx,
@@ -511,38 +518,10 @@ static int gk_mpeg4_check_report(struct gk_vdec_ctx *ctx,
 	return -EIO;
 }
 
-/*
- * MDMA accepts a picture message rather than byte ranges. Only the
- * uncompressed, 8-bit tiled MPEG-4 layout is used here. Both surfaces
- * belong to this decoder context and their pitches must match.
- */
 static int gk_mpeg4_repeat(struct gk_vdec_ctx *ctx, struct gk_vdec_frame_buf *dst,
 			   struct gk_vdec_frame_buf *src)
 {
-	__le32 *msg = ctx->down_msg.cpu;
-	u32 size;
-
-	if (!src || !src->recon_valid || src == dst ||
-	    src->width != dst->width || src->height != dst->height ||
-	    src->pitch != dst->pitch || src->y_bytes != dst->y_bytes ||
-	    src->linear || dst->linear || src->ten_bit || dst->ten_bit)
-		return -EINVAL;
-
-	size = (src->width / 16 - 1) | ((src->height / 16 - 1) << 16);
-	memset(msg, 0, GK_VDEC_DOWN_SIZE);
-	msg[0] = cpu_to_le32(lower_32_bits(src->recon.dma) >> 4);
-	msg[1] = cpu_to_le32(lower_32_bits(src->recon.dma + src->y_bytes) >> 4);
-	msg[2] = cpu_to_le32(lower_32_bits(dst->recon.dma) >> 4);
-	msg[3] = cpu_to_le32(lower_32_bits(dst->recon.dma + dst->y_bytes) >> 4);
-	msg[4] = cpu_to_le32(src->pitch);
-	msg[6] = cpu_to_le32(size);
-	msg[7] = cpu_to_le32(BIT(29));
-	msg[11] = cpu_to_le32(dst->pitch);
-	msg[13] = cpu_to_le32(size);
-
-	gk_vdec_dma_sync_for_device(ctx->vdec, &src->recon);
-	gk_vdec_dma_sync_for_device(ctx->vdec, &dst->recon);
-	return gk_vdec_hw_mdma(ctx->vdec, ctx->down_msg.dma);
+	return gk_vdec_mdma_copy_frame(ctx, dst, src, 4U, 0U);
 }
 
 static int gk_mpeg4_parse_next(struct gk_vdec_ctx *ctx,
@@ -819,9 +798,8 @@ void gk_vdec_mpeg4_device_run(struct gk_vdec_ctx *ctx)
 		gk_mpeg4_update_format(ctx, mp);
 		ret = 0;
 	}
-	if (!gk_mpeg4_capture_ready(ctx, mp)) {
+	if (!gk_mpeg4_capture_ready(ctx, mp))
 		goto finish;
-	}
 	if (mp->frame.vop.coding_type == HISTB_MPEG4_P_VOP ||
 	    mp->frame.vop.coding_type == HISTB_MPEG4_S_VOP) {
 		if (!mp->have_anchor)
@@ -856,6 +834,7 @@ void gk_vdec_mpeg4_device_run(struct gk_vdec_ctx *ctx)
 	if (ret)
 		goto source_error;
 	cur = &mp->surface[slot];
+	cur->decode_error = false;
 	if (mp->frame.vop.coding_type == HISTB_MPEG4_N_VOP) {
 		/* Keep the predictor and its motion vectors in the original slot. */
 		ret = gk_mpeg4_repeat(ctx, cur, &mp->surface[mp->latest_slot]);
@@ -876,10 +855,22 @@ void gk_vdec_mpeg4_device_run(struct gk_vdec_ctx *ctx)
 			gk_vdec_dma_sync_for_device(vdec, &backward->recon);
 			gk_vdec_dma_sync_for_device(vdec, &backward->pmv);
 		}
+		gk_vdec_set_job_repair(ctx, cur, forward ?: backward,
+				       width / 16U, height / 16U, 4U, 0U);
 		ret = gk_vdec_hw_submit(vdec, ctx->down_msg.dma,
 					ctx->job_inner_ram, &result);
-		if (!ret)
+		if (!ret && result.needs_repair) {
+			int rret = gk_vdec_mdma_repair(ctx, &result);
+
+			if (rret) {
+				atomic64_inc(&vdec->jobs_err);
+				cur->decode_error = true;
+				if (rret != -EINVAL)
+					ret = rret;
+			}
+		} else if (!ret) {
 			ret = gk_mpeg4_check_report(ctx, &result);
+		}
 	}
 	if (!ret) {
 		cur->ref_ts = src->vb2_buf.timestamp;

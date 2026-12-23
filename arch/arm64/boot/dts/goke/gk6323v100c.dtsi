@@ -789,6 +789,9 @@
 				     <GIC_SPI 95 IRQ_TYPE_LEVEL_HIGH>;
 			interrupt-names = "pxp", "smmu", "mdma";
 			goke,crg = <&goke_crg>;
+			hisilicon,sysctrl = <&goke_sys>;
+			goke,peri = <&goke_peri>;
+			hisilicon,vpss = <&vpss>;
 			status = "disabled";
 		};
 

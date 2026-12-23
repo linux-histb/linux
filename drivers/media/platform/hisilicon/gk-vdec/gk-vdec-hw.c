@@ -42,7 +42,7 @@
 #define GK_PXP_DONE		BIT(17)
 #define GK_PXP_ERROR		BIT(18)
 #define GK_PXP_PARTIAL		BIT(19)
-#define GK_PXP_CAUSES		(GK_PXP_DONE | GK_PXP_PARTIAL)
+#define GK_PXP_CAUSES		(GK_PXP_DONE | GK_PXP_ERROR | GK_PXP_PARTIAL)
 #define GK_PXP_ID		GENMASK(15, 0)
 #define GK_PXP_SLOT		GENMASK(26, 24)
 
@@ -380,6 +380,7 @@ int gk_vdec_hw_submit(struct gk_vdec_dev *vdec, dma_addr_t down_dma,
 		slot_cfg |= GK_SLOT_INNER_RAM;
 	writel(slot_cfg, vdec->core + GK_SLOT_CFG(slot));
 	writel(lower_32_bits(down_dma) >> 4, vdec->core + GK_SLOT_DOWN(slot));
+	/* Order DOWN message writes before starting VDH slot execution */
 	wmb();
 	writel(1, vdec->core + GK_SLOT_BSP_START(slot));
 	writel(1, vdec->core + GK_SLOT_PXP_START(slot));
@@ -419,8 +420,7 @@ int gk_vdec_hw_submit(struct gk_vdec_dev *vdec, dma_addr_t down_dma,
 		gk_vdec_hw_reset(vdec);
 		gk_vdec_program_smmu(vdec);
 		ret = -ETIMEDOUT;
-	} else if (res->mmu_fault || !(res->pxp_status & GK_PXP_DONE) ||
-		   (res->pxp_status & (GK_PXP_ERROR | GK_PXP_PARTIAL)) ||
+	} else if (res->mmu_fault || !(res->pxp_status & GK_PXP_CAUSES) ||
 		   FIELD_GET(GK_PXP_ID, res->pxp_status) != id ||
 		   FIELD_GET(GK_PXP_SLOT, res->pxp_status) != slot) {
 		dev_err_ratelimited(vdec->dev,
@@ -430,6 +430,22 @@ int gk_vdec_hw_submit(struct gk_vdec_dev *vdec, dma_addr_t down_dma,
 		gk_vdec_hw_reset(vdec);
 		gk_vdec_program_smmu(vdec);
 		ret = -EIO;
+	} else if (res->pxp_status & (GK_PXP_ERROR | GK_PXP_PARTIAL)) {
+		/*
+		 * Preserve already-reconstructed macroblocks in DRAM and let
+		 * the caller conceal damaged ranges via MDMA0. If VDH did not
+		 * also signal DONE, cancel/reset VDH so the next job starts
+		 * from a clean hardware state.
+		 */
+		res->needs_repair = true;
+		dev_dbg(vdec->dev,
+			"VDH partial/error slot=%u id=%u pxp=%#x reports=%u\n",
+			slot, id, res->pxp_status, res->reports);
+		if (!(res->pxp_status & GK_PXP_DONE)) {
+			gk_vdec_hw_cancel(vdec, slot, id);
+			gk_vdec_hw_reset(vdec);
+			gk_vdec_program_smmu(vdec);
+		}
 	}
 
 	if (!ret)
@@ -469,6 +485,7 @@ int gk_vdec_hw_run_bpd(struct gk_vdec_dev *vdec, const u32 cfg[12],
 	writel(0xffffffffU, bpd + GK_BPD_INT_MASK);
 	for (i = 0; i < 12; i++)
 		writel(cfg[i], bpd + GK_BPD_CFG(i));
+	/* Order BPD config register writes before triggering start pulse */
 	wmb();
 
 	writel(0, bpd + GK_BPD_START);

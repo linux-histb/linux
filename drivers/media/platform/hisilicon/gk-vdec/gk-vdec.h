@@ -18,7 +18,10 @@
 #include <media/v4l2-device.h>
 #include <media/v4l2-fh.h>
 #include <media/v4l2-mem2mem.h>
+#include <media/videobuf2-dma-contig.h>
 #include <media/videobuf2-v4l2.h>
+
+#include "../histb-vpss.h"
 
 #define GK_VDEC_NAME			"gk-vdec"
 
@@ -94,6 +97,10 @@
 #define GK_VDEC_DPB_SIZE		16U
 #define GK_VDEC_H264_DPB_SIZE		GK_VDEC_DPB_SIZE
 #define GK_VDEC_APC_INVALID		(-1)
+/* Factory pdt_get_cmp_flag (0x0077350c): HFBC auto threshold (> 3840*2160-1) */
+#define GK_VDEC_HFBC_PIX_THRESH		0x7e8fffU
+/* Factory mdma_repair_hal_write_msg (0x006afe98): max 200 repair ranges */
+#define GK_VDEC_MDMA_MAX_RANGES		200U
 
 struct gk_vdec_dma_buf {
 	void *cpu;
@@ -127,11 +134,26 @@ struct gk_vdec_frame_buf {
 	u32 stride_2b;
 	u32 offset_2b;
 	u32 y_bytes_2b;
+	u32 head_stride;
+	u32 head_y_size;
 	bool linear;
 	bool ten_bit;
+	bool hfbc;
+	bool uv_order_nv12;
 	bool direct_capture;
 	bool recon_valid;
 	bool monochrome;
+	bool decode_error;
+};
+
+struct gk_vdec_repair_info {
+	struct gk_vdec_frame_buf *cur;
+	struct gk_vdec_frame_buf *ref;
+	u32 units_w;
+	u32 units_h;
+	u8 log2_unit;
+	u8 pic_struct;
+	bool valid;
 };
 
 struct gk_vdec_hw_result {
@@ -139,11 +161,13 @@ struct gk_vdec_hw_result {
 	u32 reports;
 	u32 mmu_fault;
 	bool timed_out;
+	bool needs_repair;
 };
 
 struct gk_vdec_dev {
 	struct device *dev;
 	struct regmap *crg;
+	struct histb_vpss *vpss;
 	void __iomem *core;
 	void __iomem *wrap;
 	void __iomem *mmu;
@@ -151,6 +175,9 @@ struct gk_vdec_dev {
 	int pxp_irq;
 	int smmu_irq;
 	int mdma_irq;
+	bool disable_vp9;
+	bool disable_avs2;
+	bool hfbc_vpss_broken;
 
 	struct media_device mdev;
 	struct v4l2_device v4l2_dev;
@@ -199,6 +226,7 @@ struct gk_vdec_ctx {
 	/* Shared per-job metadata */
 	bool job_inner_ram;
 	u32 job_total_units;
+	struct gk_vdec_repair_info job_repair;
 
 	/* H.264 per-stream & multi-slice state */
 	struct gk_vdec_frame_buf *apc[GK_VDEC_DPB_SIZE];
@@ -267,6 +295,7 @@ struct gk_vdec_ctx {
 
 extern int gk_vdec_uv_order_override;
 extern int gk_vdec_force_linear;
+extern int gk_vdec_hfbc;
 
 static inline struct gk_vdec_ctx *fh_to_gk_ctx(struct v4l2_fh *fh)
 {
@@ -279,12 +308,30 @@ vb2_to_gk_frame(struct vb2_v4l2_buffer *vb)
 	return container_of(vb, struct gk_vdec_frame_buf, m2m_buf.vb);
 }
 
+static inline dma_addr_t gk_vdec_frame_dma(struct gk_vdec_frame_buf *frame)
+{
+	return frame->direct_capture ?
+	       vb2_dma_contig_plane_dma_addr(&frame->m2m_buf.vb.vb2_buf, 0) :
+	       frame->recon.dma;
+}
+
 /* Factory pdt_get_dec_size pitch rule: 256/512 alignment */
 static inline u32 gk_vdec_vdh_pitch(u32 width)
 {
 	if (width & 255U)
 		return (width & ~255U) + ((width & 256U) ? 512U : 256U);
 	return width;
+}
+
+/* Factory pdt_get_dec_size (0x007736b8): HFBC header stride & luma header size */
+static inline u32 gk_vdec_hfbc_head_stride(u32 width)
+{
+	return ALIGN(width, 2048U) >> 7;
+}
+
+static inline u32 gk_vdec_hfbc_head_y_size(u32 width, u32 height)
+{
+	return (gk_vdec_hfbc_head_stride(width) * ALIGN(height, 64U)) >> 1;
 }
 
 /*
@@ -296,6 +343,16 @@ static inline size_t gk_vdec_recon_size(u32 pitch, u32 height, bool ten_bit)
 	size_t size = (size_t)pitch * ALIGN(height, 64) * 3 / 2 + SZ_1K;
 
 	return ten_bit ? size + size / 4 : size;
+}
+
+static inline size_t gk_vdec_recon_size_hfbc(u32 pitch, u32 width, u32 height,
+					     bool ten_bit, bool hfbc)
+{
+	size_t size = gk_vdec_recon_size(pitch, height, ten_bit);
+
+	if (hfbc)
+		size += (size_t)gk_vdec_hfbc_head_y_size(width, height) * 3U / 2U;
+	return size;
 }
 
 static inline bool gk_vdec_dma_ok(dma_addr_t dma, size_t size)
@@ -331,17 +388,44 @@ void gk_vdec_dma_sync_for_device(struct gk_vdec_dev *vdec,
 				 struct gk_vdec_dma_buf *buf);
 void gk_vdec_dma_sync_for_cpu(struct gk_vdec_dev *vdec,
 			      struct gk_vdec_dma_buf *buf);
-int gk_vdec_ensure_frame_buf(struct gk_vdec_ctx *ctx,
-			     struct gk_vdec_frame_buf *frame,
-			     struct vb2_v4l2_buffer *dst,
-			     u32 width, u32 height, bool linear, bool ten_bit,
-			     bool reclaim_non_apc);
+bool gk_vdec_want_hfbc(struct gk_vdec_ctx *ctx, u32 width, u32 height,
+		       bool progressive);
+bool gk_vdec_want_linear(struct gk_vdec_ctx *ctx, u32 width, u32 height,
+			 bool ten_bit, bool progressive, bool hfbc);
+u32 gk_vdec_uv_order(const struct gk_vdec_ctx *ctx, bool linear, bool hfbc);
+int gk_vdec_ensure_frame_buf_ex(struct gk_vdec_ctx *ctx,
+				struct gk_vdec_frame_buf *frame,
+				struct vb2_v4l2_buffer *dst,
+				u32 width, u32 height, bool linear,
+				bool ten_bit, bool hfbc,
+				bool reclaim_non_apc);
+static inline int gk_vdec_ensure_frame_buf(struct gk_vdec_ctx *ctx,
+					   struct gk_vdec_frame_buf *frame,
+					   struct vb2_v4l2_buffer *dst,
+					   u32 width, u32 height, bool linear,
+					   bool ten_bit, bool reclaim_non_apc)
+{
+	return gk_vdec_ensure_frame_buf_ex(ctx, frame, dst, width, height,
+					   linear, ten_bit, false,
+					   reclaim_non_apc);
+}
 void gk_vdec_release_frame_buf(struct gk_vdec_ctx *ctx,
 			       struct gk_vdec_frame_buf *frame);
 void gk_vdec_reset_apc(struct gk_vdec_ctx *ctx);
-void gk_vdec_present_frame(struct gk_vdec_ctx *ctx,
-			   struct gk_vdec_frame_buf *frame,
-			   struct vb2_v4l2_buffer *dst);
+int gk_vdec_present_frame(struct gk_vdec_ctx *ctx,
+			  struct gk_vdec_frame_buf *frame,
+			  struct vb2_v4l2_buffer *dst);
+void gk_vdec_set_job_repair(struct gk_vdec_ctx *ctx,
+			    struct gk_vdec_frame_buf *cur,
+			    struct gk_vdec_frame_buf *ref,
+			    u32 units_w, u32 units_h,
+			    u8 log2_unit, u8 pic_struct);
+int gk_vdec_mdma_copy_frame(struct gk_vdec_ctx *ctx,
+			    struct gk_vdec_frame_buf *dst,
+			    struct gk_vdec_frame_buf *src,
+			    u8 log2_unit, u8 pic_struct);
+int gk_vdec_mdma_repair(struct gk_vdec_ctx *ctx,
+			const struct gk_vdec_hw_result *res);
 void *gk_vdec_find_ctrl_data(struct gk_vdec_ctx *ctx, u32 id);
 struct gk_vdec_frame_buf *gk_vdec_find_ref_by_ts(struct gk_vdec_ctx *ctx,
 						 u64 ts);

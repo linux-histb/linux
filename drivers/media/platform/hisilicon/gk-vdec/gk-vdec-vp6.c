@@ -54,8 +54,6 @@ struct gk_vdec_vp6 {
 	bool bottom_up;
 };
 
-void gk_vdec_vp6_free(struct gk_vdec_ctx *ctx);
-
 static void gk_vp6_free_surface(struct gk_vdec_ctx *ctx,
 				struct gk_vdec_frame_buf *surface)
 {
@@ -114,8 +112,10 @@ static int gk_vp6_ensure_surface(struct gk_vdec_ctx *ctx,
 		return -EOVERFLOW;
 	if (surface->recon_valid && surface->width == display_width &&
 	    surface->height == display_height && surface->pitch == pitch &&
-	    surface->recon.size >= recon_size)
+	    surface->recon.size >= recon_size) {
+		surface->decode_error = false;
 		return 0;
+	}
 
 	gk_vp6_free_surface(ctx, surface);
 	ret = gk_vdec_dma_alloc(ctx->vdec, &surface->recon, recon_size, true);
@@ -134,6 +134,7 @@ static int gk_vp6_ensure_surface(struct gk_vdec_ctx *ctx,
 	surface->direct_capture = false;
 	surface->recon_valid = true;
 	surface->monochrome = false;
+	surface->decode_error = false;
 	return 0;
 }
 
@@ -155,6 +156,25 @@ static int gk_vp6_copy_source(struct gk_vdec_ctx *ctx,
 	data = vb2_plane_vaddr(&src->vb2_buf, 0);
 	if (!data)
 		return -EFAULT;
+	/*
+	 * Factory stm_raw_adjust_vp6a (0x0069ab60): FLV/FFmpeg VP6A packets
+	 * begin with a 24-bit big-endian alpha_offset followed by the YUV
+	 * VP6F frame and the trailing alpha VP6F plane. Strip the 3-byte
+	 * header and clamp to the YUV payload for VDH decode.
+	 */
+	if (ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VP6A) {
+		u32 alpha_off;
+
+		if (*used <= 3U)
+			return -EINVAL;
+		alpha_off = ((u32)data[offset] << 16) |
+			    ((u32)data[offset + 1] << 8) |
+			    data[offset + 2];
+		offset += 3U;
+		*used -= 3U;
+		if (alpha_off >= 3U && alpha_off <= *used)
+			*used = alpha_off;
+	}
 	ret = gk_vdec_ensure_bitstream(ctx, GK_VP6_PREFIX + *used +
 				      GK_VDEC_STREAM_GUARD, 0);
 	if (ret)
@@ -277,10 +297,10 @@ static void gk_vp6_write_common(struct gk_vdec_ctx *ctx,
 	u32 rewind = pic->count + 8;
 	unsigned int i;
 
- 	memset(down, 0, GK_VDEC_DOWN_SLICE_OFF);
- 	memset(down + GK_VDEC_DOWN_REPORT_OFF, 0,
- 	       GK_VDEC_MAX_UP_REPORTS * 4U * sizeof(__le32));
- 	memset(down + GK_VDEC_DOWN_PIC_OFF, 0, 0x200U);
+	memset(down, 0, GK_VDEC_DOWN_SLICE_OFF);
+	memset(down + GK_VDEC_DOWN_REPORT_OFF, 0,
+	       GK_VDEC_MAX_UP_REPORTS * 4U * sizeof(__le32));
+	memset(down + GK_VDEC_DOWN_PIC_OFF, 0, 0x200U);
 	/* Common GK PUB (hal_vp6_write_pub_msg). */
 	gk_vdec_down_put(down, 0x08, 0x41000000U | ((total_mbs - 1U) & 0xfffffU));
 	gk_vdec_down_put(down, 0x0c, 0x0000c00aU);
@@ -301,8 +321,8 @@ static void gk_vp6_write_common(struct gk_vdec_ctx *ctx,
 	gk_vdec_down_put(down, 0x58, lower_32_bits(vdec->ext_mem.dma +
 					 GK_VDEC_EXT_SCRATCH_OFF +
 					 GK_VDEC_EXT_BASE_PMV_OFF) >> 4);
- 	/* VP6 has context-level top banks, not a per-surface PMV. */
- 	gk_vdec_down_put(down, 0x5c, 0);
+	/* VP6 has context-level top banks, not a per-surface PMV. */
+	gk_vdec_down_put(down, 0x5c, 0);
 	gk_vdec_down_put(down, 0x60, lower_32_bits(vdec->ext_mem.dma +
 					 GK_VDEC_EXT_SCRATCH_OFF +
 					 GK_VDEC_EXT_BASE_RCN_OFF) >> 4);
@@ -450,15 +470,18 @@ static void gk_vp6_emit(struct gk_vdec_ctx *ctx, struct gk_vdec_vp6 *vp6)
 	struct vb2_v4l2_buffer *dst;
 	struct gk_vdec_frame_buf *surface;
 	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
+	int pret;
 
 	dst = v4l2_m2m_next_dst_buf(m2m);
 	if (!dst || !vp6->output_valid || vp6->display_slot < 0)
 		return;
 	surface = &vp6->surface[vp6->display_slot];
 	dst = v4l2_m2m_dst_buf_remove(m2m);
-	gk_vdec_present_frame(ctx, surface, dst);
- 	if (vp6->bottom_up)
- 		gk_vp6_flip_capture(ctx, surface, dst);
+	pret = gk_vdec_present_frame(ctx, surface, dst);
+	if (pret)
+		dst->flags |= V4L2_BUF_FLAG_ERROR;
+	else if (vp6->bottom_up)
+		gk_vp6_flip_capture(ctx, surface, dst);
 	dst->vb2_buf.timestamp = surface->ref_ts;
 	dst->sequence = ctx->dst_seq++;
 	dst->field = V4L2_FIELD_NONE;
@@ -477,7 +500,7 @@ static void gk_vp6_emit(struct gk_vdec_ctx *ctx, struct gk_vdec_vp6 *vp6)
 			vp6->eos = false;
 		}
 	}
-	v4l2_m2m_buf_done(dst, VB2_BUF_STATE_DONE);
+	v4l2_m2m_buf_done(dst, pret ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
 }
 
 int gk_vdec_vp6_alloc(struct gk_vdec_ctx *ctx)
@@ -495,7 +518,7 @@ int gk_vdec_vp6_alloc(struct gk_vdec_ctx *ctx)
 	vp6->previous = -1;
 	vp6->golden = -1;
 	vp6->display_slot = -1;
- 	vp6->bottom_up = ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VP6;
+	vp6->bottom_up = ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VP6;
 	ctx->vp6 = vp6;
 	ret = gk_vdec_dma_alloc(ctx->vdec, &vp6->worker,
 				CV200_VP6_WORKER_SIZE, false);
@@ -536,8 +559,8 @@ void gk_vdec_vp6_start_streaming(struct gk_vdec_ctx *ctx, bool output)
 
 	if (!vp6)
 		return;
- 	if (output)
- 		vp6->bottom_up = ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VP6;
+	if (output)
+		vp6->bottom_up = ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VP6;
 	mutex_lock(&vp6->lock);
 	if (!output) {
 		vp6->cap_width = ctx->dst_fmt.width;
@@ -644,10 +667,25 @@ void gk_vdec_vp6_device_run(struct gk_vdec_ctx *ctx)
 	ctx->job_inner_ram = false;
 	ctx->job_total_units = (u32)pending->model.coded_cols *
 			       pending->model.coded_rows;
+	gk_vdec_set_job_repair(ctx, &vp6->surface[slot],
+			       vp6->previous >= 0 ? &vp6->surface[vp6->previous] :
+			       vp6->golden >= 0 ? &vp6->surface[vp6->golden] : NULL,
+			       pending->model.coded_cols,
+			       pending->model.coded_rows, 4U, 0U);
 	ret = gk_vdec_hw_submit(ctx->vdec, ctx->down_msg.dma,
 				ctx->job_inner_ram, &res);
-	if (!ret)
+	if (!ret && res.needs_repair) {
+		int rret = gk_vdec_mdma_repair(ctx, &res);
+
+		if (rret) {
+			atomic64_inc(&ctx->vdec->jobs_err);
+			vp6->surface[slot].decode_error = true;
+			if (rret != -EINVAL)
+				ret = rret;
+		}
+	} else if (!ret) {
 		ret = gk_vp6_check_report(ctx, &res);
+	}
 	prepared = true;
 source_done:
 	if (!ret && prepared) {
@@ -660,9 +698,9 @@ source_done:
 		vp6->display_slot = slot;
 		vp6->output_valid = true;
 		vp6->staged = false;
- 	} else if (ret) {
- 		/* Pending syntax/model state is scratch; retain the last commit. */
- 		vp6->staged = false;
+	} else if (ret) {
+		/* Pending syntax/model state is scratch; retain the last commit. */
+		vp6->staged = false;
 	}
 	if (src) {
 		if (v4l2_m2m_is_last_draining_src_buf(m2m, src)) {

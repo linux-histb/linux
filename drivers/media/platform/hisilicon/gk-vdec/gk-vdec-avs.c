@@ -344,6 +344,7 @@ int gk_vdec_avs_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 {
 	struct gk_vdec_dev *vdec = ctx->vdec;
 	struct gk_vdec_frame_buf *frame = vb2_to_gk_frame(dst);
+	struct gk_vdec_frame_buf *repair_ref = NULL;
 	const struct v4l2_ctrl_avs_sequence *seq;
 	const struct v4l2_ctrl_avs_picture *p;
 	const struct v4l2_ctrl_avs_decode_params *dec;
@@ -418,9 +419,17 @@ int gk_vdec_avs_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 			ctx->apc[i] = refs[i].frame;
 			refs[i].frame->apc_slot = (s8)i;
 		}
+		if (!repair_ref && refs[i].frame && refs[i].frame != frame)
+			repair_ref = refs[i].frame;
 	}
 
-	linear_en = (gk_vdec_force_linear == 1);
+	linear_en = gk_vdec_want_linear(ctx, width, height, false,
+					progressive_seq && !meta.interlaced &&
+					p->picture_structure ==
+					V4L2_AVS_PICTURE_STRUCTURE_FRAME,
+					false);
+	if (repair_ref)
+		linear_en = repair_ref->linear;
 	ret = gk_vdec_ensure_frame_buf(ctx, frame, dst, width, height,
 				       linear_en, false, false);
 	if (ret)
@@ -530,8 +539,7 @@ int gk_vdec_avs_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 			 lower_32_bits(down_dma + GK_VDEC_DOWN_PIC_OFF) >> 4);
 	gk_vdec_down_put(down, 0x18, lower_32_bits(stream_base) >> 4);
 
-	uv_order = (gk_vdec_uv_order_override >= 0) ?
-		   (u32)gk_vdec_uv_order_override : 1U;
+	uv_order = gk_vdec_uv_order(ctx, linear_en, false);
 	gk_vdec_down_put(down, 0x20, uv_order);
 	gk_vdec_down_put(down, 0x24, lower_32_bits(recon_dma) >> 4);
 	gk_vdec_down_put(down, 0x28, pitch);
@@ -671,6 +679,9 @@ int gk_vdec_avs_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 	frame->ref_ts = src->vb2_buf.timestamp;
 	ctx->job_inner_ram = inner_ram;
 	ctx->job_total_units = total_mbs;
+	gk_vdec_set_job_repair(ctx, frame, repair_ref, w_mb, h_mb, 4U,
+			       p->picture_structure ==
+			       V4L2_AVS_PICTURE_STRUCTURE_FIELD ? 1U : 0U);
 	*run_hw = true;
 	return 0;
 }

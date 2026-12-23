@@ -155,6 +155,7 @@ int gk_vdec_mpeg2_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 	struct gk_vdec_dev *vdec = ctx->vdec;
 	struct gk_vdec_frame_buf *frame = vb2_to_gk_frame(dst);
 	struct gk_vdec_frame_buf *fwd_ref = NULL, *bwd_ref = NULL;
+	struct gk_vdec_frame_buf *repair_ref = NULL;
 	const struct v4l2_ctrl_mpeg2_sequence *seq;
 	const struct v4l2_ctrl_mpeg2_picture *pic_ctrl;
 	const struct v4l2_ctrl_mpeg2_quantisation *quant;
@@ -249,14 +250,19 @@ int gk_vdec_mpeg2_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 	if (fwd_ref && fwd_ref != frame) {
 		ctx->apc[0] = fwd_ref;
 		fwd_ref->apc_slot = 0;
+		repair_ref = fwd_ref;
 	}
 	if (bwd_ref && bwd_ref != frame && bwd_ref != fwd_ref) {
 		ctx->apc[1] = bwd_ref;
 		bwd_ref->apc_slot = 1;
+		if (!repair_ref)
+			repair_ref = bwd_ref;
 	}
 
-	/* Native 64x16 tiled mode for bit-exact reference & field handling */
-	linear_en = (!field_pic && gk_vdec_force_linear == 1);
+	linear_en = gk_vdec_want_linear(ctx, width, height, false,
+					progressive_seq && !field_pic, false);
+	if (repair_ref)
+		linear_en = repair_ref->linear;
 
 	if (!second_field) {
 		/*
@@ -339,8 +345,7 @@ int gk_vdec_mpeg2_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 			 lower_32_bits(down_dma + GK_VDEC_DOWN_PIC_OFF) >> 4);
 	gk_vdec_down_put(down, 0x18, lower_32_bits(stream_base) >> 4);
 
-	uv_order = (gk_vdec_uv_order_override >= 0) ?
-		   (u32)gk_vdec_uv_order_override : 1U;
+	uv_order = gk_vdec_uv_order(ctx, linear_en, false);
 	gk_vdec_down_put(down, 0x20, uv_order);
 	gk_vdec_down_put(down, 0x24, lower_32_bits(recon_dma) >> 4);
 	gk_vdec_down_put(down, 0x28, pitch);
@@ -460,6 +465,10 @@ int gk_vdec_mpeg2_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 	frame->ref_ts = src->vb2_buf.timestamp;
 	ctx->job_inner_ram = inner_ram;
 	ctx->job_total_units = total_mbs;
+	gk_vdec_set_job_repair(ctx, frame, repair_ref, w_mb, frame_h_mb, 4U,
+			       field_pic ?
+			       (pic_ctrl->picture_structure ==
+				V4L2_MPEG2_PIC_BOTTOM_FIELD ? 2U : 1U) : 0U);
 	*run_hw = true;
 	return 0;
 }

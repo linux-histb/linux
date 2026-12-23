@@ -1066,25 +1066,33 @@ static void gk_avs2_free_all_surfaces(struct gk_vdec_ctx *ctx,
 static int gk_avs2_ensure_slot_buf(struct gk_vdec_ctx *ctx,
 				   struct gk_vdec_avs2 *avs,
 				   u8 slot, u32 width, u32 height,
-				   bool linear, bool ten_bit)
+				   bool linear, bool ten_bit, bool hfbc)
 {
 	struct gk_vdec_frame_buf *fb = &avs->surface[slot];
 	u32 pitch = gk_vdec_vdh_pitch(width);
 	u32 padded_h = ALIGN(height, 64U);
-	u32 y_bytes = linear ? (pitch * height) : (pitch * padded_h);
+	u32 head_stride = hfbc ? gk_vdec_hfbc_head_stride(width) : 0U;
+	u32 head_y_size = hfbc ? gk_vdec_hfbc_head_y_size(width, height) : 0U;
+	u32 y_bytes = pitch * (linear ? height : padded_h) + head_y_size;
 	u32 stride_2b = ten_bit ? (pitch >> 2) : 0U;
 	u32 offset_2b = ten_bit ? (y_bytes * 3U / 2U) : 0U;
 	u32 y_bytes_2b = ten_bit ? ((pitch * padded_h) >> 2) : 0U;
-	size_t recon_size = gk_vdec_recon_size(pitch, height, ten_bit);
+	size_t recon_size = gk_vdec_recon_size_hfbc(pitch, width, height,
+						    ten_bit, hfbc);
 	size_t pmv_size = ALIGN((size_t)ALIGN(width, 64U) * padded_h / 4U + 256U, 128U);
+	u32 uv_order = gk_vdec_uv_order(ctx, linear, hfbc);
 	u16 busy = gk_avs2_busy_slots(&avs->dpb) | BIT(slot);
 	unsigned int i;
 	int ret;
 
 	if (fb->recon_valid && fb->width == width && fb->height == height &&
-	    fb->pitch == pitch && fb->linear == linear && fb->ten_bit == ten_bit &&
-	    fb->recon.size >= recon_size && fb->pmv.size >= pmv_size)
+	    fb->pitch == pitch && fb->linear == linear &&
+	    fb->ten_bit == ten_bit && fb->hfbc == hfbc &&
+	    fb->uv_order_nv12 == (uv_order == 0U) &&
+	    fb->recon.size >= recon_size && fb->pmv.size >= pmv_size) {
+		fb->decode_error = false;
 		return 0;
+	}
 
 	gk_avs2_free_slot_buf(ctx, fb);
 
@@ -1129,10 +1137,15 @@ static int gk_avs2_ensure_slot_buf(struct gk_vdec_ctx *ctx,
 	fb->stride_2b = stride_2b;
 	fb->offset_2b = offset_2b;
 	fb->y_bytes_2b = y_bytes_2b;
+	fb->head_stride = head_stride;
+	fb->head_y_size = head_y_size;
 	fb->linear = linear;
 	fb->ten_bit = ten_bit;
+	fb->hfbc = hfbc;
+	fb->uv_order_nv12 = (uv_order == 0U);
 	fb->direct_capture = false;
 	fb->monochrome = false;
+	fb->decode_error = false;
 	fb->recon_valid = true;
 	return 0;
 }
@@ -1173,7 +1186,7 @@ static int gk_avs2_build_hw_msg(struct gk_vdec_ctx *ctx,
 	u32 pitch = cur->pitch;
 	u32 padded_h = ALIGN(height, 64U);
 	u32 y_bytes = cur->y_bytes;
-	u32 field_gap = pitch * (padded_h - height);
+	u32 field_gap = pitch * (padded_h - height) + cur->head_y_size;
 	u32 stride_2b = cur->stride_2b;
 	u32 offset_2b = cur->offset_2b;
 	u32 y_bytes_2b = cur->y_bytes_2b;
@@ -1216,19 +1229,20 @@ static int gk_avs2_build_hw_msg(struct gk_vdec_ctx *ctx,
 	pub_cfg1 = 15U | (cur_pmv ? 0x8000U : 0U) | 0x00030000U;
 	if (linear_en)
 		pub_cfg1 |= BIT(29);
+	if (cur->hfbc)
+		pub_cfg1 |= BIT(30);
 	gk_vdec_down_put(down, 0x0c, pub_cfg1);
 
 	gk_vdec_down_put(down, 0x10,
 			 lower_32_bits(down_dma + GK_VDEC_DOWN_PIC_OFF) >> 4);
 	gk_vdec_down_put(down, 0x18, lower_32_bits(stream_base) >> 4);
 
-	uv_order = (gk_vdec_uv_order_override >= 0) ?
-		   (u32)gk_vdec_uv_order_override : 1U;
+	uv_order = gk_vdec_uv_order(ctx, linear_en, cur->hfbc);
 	gk_vdec_down_put(down, 0x20, uv_order);
 	gk_vdec_down_put(down, 0x24, lower_32_bits(recon_dma) >> 4);
 	gk_vdec_down_put(down, 0x28, pitch);
 	gk_vdec_down_put(down, 0x30, y_bytes);
-	gk_vdec_down_put(down, 0x34, 0);
+	gk_vdec_down_put(down, 0x34, cur->head_y_size);
 	gk_vdec_down_put(down, 0x38, stride_2b);
 	gk_vdec_down_put(down, 0x3c, offset_2b);
 	gk_vdec_down_put(down, 0x40, y_bytes_2b);
@@ -1454,6 +1468,9 @@ static int gk_avs2_build_hw_msg(struct gk_vdec_ctx *ctx,
 
 	ctx->job_inner_ram = inner_ram;
 	ctx->job_total_units = total_lcus;
+	gk_vdec_set_job_repair(ctx, cur,
+			       job->ref_count ? &avs->surface[job->ref[0]] : NULL,
+			       lcu_w, lcu_h, s->lcu_log2, (u8)structure);
 	return 0;
 }
 
@@ -1609,10 +1626,13 @@ static void gk_avs2_update_format(struct gk_vdec_ctx *ctx)
 
 	ctx->dst_fmt.width = seq->width;
 	ctx->dst_fmt.height = seq->height;
-	if (ctx->avs2_ten_bit)
-		ctx->dst_fmt.pixelformat = V4L2_PIX_FMT_P010;
-	else if (ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_P010)
+	if (ctx->avs2_ten_bit) {
+		if (ctx->dst_fmt.pixelformat != V4L2_PIX_FMT_HISTB_TILED_10)
+			ctx->dst_fmt.pixelformat = V4L2_PIX_FMT_P010;
+	} else if (ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_P010 ||
+		   ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_HISTB_TILED_10) {
 		ctx->dst_fmt.pixelformat = V4L2_PIX_FMT_NV12;
+	}
 	gk_vdec_fill_cap_fmt(&ctx->dst_fmt, &ctx->src_fmt);
 
 	event.u.src_change.changes = V4L2_EVENT_SRC_CH_RESOLUTION;
@@ -1688,12 +1708,19 @@ static void gk_avs2_emit(struct gk_vdec_ctx *ctx)
 	struct gk_vdec_avs2 *avs = ctx->avs2;
 	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
 	struct vb2_v4l2_buffer *dst = v4l2_m2m_next_dst_buf(m2m);
+	struct gk_vdec_frame_buf *surface;
+	int pret;
 
 	if (!dst || !avs->output_valid)
 		return;
 
+	surface = &avs->surface[avs->output.slot];
 	dst = v4l2_m2m_dst_buf_remove(m2m);
-	gk_vdec_present_frame(ctx, &avs->surface[avs->output.slot], dst);
+	pret = gk_vdec_present_frame(ctx, surface, dst);
+	if (pret) {
+		surface->recon_valid = false;
+		dst->flags |= V4L2_BUF_FLAG_ERROR;
+	}
 	dst->vb2_buf.timestamp = avs->output.timestamp;
 	dst->sequence = ctx->dst_seq++;
 	dst->field = !avs->output.structure ?
@@ -1722,7 +1749,7 @@ static void gk_avs2_emit(struct gk_vdec_ctx *ctx)
 		if (avs->source_change)
 			gk_avs2_update_format(ctx);
 	}
-	v4l2_m2m_buf_done(dst, VB2_BUF_STATE_DONE);
+	v4l2_m2m_buf_done(dst, pret ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
 }
 
 void gk_vdec_avs2_device_run(struct gk_vdec_ctx *ctx)
@@ -1733,7 +1760,7 @@ void gk_vdec_avs2_device_run(struct gk_vdec_ctx *ctx)
 	struct vb2_v4l2_buffer *src = v4l2_m2m_next_src_buf(m2m);
 	struct gk_vdec_hw_result res;
 	bool prepared = false;
-	bool linear_en, ten_bit;
+	bool seq_prog, hfbc_en, linear_en, ten_bit;
 	u16 busy;
 	unsigned int slot;
 	int ret = 0;
@@ -1779,7 +1806,12 @@ void gk_vdec_avs2_device_run(struct gk_vdec_ctx *ctx)
 
 	ten_bit = (avs->au.sequence.bit_depth == 10);
 	ctx->avs2_ten_bit = ten_bit;
-	linear_en = (!ten_bit && gk_vdec_force_linear == 1);
+	seq_prog = avs->au.sequence.progressive && !avs->au.sequence.field_coded;
+	hfbc_en = gk_vdec_want_hfbc(ctx, avs->au.sequence.width,
+				    avs->au.sequence.height, seq_prog);
+	linear_en = gk_vdec_want_linear(ctx, avs->au.sequence.width,
+					avs->au.sequence.height, ten_bit,
+					seq_prog, hfbc_en);
 
 	busy = gk_avs2_busy_slots(&avs->dpb);
 	for (slot = 0; slot < GK_AVS2_SLOTS; slot++)
@@ -1799,10 +1831,16 @@ void gk_vdec_avs2_device_run(struct gk_vdec_ctx *ctx)
 		goto source_done;
 	prepared = true;
 
+	if (avs->job.ref_count > 0 &&
+	    avs->surface[avs->job.ref[0]].recon_valid) {
+		hfbc_en = avs->surface[avs->job.ref[0]].hfbc;
+		linear_en = avs->surface[avs->job.ref[0]].linear;
+	}
+
 	ret = gk_avs2_ensure_slot_buf(ctx, avs, avs->job.slot,
 				      avs->au.sequence.width,
 				      avs->au.sequence.height,
-				      linear_en, ten_bit);
+				      linear_en, ten_bit, hfbc_en);
 	if (ret)
 		goto source_done;
 
@@ -1811,8 +1849,18 @@ void gk_vdec_avs2_device_run(struct gk_vdec_ctx *ctx)
 		goto source_done;
 
 	ret = gk_vdec_hw_submit(vdec, ctx->down_msg.dma, ctx->job_inner_ram, &res);
-	if (!ret)
+	if (!ret && res.needs_repair) {
+		int rret = gk_vdec_mdma_repair(ctx, &res);
+
+		if (rret) {
+			atomic64_inc(&vdec->jobs_err);
+			avs->surface[avs->job.slot].decode_error = true;
+			if (rret != -EINVAL)
+				ret = rret;
+		}
+	} else if (!ret) {
 		gk_avs2_check_report(ctx, &res);
+	}
 
 source_done:
 	if (ret)

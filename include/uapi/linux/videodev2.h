@@ -781,6 +781,7 @@ struct v4l2_pix_format {
 #define V4L2_PIX_FMT_VC1_ANNEX_L v4l2_fourcc('V', 'C', '1', 'L') /* SMPTE 421M Annex L compliant stream */
 #define V4L2_PIX_FMT_VP6      v4l2_fourcc('V', 'P', '6', '0') /* VP6 elementary picture */
 #define V4L2_PIX_FMT_VP6F     v4l2_fourcc('V', 'P', '6', 'F') /* VP6 Flash elementary picture */
+#define V4L2_PIX_FMT_VP6A     v4l2_fourcc('V', 'P', '6', 'A') /* VP6 Alpha elementary picture */
 #define V4L2_PIX_FMT_VP8      v4l2_fourcc('V', 'P', '8', '0') /* VP8 */
 #define V4L2_PIX_FMT_VP8_FRAME v4l2_fourcc('V', 'P', '8', 'F') /* VP8 parsed frame */
 #define V4L2_PIX_FMT_VP9      v4l2_fourcc('V', 'P', '9', '0') /* VP9 */

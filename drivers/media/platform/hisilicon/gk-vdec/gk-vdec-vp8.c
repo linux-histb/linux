@@ -224,7 +224,13 @@ int gk_vdec_vp8_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 		}
 	}
 
-	linear_en = (gk_vdec_force_linear == 1);
+	linear_en = gk_vdec_want_linear(ctx, width, height, false, true, false);
+	for (i = 0; i < 3; i++) {
+		if (refs[i] && refs[i] != frame) {
+			linear_en = refs[i]->linear;
+			break;
+		}
+	}
 	ret = gk_vdec_ensure_frame_buf(ctx, frame, dst, width, height,
 				       linear_en, false, false);
 	if (ret)
@@ -335,8 +341,7 @@ int gk_vdec_vp8_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 			 lower_32_bits(down_dma + GK_VDEC_DOWN_PIC_OFF) >> 4);
 	gk_vdec_down_put(down, 0x18, lower_32_bits(stream_base) >> 4);
 
-	uv_order = (gk_vdec_uv_order_override >= 0) ?
-		   (u32)gk_vdec_uv_order_override : 1U;
+	uv_order = gk_vdec_uv_order(ctx, linear_en, false);
 	gk_vdec_down_put(down, 0x20, uv_order);
 	gk_vdec_down_put(down, 0x24, lower_32_bits(recon_dma) >> 4);
 	gk_vdec_down_put(down, 0x28, pitch);
@@ -472,6 +477,11 @@ int gk_vdec_vp8_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 	frame->ref_ts = src->vb2_buf.timestamp;
 	ctx->job_inner_ram = inner_ram;
 	ctx->job_total_units = total_mbs;
+	gk_vdec_set_job_repair(ctx, frame,
+			       (last_ref && last_ref != frame) ? last_ref :
+			       (gold_ref && gold_ref != frame) ? gold_ref :
+			       (alt_ref && alt_ref != frame) ? alt_ref : NULL,
+			       w_mb, h_mb, 4U, 0U);
 	*run_hw = true;
 	return 0;
 }

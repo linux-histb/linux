@@ -44,6 +44,11 @@ module_param_named(hfbc, gk_vdec_hfbc, int, 0644);
 MODULE_PARM_DESC(hfbc,
 		 "VDH HFBC lossless compression (-1=auto >=4K with VPSS, 0=off, 1=force with VPSS)");
 
+static bool gk_vdec_otp_sku_gate = true;
+module_param_named(otp_sku_gate, gk_vdec_otp_sku_gate, bool, 0644);
+MODULE_PARM_DESC(otp_sku_gate,
+		 "Enforce factory OTP SKU VP9/AVS2 codec gate (default=1)");
+
 static const u32 gk_vdec_out_formats[] = {
 	V4L2_PIX_FMT_H264_SLICE,
 	/* Stateless H.264 MVC extension (uses H264_SLICE controls + NAL-20) */
@@ -76,6 +81,8 @@ const struct v4l2_event gk_vdec_eos_event = {
 
 static bool gk_vdec_out_fmt_enabled(const struct gk_vdec_dev *vdec, u32 fourcc)
 {
+	if (!gk_vdec_otp_sku_gate)
+		return true;
 	if (fourcc == V4L2_PIX_FMT_VP9_FRAME && vdec->disable_vp9)
 		return false;
 	if (fourcc == V4L2_PIX_FMT_AVS2 && vdec->disable_avs2)

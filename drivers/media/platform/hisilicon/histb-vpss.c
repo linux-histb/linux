@@ -3010,6 +3010,9 @@ static int histb_vpss_gk6323_dei(struct histb_vpss *vpss,
 	histb_vpss_node_write(vpss, MV310_VPSS_DEI_ADDR,
 			      lower_32_bits(vpss->node_dma +
 					    HISTB_VPSS_DEI_PARAM_BASE));
+	histb_vpss_node_write(vpss, GK6323_VPSS_HDR_CFG_ADDR,
+			      lower_32_bits(vpss->node_dma +
+					    GK6323_VPSS_HDR_PARAM_BASE));
 	histb_vpss_node_write(vpss, GK6323_VPSS_RCH_BYPASS, 0);
 	histb_vpss_node_write(vpss, GK6323_VPSS_WCH_BYPASS,
 			      GK6323_VPSS_WCH_STT_BYPASS);
@@ -3184,15 +3187,13 @@ static void histb_vpss_gk6323_build_node(struct histb_vpss *vpss,
 	    (iw > 1920 || frame->output_ten_bit || do_scale))
 		ctrl |= HISTB_VPSS_CTRL_FOUR_PIX;
 
-	if (cts10)
-		ctrl |= GK6323_VPSS_CTRL_BIT10_BYPASS;
-
 	/*
-	 * Enable ZME for scaling, 4:2:0 <-> 4:2:2 chroma conversion, or when
-	 * LCHDR runs under FOUR_PIX (802 vpss_sys_config_check @ 0x00821454).
+	 * Enable ZME for scaling, 4:2:0 <-> 4:2:2 chroma conversion, CTS10
+	 * 10-bit output (802 vpss_hal_set_port_cfg_cts10_bit @ 0x0082a448),
+	 * or LCHDR under FOUR_PIX (802 vpss_sys_config_check @ 0x00821454).
 	 */
-	enable_zme = !cts10 && (do_scale || in_422 != out_422 ||
-				(lchdr && (ctrl & HISTB_VPSS_CTRL_FOUR_PIX)));
+	enable_zme = cts10 || do_scale || in_422 != out_422 ||
+		     (lchdr && (ctrl & HISTB_VPSS_CTRL_FOUR_PIX));
 
 	if (do_crop || enable_zme) {
 		ctrl3 |= HISTB_VPSS_CTRL3_VHD0_CROP_EN;
@@ -3211,11 +3212,17 @@ static void histb_vpss_gk6323_build_node(struct histb_vpss *vpss,
 		u32 hcoef = histb_vpss_mv310_hcoef_offset(sw, ow);
 		u32 ccoef = histb_vpss_mv310_vcoef_offset(sw, ow);
 		u32 vcoef = histb_vpss_mv310_vcoef_offset(sh, oh);
+		u32 hsp = HISTB_VPSS_ZME_H_LUMA_EN |
+			  HISTB_VPSS_ZME_H_CHROMA_EN | hratio;
 		u32 vsp = HISTB_VPSS_ZME_V_LUMA_EN |
-			  HISTB_VPSS_ZME_V_CHROMA_EN |
-			  HISTB_VPSS_ZME_V_LUMA_FIR_EN |
-			  HISTB_VPSS_ZME_V_CHROMA_FIR_EN;
+			  HISTB_VPSS_ZME_V_CHROMA_EN;
 
+		if (!cts10) {
+			hsp |= HISTB_VPSS_ZME_H_LUMA_FIR_EN |
+			       HISTB_VPSS_ZME_H_CHROMA_FIR_EN;
+			vsp |= HISTB_VPSS_ZME_V_LUMA_FIR_EN |
+			       HISTB_VPSS_ZME_V_CHROMA_FIR_EN;
+		}
 		/* 802 pq_hal_vpss_zme_reg_cfg: VSP[21]=1 for 4:2:0, 0 for 4:2:2. */
 		if (!out_422)
 			vsp |= HISTB_VPSS_ZME_FMT_420_OUT;
@@ -3234,12 +3241,7 @@ static void histb_vpss_gk6323_build_node(struct histb_vpss *vpss,
 		histb_vpss_node_write(vpss, GK6323_VPSS_ZME_CFG_ADDR,
 				      lower_32_bits(vpss->node_dma +
 						    HISTB_VPSS_ZME_HSP));
-		histb_vpss_node_write(vpss, HISTB_VPSS_ZME_HSP,
-				      HISTB_VPSS_ZME_H_LUMA_EN |
-				      HISTB_VPSS_ZME_H_CHROMA_EN |
-				      HISTB_VPSS_ZME_H_LUMA_FIR_EN |
-				      HISTB_VPSS_ZME_H_CHROMA_FIR_EN |
-				      hratio);
+		histb_vpss_node_write(vpss, HISTB_VPSS_ZME_HSP, hsp);
 		histb_vpss_node_write(vpss, HISTB_VPSS_ZME_HL_OFFSET, 0);
 		histb_vpss_node_write(vpss, HISTB_VPSS_ZME_HC_OFFSET, 0);
 		histb_vpss_node_write(vpss, HISTB_VPSS_ZME_VSP, vsp);
@@ -3252,6 +3254,15 @@ static void histb_vpss_gk6323_build_node(struct histb_vpss *vpss,
 						  transform &&
 						  transform->lchdr_full_range);
 		ctrl |= GK6323_VPSS_CTRL_HDR_IN;
+	} else {
+		/*
+		 * 802 vpss_hal_lchdr_config (0x00828194): always load the
+		 * zeroed 0x2400 block so a prior LCHDR job does not stay
+		 * latched in hardware.
+		 */
+		histb_vpss_node_write(vpss, GK6323_VPSS_HDR_CFG_ADDR,
+				      lower_32_bits(vpss->node_dma +
+						    GK6323_VPSS_HDR_PARAM_BASE));
 	}
 
 	if (use_snr) {
@@ -3300,17 +3311,18 @@ static void histb_vpss_gk6323_build_node(struct histb_vpss *vpss,
 	histb_vpss_node_write(vpss, MV310_VPSS_CHN_CFG,
 			      GK6323_VPSS_MAC_CFG_DEFAULT);
 
-	/* RCHN_CF (0x5080): dbypass/hbypass/2b_bypass all 0 (SMMU enabled). */
+	/*
+	 * RCHN_CF (0x5080): dbypass/hbypass/2b_bypass all 0 (SMMU enabled).
+	 * 802 cbb_rfrm_pixel_fmt_map (0x00821f5c): packed 4:2:2 uses type=0,
+	 * order=0, and format=0xb(YUYV)/0xc(YVYU)/0xd(UYVY).
+	 */
 	rch_ctrl = GK6323_VPSS_RCH_EN | GK6323_VPSS_RCH_LM_RMODE_PROG |
 		   FIELD_PREP(GK6323_VPSS_CH_FORMAT,
+			      packed_in ? (HISTB_VPSS_PACKED_YUYV + in_order) :
 			      in_422 ? HISTB_VPSS_SP422 : HISTB_VPSS_SP420);
 	if (tile)
 		rch_ctrl |= FIELD_PREP(GK6323_VPSS_RCH_TYPE,
 				       GK6323_VPSS_DATA_TYPE_TILE);
-	else if (packed_in)
-		rch_ctrl |= FIELD_PREP(GK6323_VPSS_RCH_TYPE,
-				       GK6323_VPSS_DATA_TYPE_PACKAGE) |
-			    FIELD_PREP(GK6323_VPSS_RCH_ORDER, in_order);
 	if (read_10bit)
 		rch_ctrl |= FIELD_PREP(GK6323_VPSS_RCH_BITW, 1);
 	if (frame->input_hfbc)

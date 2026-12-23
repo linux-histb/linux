@@ -478,7 +478,8 @@ static int mv310_gpu_set_rate(struct clk_hw *hw, unsigned long rate,
 	struct mv310_gpu_clk *gpu = container_of(hw, struct mv310_gpu_clk, hw);
 	const unsigned long *rates = histb_gpu_rates(gpu);
 	unsigned long flags;
-	u32 value, gates;
+	const u32 gate_mask = BIT(0) | BIT(8) | BIT(9);
+	u32 value, saved_gates, gates;
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(mv310_gpu_rates); i++)
@@ -487,6 +488,12 @@ static int mv310_gpu_set_rate(struct clk_hw *hw, unsigned long rate,
 	if (i == ARRAY_SIZE(mv310_gpu_rates))
 		return -EINVAL;
 	spin_lock_irqsave(&hisi_clk_lock, flags);
+	saved_gates = readl(gpu->base + 0xd4);
+	/* Ensure GPU clock gates are active while latching CRG+0x124. */
+	if ((saved_gates & gate_mask) != gate_mask) {
+		writel(saved_gates | gate_mask, gpu->base + 0xd4);
+		readl(gpu->base + 0xd4);
+	}
 	value = (readl(gpu->base + 0x124) & ~7U) | i;
 	/* Both MV310 and GK6323 latch the new selector on a rising BIT(10) load. */
 	value = (value | BIT(9)) & ~BIT(10);
@@ -495,11 +502,13 @@ static int mv310_gpu_set_rate(struct clk_hw *hw, unsigned long rate,
 	value = readl(gpu->base + 0x124) & 7;
 	if (value != i) {
 		/* CCF ignores set_rate errors: stop before OPP can lower voltage. */
-		gates = readl(gpu->base + 0xd4) & ~(BIT(0) | BIT(8) | BIT(9));
+		gates = saved_gates & ~gate_mask;
 		writel(gates, gpu->base + 0xd4);
 		readl(gpu->base + 0xd4);
 		WRITE_ONCE(gpu->rate_fault, true);
 	} else {
+		if ((saved_gates & gate_mask) != gate_mask)
+			writel(saved_gates, gpu->base + 0xd4);
 		WRITE_ONCE(gpu->rate_fault, false);
 	}
 	spin_unlock_irqrestore(&hisi_clk_lock, flags);

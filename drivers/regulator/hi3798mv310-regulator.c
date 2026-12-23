@@ -46,9 +46,11 @@
 #define GK6323_GPU_LOW_BAND_HZ 540000000UL
 /*
  * On GK6323V100C STBs, VDD_CPU, VDD_GPU, and VDD_CORE share PWM1 (0xf8a2301c).
- * Vendor firmware runs closed-loop hardware AVS on top of raw HPM curves to
- * absorb VDD_CORE IR droop under VDP/HDMI 2.0/LPDDR4 load. Without hardware
- * AVS, retain open-loop headroom and keep the shared rail at or above boot_uv.
+ * Vendor 802 disables hardware AVS (cpu_avs_enable(1) early-returns and PMC
+ * AVS clamp registers 0x36c..0x378 are never programmed) and uses the
+ * userspace cpufreq governor, pinning the CPU vote at boot_uv as an implicit
+ * VDD_CORE floor. With schedutil scaling both CPU and GPU dynamically, retain
+ * open-loop headroom and keep the shared rail at or above boot_uv.
  */
 #define GK6323_OPEN_LOOP_MARGIN_LOW_MV 60
 #define GK6323_OPEN_LOOP_MARGIN_HIGH_MV 30

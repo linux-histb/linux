@@ -384,7 +384,7 @@ static u32 v500_div(u32 numerator, u32 denominator)
 }
 
 void histb_v500_configure(void __iomem *regs, struct histb_v500_config *config,
-			 u32 *image, u32 *tune)
+			 u32 *image, u32 *tune, bool gk6323)
 {
 	u32 value, mode, tuning_flag2, tuning_flag3, tuning_flag4, search_depth, packed_value;
 	u32 block_size, blocks_x, blocks_y, index, search_range = 0;
@@ -392,6 +392,11 @@ void histb_v500_configure(void __iomem *regs, struct histb_v500_config *config,
 
 	memcpy(tune, v500_defaults, sizeof(v500_defaults));
 	memcpy(tune, config, sizeof(*config));
+	if (gk6323) {
+		/* Match GK6323V100C 802 drv_venc_hal_init tuning defaults. */
+		tune[0x263] = 1;
+		tune[0x3c9] = 0;
+	}
 	memcpy(tune + 0xd5, config->control.protocol ? g_h265LambdaSsd :
 		g_h264LambdaSsd, 40 * sizeof(u32));
 	memcpy(tune + 0xfd, config->control.protocol ? g_h265LambdaSad :
@@ -403,9 +408,11 @@ void histb_v500_configure(void __iomem *regs, struct histb_v500_config *config,
 		tune[0xcd] = 9; tune[0xce] = 11; tune[0xcf] = 14;
 		tune[0xd0] = 18; tune[0xd1] = 25;
 	} else {
-		tune[0xc3] = 2; tune[0xc9] = 3; tune[0xca] = 3;
-		tune[0xcb] = 5; tune[0xcc] = 5; tune[0x12c] = 0x60;
-		tune[0xcd] = 10; tune[0xce] = 15; tune[0xcf] = 20;
+		tune[0xc3] = 2; tune[0xc9] = gk6323 ? 0 : 3; tune[0xca] = 3;
+		tune[0xcb] = gk6323 ? 4 : 5; tune[0xcc] = 5; tune[0x12c] = 0x60;
+		tune[0xcd] = gk6323 ? 45 : 10;
+		tune[0xce] = gk6323 ? 255 : 15;
+		tune[0xcf] = gk6323 ? 255 : 20;
 		tune[0xd0] = 255; tune[0xd1] = 255;
 	}
 	tune[0xd2] = 255; tune[0xd3] = 255; tune[0xd4] = 255;
@@ -451,7 +458,7 @@ void histb_v500_configure(void __iomem *regs, struct histb_v500_config *config,
 		V500_TUNE(tune, 0x10ac) = 0;
 	}
 	writel(config->image_dma, regs + 4 * (0x46));
-	writel(0xcf, regs);
+	writel(0xcd | ((config->control.low_delay & 1) << 1), regs);
 	writel(V500_TUNE(tune, 0xdb4), regs + 4 * (4));
 	writel(V500_TUNE(tune, 0xd8c) << 0x1f | v500_tuning_bits(tune, 0xd90, 1, 0x1e) |
 		(((V500_TUNE(tune, 0xdbc) - 1U) & 0x1ff)) << 0x10 |
@@ -472,6 +479,9 @@ void histb_v500_configure(void __iomem *regs, struct histb_v500_config *config,
 	writel((V500_TUNE(tune, 0xf58) & 0xf), regs + 4 * (0x94));
 	packed_value = config->control.protocol;
 	value = V500_TUNE(tune, 0xf84) << 0x1f;
+	if (gk6323)
+		/* GK6323 802 cfg_vcpi_mode sets VEDU_VCPI_MODE[29:28] = 3. */
+		value |= 0x30000000;
 	if (packed_value == 2) {
 		value = value | 0x4000000;
 	} else if (packed_value != 0) {
@@ -849,13 +859,28 @@ void histb_v500_configure(void __iomem *regs, struct histb_v500_config *config,
 	image[0xab] = (V500_TUNE(tune, 0x8b4) & 0x1f);
 	image[0xac] = (V500_TUNE(tune, 0x8f8) & 0xf) | v500_tuning_bits(tune, 0x8fc, 0xf, 4);
 	if (config->control.protocol == 2 && config->rc.avbr &&
-	!config->rc.intra) {
+	    !config->rc.intra) {
+		unsigned int off;
+
+		if (config->rc.min_qp <= 23) {
+			if (config->rc.qp <= config->rc.min_qp)
+				off = 3;
+			else if (config->rc.qp <= config->rc.min_qp + 3)
+				off = 2;
+			else
+				off = 1;
+		} else {
+			if (config->rc.qp <= 26)
+				off = 3;
+			else if (config->rc.qp <= 30)
+				off = 2;
+			else
+				off = 1;
+		}
 		for (index = 0; index < 40; index++)
-		writel(g_h265LambdaSsd[index + 3] & 0xfffff,
-			regs + 4 * (index + 0x251));
+			image[0xad + index] = g_h265LambdaSsd[index + off] & 0xfffff;
 		for (index = 0; index < 40; index++)
-		writel(g_h265LambdaSad[index + 3] & 0xfffff,
-			regs + 4 * (index + 0x279));
+			image[0xd5 + index] = g_h265LambdaSad[index + off] & 0xfffff;
 	} else {
 		for (index = 0; index < 80; index++)
 		image[0xad + index] = tune[0xd5 + index] & 0xfffff;
@@ -1027,7 +1052,12 @@ void histb_v500_configure(void __iomem *regs, struct histb_v500_config *config,
 	}
 	image[0x16f] = config->buffer.parameter_set;
 
-	writel((V500_TUNE(tune, 0x1108) & 1) | v500_tuning_bits(tune, 0x110c, 1, 3) | 0x30000, regs + 4 * (0x3c00));
+	if (config->smmu.ns_table)
+		writel((V500_TUNE(tune, 0x1108) & 1) |
+		       v500_tuning_bits(tune, 0x110c, 1, 3) | 0x30000,
+		       regs + 4 * (0x3c00));
+	else
+		writel(0x30001, regs + 4 * (0x3c00));
 	writel(0, regs + 4 * (0x3c02));
 	writel(0, regs + 4 * (0x3c04));
 	writel(0, regs + 4 * (0x3c07));

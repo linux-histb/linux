@@ -54,11 +54,13 @@ struct histb_venc_backend {
 	const char *name;
 	unsigned int status_reg, int_mask_reg, int_clear_reg, start_reg;
 	u32 int_all;
+	u32 int_drop_mask;
 	unsigned int num_clocks;
 	const char *core_clock, *core_reset, *smmu_reset;
 	unsigned int min_width, min_height;
 	bool hevc, packed_yuv, multislice, roi, intra_refresh;
 	bool v500_layout;
+	bool gk6323;
 	int (*setup)(struct histb_venc_dev *venc);
 	int (*reset_smmu)(struct histb_venc_dev *venc);
 	int (*alloc_recon)(struct histb_venc_ctx *ctx);
@@ -1317,8 +1319,7 @@ static irqreturn_t histb_venc_irq_thread(int irq, void *data)
 	if (failed) {
 		dev_err(venc->dev, "H.264 encode failed, status %#x\n", status);
 		histb_venc_cancel_rc(ctx,
-				     status & (HISTB_VENC_INT_BUF_FULL |
-				  HISTB_VENC_INT_BITS_OVERFLOW));
+				     status & venc->backend->int_drop_mask);
 		ret = histb_venc_reset_engine(venc);
 		if (ret)
 			dev_err(venc->dev,
@@ -1468,7 +1469,8 @@ static int histb_venc_program_v500(struct histb_venc_ctx *ctx,
 	config.slice.part1 = slice.part1;
 	config.image_dma = base + memory->image_offset;
 	histb_v500_configure(ctx->venc->regs, &config, image,
-			     memory->cpu + memory->image_offset + HISTB_V500_IMAGE_SIZE);
+			     memory->cpu + memory->image_offset + HISTB_V500_IMAGE_SIZE,
+			     ctx->venc->backend->gk6323);
 	histb_v500_bypass(ctx->venc->regs);
 	return 0;
 }
@@ -3075,6 +3077,8 @@ static int __maybe_unused histb_venc_suspend(struct device *dev)
 	int ret;
 
 	v4l2_m2m_suspend(venc->m2m_dev);
+	synchronize_irq(venc->irq);
+	cancel_delayed_work_sync(&venc->watchdog_work);
 	ret = pm_runtime_force_suspend(dev);
 	if (ret)
 		v4l2_m2m_resume(venc->m2m_dev);
@@ -3111,6 +3115,7 @@ static const struct histb_venc_backend histb_venc_cv200_backend = {
 	.int_all = HISTB_VENC_INT_DONE | HISTB_VENC_INT_BUF_FULL |
 		HISTB_VENC_INT_BITS_OVERFLOW | HISTB_VENC_INT_TIMEOUT |
 		HISTB_VENC_INT_CFG_ERROR,
+	.int_drop_mask = HISTB_VENC_INT_BUF_FULL | HISTB_VENC_INT_BITS_OVERFLOW,
 	.num_clocks = 2, .core_clock = "core", .core_reset = "venc",
 	.min_width = HISTB_VENC_MIN_WIDTH, .min_height = HISTB_VENC_MIN_HEIGHT,
 	.packed_yuv = true, .multislice = true, .roi = true,
@@ -3126,10 +3131,27 @@ static const struct histb_venc_backend histb_venc_v500_backend = {
 	.name = "mv310-v500",
 	.status_reg = HISTB_V500_STATUS, .int_mask_reg = HISTB_V500_INT_MASK,
 	.int_clear_reg = HISTB_V500_INT_CLEAR, .start_reg = HISTB_V500_START,
-	.int_all = 0xcd, .num_clocks = 3, .core_clock = "core",
+	.int_all = 0xcd, .int_drop_mask = BIT(2) | HISTB_VENC_INT_BITS_OVERFLOW,
+	.num_clocks = 3, .core_clock = "core",
 	.core_reset = "core", .smmu_reset = "smmu",
 	.min_width = 256, .min_height = 128, .hevc = true,
 	.v500_layout = true, .setup = histb_venc_setup_v500,
+	.reset_smmu = histb_venc_reset_smmu_v500,
+	.alloc_recon = histb_venc_alloc_recon_v500,
+	.program_frame = histb_venc_program_v500_frame,
+	.complete = histb_venc_complete_v500,
+	.start = histb_venc_start_v500,
+};
+
+static const struct histb_venc_backend histb_venc_gk6323_backend = {
+	.name = "gk6323-v500",
+	.status_reg = HISTB_V500_STATUS, .int_mask_reg = HISTB_V500_INT_MASK,
+	.int_clear_reg = HISTB_V500_INT_CLEAR, .start_reg = HISTB_V500_START,
+	.int_all = 0xcd, .int_drop_mask = BIT(2) | HISTB_VENC_INT_BITS_OVERFLOW,
+	.num_clocks = 3, .core_clock = "core",
+	.core_reset = "core", .smmu_reset = "smmu",
+	.min_width = 256, .min_height = 128, .hevc = true,
+	.v500_layout = true, .gk6323 = true, .setup = histb_venc_setup_v500,
 	.reset_smmu = histb_venc_reset_smmu_v500,
 	.alloc_recon = histb_venc_alloc_recon_v500,
 	.program_frame = histb_venc_program_v500_frame,
@@ -3277,7 +3299,7 @@ static const struct of_device_id histb_venc_of_match[] = {
 	{ .compatible = "hisilicon,hi3798mv310-venc",
 	  .data = &histb_venc_v500_backend },
 	{ .compatible = "goke,gk6323v100c-venc",
-	  .data = &histb_venc_v500_backend },
+	  .data = &histb_venc_gk6323_backend },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, histb_venc_of_match);

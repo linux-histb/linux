@@ -601,6 +601,22 @@ static void histb_jpgd_buf_queue(struct vb2_buffer *vb)
 static int histb_jpgd_start_streaming(struct vb2_queue *vq, unsigned int count)
 {
 	struct histb_jpgd_ctx *ctx = vb2_get_drv_priv(vq);
+	struct vb2_v4l2_buffer *vbuf;
+	int ret;
+
+	ret = pm_runtime_resume_and_get(ctx->jpgd->dev);
+	if (ret < 0) {
+		for (;;) {
+			if (V4L2_TYPE_IS_OUTPUT(vq->type))
+				vbuf = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
+			else
+				vbuf = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
+			if (!vbuf)
+				break;
+			v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_QUEUED);
+		}
+		return ret;
+	}
 
 	mutex_lock(&ctx->jpgd->launch_lock);
 	ctx->aborting = false;
@@ -623,6 +639,8 @@ static void histb_jpgd_stop_streaming(struct vb2_queue *vq)
 			break;
 		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
 	}
+	pm_runtime_mark_last_busy(ctx->jpgd->dev);
+	pm_runtime_put_autosuspend(ctx->jpgd->dev);
 }
 
 static void histb_jpgd_buf_cleanup(struct vb2_buffer *vb)
@@ -960,13 +978,16 @@ static int histb_jpgd_runtime_suspend(struct device *dev)
 	writel(0x7f, jpgd->regs + HISTB_JPGD_REG_INT);
 	ret = reset_control_assert(jpgd->core_reset);
 	if (ret)
-		return ret;
+		goto err_irq;
 	ret = reset_control_assert(jpgd->smmu_reset);
 	if (ret)
-		return ret;
+		goto err_irq;
 	clk_bulk_disable_unprepare(ARRAY_SIZE(jpgd->clocks), jpgd->clocks);
 	jpgd->clock_enabled = false;
 	return 0;
+err_irq:
+	enable_irq(jpgd->irq);
+	return ret;
 }
 
 static int __maybe_unused histb_jpgd_suspend(struct device *dev)
@@ -1038,10 +1059,11 @@ static int histb_jpgd_probe(struct platform_device *pdev)
 	if (!jpgd)
 		return -ENOMEM;
 	jpgd->dev = get_device(&pdev->dev);
-	jpgd->extended_sequential = of_device_is_compatible(pdev->dev.of_node,
-							    "hisilicon,hi3798cv200-jpgd");
 	jpgd->gk6323 = of_device_is_compatible(pdev->dev.of_node,
 					      "goke,gk6323v100c-jpgd");
+	jpgd->extended_sequential = jpgd->gk6323 ||
+		of_device_is_compatible(pdev->dev.of_node,
+					"hisilicon,hi3798cv200-jpgd");
 	mutex_init(&jpgd->dev_mutex);
 	mutex_init(&jpgd->launch_lock);
 	INIT_DELAYED_WORK(&jpgd->watchdog_work, histb_jpgd_watchdog);
@@ -1114,10 +1136,13 @@ static int histb_jpgd_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_m2m;
 	platform_set_drvdata(pdev, jpgd);
-	/* Preserve binding-time power ownership; system sleep forces it off. */
 	pm_runtime_set_active(&pdev->dev);
+	pm_runtime_set_autosuspend_delay(&pdev->dev, 1000);
+	pm_runtime_use_autosuspend(&pdev->dev);
 	pm_runtime_get_noresume(&pdev->dev);
 	pm_runtime_enable(&pdev->dev);
+	pm_runtime_mark_last_busy(&pdev->dev);
+	pm_runtime_put_autosuspend(&pdev->dev);
 	return 0;
 
 err_m2m:
@@ -1153,7 +1178,7 @@ static void histb_jpgd_remove(struct platform_device *pdev)
 	if (jpgd->clock_enabled && !histb_jpgd_reset_engine(jpgd))
 		histb_jpgd_retire_capture(jpgd);
 	mutex_unlock(&jpgd->launch_lock);
-	disable_irq(jpgd->irq);
+	synchronize_irq(jpgd->irq);
 	cancel_delayed_work_sync(&jpgd->watchdog_work);
 	if (ctx)
 		histb_jpgd_finish_job(ctx, VB2_BUF_STATE_ERROR);
@@ -1162,13 +1187,16 @@ static void histb_jpgd_remove(struct platform_device *pdev)
 	v4l2_device_disconnect(&jpgd->v4l2_dev);
 	video_unregister_device(&jpgd->vfd);
 	v4l2_device_unregister(&jpgd->v4l2_dev);
-	devm_free_irq(&pdev->dev, jpgd->irq, jpgd);
+	pm_runtime_dont_use_autosuspend(&pdev->dev);
 	pm_runtime_disable(&pdev->dev);
-	pm_runtime_put_noidle(&pdev->dev);
+	if (!pm_runtime_status_suspended(&pdev->dev))
+		histb_jpgd_runtime_suspend(&pdev->dev);
+	devm_free_irq(&pdev->dev, jpgd->irq, jpgd);
 	if (jpgd->clock_enabled) {
 		reset_control_assert(jpgd->core_reset);
 		reset_control_assert(jpgd->smmu_reset);
 		clk_bulk_disable_unprepare(ARRAY_SIZE(jpgd->clocks), jpgd->clocks);
+		jpgd->clock_enabled = false;
 	}
 	mutex_unlock(&jpgd->dev_mutex);
 	v4l2_device_put(&jpgd->v4l2_dev);

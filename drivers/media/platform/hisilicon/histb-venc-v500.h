@@ -70,6 +70,6 @@ int histb_v500_alloc(struct device *dev, struct histb_v500_memory *memory,
 		     unsigned int width, unsigned int height, bool hevc);
 void histb_v500_free(struct device *dev, struct histb_v500_memory *memory);
 void histb_v500_configure(void __iomem *regs, struct histb_v500_config *config,
-			 u32 *image, u32 *tune);
+			 u32 *image, u32 *tune, bool gk6323);
 void histb_v500_bypass(void __iomem *regs);
 #endif

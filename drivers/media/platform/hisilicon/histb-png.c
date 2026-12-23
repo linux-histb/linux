@@ -137,6 +137,7 @@ struct histb_png_dev {
 	bool removing;
 	bool clock_enabled;
 	bool cv200;
+	bool depth_transform;
 	bool trns_red_low;
 	void *segment;
 	dma_addr_t segment_dma;
@@ -480,6 +481,7 @@ static int png_decode(struct histb_png_ctx *ctx, const u8 *data,
 		 * with an unconfirmed reset must not DMA into returned buffers.
 		 */
 		disable_irq(png->irq);
+		reset_control_assert(png->smmu_reset);
 		clk_bulk_disable_unprepare(ARRAY_SIZE(png->clocks), png->clocks);
 		png->clock_enabled = false;
 		ret = reset_ret;
@@ -514,7 +516,8 @@ static void png_work(struct work_struct *work)
 		ret = -EFAULT;
 		goto done;
 	}
-	ret = png_parse(data, vb2_get_plane_payload(&src->vb2_buf, 0), &image, png->cv200);
+	ret = png_parse(data, vb2_get_plane_payload(&src->vb2_buf, 0), &image,
+			png->depth_transform);
 	if (ret)
 		goto done;
 	if (image.width != ctx->capture.width || image.height != ctx->capture.height ||
@@ -522,7 +525,12 @@ static void png_work(struct work_struct *work)
 		ret = -EINVAL;
 		goto done;
 	}
+	ret = pm_runtime_resume_and_get(png->dev);
+	if (ret < 0)
+		goto done;
 	ret = png_decode(ctx, data, &image, dst);
+	pm_runtime_mark_last_busy(png->dev);
+	pm_runtime_put_autosuspend(png->dev);
 
 done:
 	if (cpu_access) {
@@ -910,17 +918,20 @@ static int png_runtime_suspend(struct device *dev)
 	writel(0, png->regs + PNG_INT_MASK);
 	ret = reset_control_assert(png->core_reset);
 	if (ret)
-		return ret;
+		goto err_irq;
 	ret = readl_poll_timeout(png->regs + PNG_RESET_BUSY, status,
 				 !(status & BIT(0)), 10, 20000);
 	if (ret)
-		return ret;
+		goto err_irq;
 	ret = reset_control_assert(png->smmu_reset);
 	if (ret)
-		return ret;
+		goto err_irq;
 	clk_bulk_disable_unprepare(ARRAY_SIZE(png->clocks), png->clocks);
 	png->clock_enabled = false;
 	return 0;
+err_irq:
+	enable_irq(png->irq);
+	return ret;
 }
 
 static int __maybe_unused png_suspend(struct device *dev)
@@ -975,8 +986,9 @@ static int histb_png_probe(struct platform_device *pdev)
 	/* Queue DMA allocations can outlive unbind while video fds remain open. */
 	png->dev = get_device(dev);
 	png->cv200 = of_device_is_compatible(dev->of_node, "hisilicon,hi3798cv200-png");
-	png->trns_red_low = png->cv200 ||
+	png->depth_transform = png->cv200 ||
 		of_device_is_compatible(dev->of_node, "goke,gk6323v100c-png");
+	png->trns_red_low = png->depth_transform;
 	png->card = of_device_get_match_data(dev);
 	if (!png->card)
 		png->card = "HiSilicon Hi3798 PNG decoder";
@@ -1020,8 +1032,8 @@ static int histb_png_probe(struct platform_device *pdev)
 					 GFP_KERNEL);
 	png->dictionary = dmam_alloc_coherent(dev, PNG_RDC_SIZE, &png->dictionary_dma,
 					    GFP_KERNEL);
-	png->filter = dmam_alloc_coherent(dev, PNG_FILTER_SIZE(png->cv200 ? 2 : 1), &png->filter_dma,
-					GFP_KERNEL);
+	png->filter = dmam_alloc_coherent(dev, PNG_FILTER_SIZE(png->depth_transform ? 2 : 1),
+					  &png->filter_dma, GFP_KERNEL);
 	if (!png->segment || !png->dictionary || !png->filter) {
 		ret = -ENOMEM;
 		goto clocks_off;
@@ -1059,10 +1071,13 @@ static int histb_png_probe(struct platform_device *pdev)
 		goto unregister_v4l2;
 	}
 	platform_set_drvdata(pdev, png);
-	/* Preserve binding-time power ownership; system sleep forces it off. */
 	pm_runtime_set_active(dev);
+	pm_runtime_set_autosuspend_delay(dev, 1000);
+	pm_runtime_use_autosuspend(dev);
 	pm_runtime_get_noresume(dev);
 	pm_runtime_enable(dev);
+	pm_runtime_mark_last_busy(dev);
+	pm_runtime_put_autosuspend(dev);
 	dev_info(dev, "PNG hardware decoder registered as /dev/video%d\n",
 		 png->video.num);
 	return 0;
@@ -1095,15 +1110,19 @@ static void histb_png_remove(struct platform_device *pdev)
 	wake_up(&png->wait);
 	v4l2_m2m_suspend(png->m2m);
 	flush_workqueue(png->workqueue);
+	pm_runtime_dont_use_autosuspend(&pdev->dev);
 	pm_runtime_disable(&pdev->dev);
-	pm_runtime_put_noidle(&pdev->dev);
+	if (!pm_runtime_status_suspended(&pdev->dev))
+		png_runtime_suspend(&pdev->dev);
 	if (png->clock_enabled) {
 		reset_control_assert(png->core_reset);
 		reset_control_assert(png->smmu_reset);
 	}
 	devm_free_irq(png->dev, png->irq, png);
-	if (png->clock_enabled)
+	if (png->clock_enabled) {
 		clk_bulk_disable_unprepare(ARRAY_SIZE(png->clocks), png->clocks);
+		png->clock_enabled = false;
+	}
 	mutex_unlock(&png->mutex);
 	video_unregister_device(&png->video);
 	v4l2_device_unregister(&png->v4l2);

@@ -15,6 +15,8 @@
 #include <linux/platform_device.h>
 #include <linux/pm.h>
 #include <linux/regmap.h>
+#include <linux/soc/hisilicon/gk6323-pmoc.h>
+#include <linux/suspend.h>
 #include <linux/reset.h>
 #include <linux/usb/role.h>
 
@@ -22,6 +24,8 @@
 #define MV310_USB2_PORT_STRIDE	0x400
 #define MV310_USB2_PHY_CLK	0x18
 #define MV310_PERI_USB_CTRL	0x12c
+#define GK6323_PERI_USB_WAKEUP		0xb4
+#define GK6323_USB_WAKEUP_MASK		GENMASK(2, 0)
 #define MV310_USB_WORD_IF	BIT(0)
 #define MV310_USB_INCR16	BIT(9)
 
@@ -396,7 +400,10 @@ struct gk6323_usb2_phy {
 	struct regmap *peripheral;
 	void __iomem *ports[3];
 	bool has_role_switch;
+	struct device *dev;
 	bool saved_device_role;
+	bool hw_powered;
+	u32 wakeup_mask;
 	bool ever_powered;
 	bool powered_early;
 };
@@ -500,11 +507,18 @@ stop:
 static int gk6323_usb2_power_off(struct phy *phy)
 {
 	struct gk6323_usb2_phy *priv = phy_get_drvdata(phy);
-	int ret;
+	int ret = 0;
 
 	mutex_lock(&priv->lock);
 	priv->powered_early = false;
+	if (pm_suspend_target_state != PM_SUSPEND_ON &&
+	    priv->dev && priv->wakeup_mask && device_may_wakeup(priv->dev)) {
+		mutex_unlock(&priv->lock);
+		return 0;
+	}
 	ret = gk6323_usb2_hw_off(priv);
+	if (!ret)
+		priv->hw_powered = false;
 	mutex_unlock(&priv->lock);
 	return ret;
 }
@@ -519,8 +533,10 @@ static int gk6323_usb2_power_on(struct phy *phy)
 		priv->powered_early = false;
 	} else {
 		ret = gk6323_usb2_hw_on(priv, &phy->dev);
-		if (!ret)
+		if (!ret) {
 			priv->ever_powered = true;
+			priv->hw_powered = true;
+		}
 	}
 	mutex_unlock(&priv->lock);
 	return ret;
@@ -621,6 +637,12 @@ static int gk6323_usb2_probe(struct platform_device *pdev)
 		priv->has_role_switch = true;
 	}
 
+	priv->dev = dev;
+	priv->wakeup_mask = GK6323_USB_WAKEUP_MASK;
+	if (!device_property_read_u32(dev, "goke,usb-wakeup-mask", &priv->wakeup_mask))
+		priv->wakeup_mask &= GK6323_USB_WAKEUP_MASK;
+	device_set_wakeup_capable(dev, true);
+
 	/* All three controllers share one PHY core power reference count. */
 	phy = devm_phy_create(dev, NULL, &gk6323_usb2_ops);
 	if (IS_ERR(phy))
@@ -646,6 +668,17 @@ static int gk6323_usb2_suspend_late(struct device *dev)
 	if (priv->has_role_switch &&
 	    !regmap_read(priv->peripheral, MV310_PERI_USB_CTRL, &val))
 		priv->saved_device_role = !!(val & GK6323_USB2_DEVICE);
+	if (priv->hw_powered && priv->wakeup_mask && device_may_wakeup(dev)) {
+		regmap_update_bits(priv->peripheral,
+				   GK6323_PERI_USB_WAKEUP,
+				   GK6323_USB_WAKEUP_MASK,
+				   priv->wakeup_mask);
+		gk6323_pmoc_set_wake_source(GK6323_PMOC_WAKE_USB, true);
+	} else {
+		regmap_clear_bits(priv->peripheral, GK6323_PERI_USB_WAKEUP,
+				  GK6323_USB_WAKEUP_MASK);
+		gk6323_pmoc_set_wake_source(GK6323_PMOC_WAKE_USB, false);
+	}
 	mutex_unlock(&priv->lock);
 	return 0;
 }
@@ -665,10 +698,15 @@ static int gk6323_usb2_resume_early(struct device *dev)
 	if (!priv)
 		return 0;
 	mutex_lock(&priv->lock);
+	gk6323_pmoc_set_wake_source(GK6323_PMOC_WAKE_USB, false);
+	regmap_clear_bits(priv->peripheral, GK6323_PERI_USB_WAKEUP,
+			  GK6323_USB_WAKEUP_MASK);
 	if (priv->ever_powered) {
 		ret = gk6323_usb2_hw_on(priv, dev);
-		if (!ret)
+		if (!ret) {
 			priv->powered_early = true;
+			priv->hw_powered = true;
+		}
 	}
 	if (!ret && priv->has_role_switch) {
 		ret = regmap_update_bits(priv->peripheral, MV310_PERI_USB_CTRL,
@@ -677,6 +715,7 @@ static int gk6323_usb2_resume_early(struct device *dev)
 					 GK6323_USB2_DEVICE : 0);
 		if (ret && priv->powered_early) {
 			priv->powered_early = false;
+			priv->hw_powered = false;
 			gk6323_usb2_hw_off(priv);
 		}
 	}

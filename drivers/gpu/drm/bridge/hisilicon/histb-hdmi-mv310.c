@@ -531,15 +531,18 @@ static void mv310_hw_init(struct mv310_hdmi *hdmi)
 	/* PWD DDC master, automatic bus mode, reset-default 100 kHz divider. */
 	writel(0x4a0, hdmi->core + MV310_DDC_CTRL);
 	writel(0, hdmi->core + MV310_SCDC_CTRL);
-	writel(BIT(0), hdmi->core + MV310_PWD_RESET);
-	udelay(5);
-	writel(0, hdmi->core + MV310_PWD_RESET);
 	if (hdmi->gk6323) {
-		mv310_update(hdmi->core, MV310_PWD_RESET,
-			     GK6323_RST_MCU | GK6323_RST_HDCP2X,
-			     GK6323_RST_MCU | GK6323_RST_HDCP2X);
+		u32 hdcp_rst = GK6323_RST_MCU | GK6323_RST_HDCP2X;
+
+		writel(BIT(0) | hdcp_rst, hdmi->core + MV310_PWD_RESET);
+		udelay(5);
+		writel(hdcp_rst, hdmi->core + MV310_PWD_RESET);
 		writel(0, hdmi->core + MV310_TPG_PAT);
 		mv310_update(hdmi->core, MV310_TPG_CTRL, GENMASK(16, 0), BIT(0));
+	} else {
+		writel(BIT(0), hdmi->core + MV310_PWD_RESET);
+		udelay(5);
+		writel(0, hdmi->core + MV310_PWD_RESET);
 	}
 	mv310_packets_off(hdmi);
 	mv310_phy_off(hdmi);

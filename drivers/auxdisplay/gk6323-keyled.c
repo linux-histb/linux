@@ -9,7 +9,9 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/property.h>
+#include <linux/soc/hisilicon/gk6323-pmoc.h>
 
 #include "line-display.h"
 
@@ -144,12 +146,65 @@ static void gk6323_keyled_stop(struct gk6323_keyled *panel)
 	writel(ctrl & ~KEYLED_ENABLE, panel->base + KEYLED_CTRL);
 }
 
+static void gk6323_keyled_init_hw(struct gk6323_keyled *panel)
+{
+	gk6323_keyled_stop(panel);
+	/* Divide 24 MHz by six and then by two for the 2 MHz shift clock. */
+	writel(5, panel->base + KEYLED_PRESCALE);
+	writel(1, panel->base + KEYLED_CLK_TIMING);
+	writel(2, panel->base + KEYLED_FRAME_TIMING);
+	writel(0, panel->base + KEYLED_KEY_TIMING);
+	writel(0x34, panel->base + KEYLED_MODE);
+	writel(KEYLED_IRQS, panel->base + KEYLED_STATUS);
+}
+
+static void gk6323_keyled_start(struct gk6323_keyled *panel)
+{
+	unsigned long flags;
+	u32 ctrl;
+
+	spin_lock_irqsave(&panel->lock, flags);
+	ctrl = readl(panel->base + KEYLED_CTRL) | KEYLED_ENABLE | KEYLED_DISPLAY;
+	if (panel->input)
+		ctrl |= KEYLED_SCAN | KEYLED_IRQS;
+	writel(ctrl, panel->base + KEYLED_CTRL);
+	spin_unlock_irqrestore(&panel->lock, flags);
+}
+
+static int gk6323_keyled_suspend(struct device *dev)
+{
+	struct gk6323_keyled *panel = dev_get_drvdata(dev);
+
+	if (device_may_wakeup(dev) && panel->input) {
+		writel(KEYLED_IRQS, panel->base + KEYLED_STATUS);
+		gk6323_pmoc_set_wake_source(GK6323_PMOC_WAKE_KEYLED, true);
+		return 0;
+	}
+	gk6323_pmoc_set_wake_source(GK6323_PMOC_WAKE_KEYLED, false);
+	gk6323_keyled_stop(panel);
+	writel(KEYLED_IRQS, panel->base + KEYLED_STATUS);
+	return 0;
+}
+
+static int gk6323_keyled_resume(struct device *dev)
+{
+	struct gk6323_keyled *panel = dev_get_drvdata(dev);
+
+	gk6323_pmoc_set_wake_source(GK6323_PMOC_WAKE_KEYLED, false);
+	gk6323_keyled_init_hw(panel);
+	gk6323_keyled_update(&panel->display);
+	gk6323_keyled_start(panel);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(gk6323_keyled_pm_ops, gk6323_keyled_suspend,
+				gk6323_keyled_resume);
+
 static int gk6323_keyled_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct gk6323_keyled *panel;
 	struct clk *clk;
-	u32 ctrl;
 	int ret;
 
 	panel = devm_kzalloc(dev, sizeof(*panel), GFP_KERNEL);
@@ -166,14 +221,7 @@ static int gk6323_keyled_probe(struct platform_device *pdev)
 	if (clk_get_rate(clk) != 24000000)
 		return dev_err_probe(dev, -EINVAL, "expected a 24 MHz reference\n");
 
-	gk6323_keyled_stop(panel);
-	/* Divide 24 MHz by six and then by two for the 2 MHz shift clock. */
-	writel(5, panel->base + KEYLED_PRESCALE);
-	writel(1, panel->base + KEYLED_CLK_TIMING);
-	writel(2, panel->base + KEYLED_FRAME_TIMING);
-	writel(0, panel->base + KEYLED_KEY_TIMING);
-	writel(0x34, panel->base + KEYLED_MODE);
-	writel(KEYLED_IRQS, panel->base + KEYLED_STATUS);
+	gk6323_keyled_init_hw(panel);
 
 	ret = gk6323_keyled_input(pdev, panel);
 	if (ret)
@@ -183,12 +231,10 @@ static int gk6323_keyled_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	platform_set_drvdata(pdev, panel);
-
-	guard(spinlock_irqsave)(&panel->lock);
-	ctrl = readl(panel->base + KEYLED_CTRL) | KEYLED_ENABLE | KEYLED_DISPLAY;
 	if (panel->input)
-		ctrl |= KEYLED_SCAN | KEYLED_IRQS;
-	writel(ctrl, panel->base + KEYLED_CTRL);
+		device_set_wakeup_capable(dev, true);
+
+	gk6323_keyled_start(panel);
 	return 0;
 }
 
@@ -214,6 +260,7 @@ static struct platform_driver gk6323_keyled_driver = {
 	.driver = {
 		.name = "gk6323-keyled",
 		.of_match_table = gk6323_keyled_match,
+		.pm = pm_sleep_ptr(&gk6323_keyled_pm_ops),
 	},
 };
 module_platform_driver(gk6323_keyled_driver);

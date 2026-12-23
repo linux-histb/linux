@@ -17,6 +17,7 @@
 #include <linux/nvmem-consumer.h>
 #include <linux/of_device.h>
 #include <linux/of_mdio.h>
+#include <linux/soc/hisilicon/gk6323-pmoc.h>
 #include <linux/of_net.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
@@ -129,6 +130,13 @@
 #define GK6323_PHY_CLK_ENABLE		BIT(0)
 #define GK6323_PHY_RESET		BIT(4)
 #define GK6323_PORTSEL_MII		0xfffffffd
+#define GK6323_PMT_CTRL			0x0500
+#define  GK6323_PMT_PWR_DOWN		BIT(0)
+#define  GK6323_PMT_MAGIC_EN		BIT(1)
+#define  GK6323_PMT_WKF_EN		BIT(2)
+#define  GK6323_PMT_ENTER		BIT(3)
+#define  GK6323_PMT_STATUS_CLR		GENMASK(6, 5)
+#define  GK6323_PMT_UCAST_EN		BIT(9)
 
 #define FESTA_EXP_DATA			0x1d
 #define FESTA_EXP_ADDR			0x1e
@@ -192,6 +200,8 @@ struct hisi_femac_priv {
 	struct hisi_femac_queue rxq;
 	u32 tx_fifo_used_cnt;
 	struct napi_struct napi;
+	u32 wolopts;
+	bool mac_wol;
 };
 
 static void hisi_femac_port_init(struct hisi_femac_priv *priv);
@@ -718,6 +728,12 @@ static int hisi_femac_set_mac_address(struct net_device *dev, void *p)
 	dev->addr_assign_type &= ~NET_ADDR_RANDOM;
 
 	hisi_femac_set_hw_mac_addr(priv, dev->dev_addr);
+	if (priv->soc && priv->soc->gk6323 && priv->wolopts &&
+	    !priv->mac_wol && dev->phydev) {
+		struct ethtool_wolinfo wol = { .wolopts = priv->wolopts };
+
+		phy_ethtool_set_wol(dev->phydev, &wol);
+	}
 
 	return 0;
 }
@@ -834,10 +850,72 @@ static void hisi_femac_net_set_rx_mode(struct net_device *dev)
 	}
 }
 
+static void hisi_femac_get_wol(struct net_device *dev,
+			       struct ethtool_wolinfo *wol)
+{
+	struct hisi_femac_priv *priv = netdev_priv(dev);
+
+	wol->supported = 0;
+	wol->wolopts = 0;
+
+	if (dev->phydev) {
+		phy_ethtool_get_wol(dev->phydev, wol);
+		if (wol->supported)
+			return;
+	}
+
+	if (priv->soc && priv->soc->gk6323) {
+		wol->supported = WAKE_UCAST | WAKE_MAGIC;
+		wol->wolopts = priv->wolopts & wol->supported;
+	}
+}
+
+static int hisi_femac_set_mac_wol(struct hisi_femac_priv *priv, u32 wolopts)
+{
+	u32 val = GK6323_PMT_STATUS_CLR;
+
+	if (wolopts & ~(WAKE_UCAST | WAKE_MAGIC))
+		return -EOPNOTSUPP;
+
+	if (wolopts & WAKE_UCAST)
+		val |= GK6323_PMT_UCAST_EN;
+	if (wolopts & WAKE_MAGIC)
+		val |= GK6323_PMT_MAGIC_EN;
+
+	writel(val, priv->port_base + GK6323_PMT_CTRL);
+	priv->mac_wol = !!wolopts;
+	priv->wolopts = wolopts;
+	return 0;
+}
+
+static int hisi_femac_set_wol(struct net_device *dev,
+			      struct ethtool_wolinfo *wol)
+{
+	struct hisi_femac_priv *priv = netdev_priv(dev);
+	int ret = -EOPNOTSUPP;
+
+	if (dev->phydev)
+		ret = phy_ethtool_set_wol(dev->phydev, wol);
+
+	if (ret == -EOPNOTSUPP && priv->soc && priv->soc->gk6323) {
+		ret = hisi_femac_set_mac_wol(priv, wol->wolopts);
+	} else if (!ret) {
+		priv->mac_wol = false;
+		priv->wolopts = wol->wolopts;
+	}
+
+	if (!ret && priv->soc && priv->soc->gk6323)
+		device_set_wakeup_enable(priv->dev, !!wol->wolopts);
+
+	return ret;
+}
+
 static const struct ethtool_ops hisi_femac_ethtools_ops = {
 	.get_link		= ethtool_op_get_link,
 	.get_link_ksettings	= phy_ethtool_get_link_ksettings,
 	.set_link_ksettings	= phy_ethtool_set_link_ksettings,
+	.get_wol		= hisi_femac_get_wol,
+	.set_wol		= hisi_femac_set_wol,
 };
 
 static const struct net_device_ops hisi_femac_netdev_ops = {
@@ -1515,6 +1593,7 @@ static int hisi_femac_drv_probe(struct platform_device *pdev)
 	}
 
 	if (priv->soc && priv->soc->gk6323) {
+		device_set_wakeup_capable(dev, true);
 		phy->mac_managed_pm = true;
 		phy_suspend(phy);
 	}
@@ -1569,12 +1648,41 @@ static int hisi_femac_drv_suspend(struct platform_device *pdev,
 {
 	struct net_device *ndev = platform_get_drvdata(pdev);
 	struct hisi_femac_priv *priv = netdev_priv(ndev);
+	bool wol_armed = priv->soc && priv->soc->gk6323 &&
+			 priv->wolopts && device_may_wakeup(priv->dev);
 
 	disable_irq(ndev->irq);
 	if (netif_running(ndev)) {
 		hisi_femac_net_close(ndev);
 		netif_device_detach(ndev);
 	}
+
+	if (wol_armed) {
+		if (ndev->phydev)
+			phy_resume(ndev->phydev);
+		if (priv->mac_wol) {
+			u32 val;
+
+			hisi_femac_set_hw_mac_addr(priv, ndev->dev_addr);
+			hisi_femac_set_mac_wol(priv, priv->wolopts);
+			val = readl(priv->port_base + GK6323_PMT_CTRL);
+			val |= GK6323_PMT_PWR_DOWN | GK6323_PMT_ENTER |
+			       GK6323_PMT_STATUS_CLR;
+			writel(val, priv->port_base + GK6323_PMT_CTRL);
+		} else if (ndev->phydev) {
+			struct ethtool_wolinfo wol = {
+				.wolopts = priv->wolopts,
+			};
+
+			/* Refresh MAC and clear stale WoL latches before S3. */
+			phy_ethtool_set_wol(ndev->phydev, &wol);
+		}
+		gk6323_pmoc_set_wake_source(GK6323_PMOC_WAKE_ETH, true);
+		return 0;
+	}
+
+	if (priv->soc && priv->soc->gk6323)
+		gk6323_pmoc_set_wake_source(GK6323_PMOC_WAKE_ETH, false);
 
 	if (priv->soc)
 		hisi_femac_sf_power_off(priv);
@@ -1588,6 +1696,9 @@ static int hisi_femac_drv_resume(struct platform_device *pdev)
 {
 	struct net_device *ndev = platform_get_drvdata(pdev);
 	struct hisi_femac_priv *priv = netdev_priv(ndev);
+
+	if (priv->soc && priv->soc->gk6323)
+		gk6323_pmoc_set_wake_source(GK6323_PMOC_WAKE_ETH, false);
 
 	if (priv->soc) {
 		int ret;
@@ -1605,6 +1716,23 @@ static int hisi_femac_drv_resume(struct platform_device *pdev)
 			enable_irq(ndev->irq);
 			return ret;
 		}
+		if (priv->soc->gk6323) {
+			u32 pmt = readl(priv->port_base + GK6323_PMT_CTRL);
+
+			pmt &= ~(GK6323_PMT_PWR_DOWN | GK6323_PMT_ENTER);
+			pmt |= GK6323_PMT_STATUS_CLR;
+			writel(pmt, priv->port_base + GK6323_PMT_CTRL);
+			if (priv->wolopts) {
+				struct ethtool_wolinfo wol = {
+					.wolopts = priv->wolopts,
+				};
+
+				if (priv->mac_wol)
+					hisi_femac_set_mac_wol(priv, priv->wolopts);
+				else if (ndev->phydev)
+					phy_ethtool_set_wol(ndev->phydev, &wol);
+			}
+		}
 	} else {
 		clk_prepare_enable(priv->clk);
 		if (priv->phy_rst)
@@ -1617,7 +1745,7 @@ static int hisi_femac_drv_resume(struct platform_device *pdev)
 		hisi_femac_net_open(ndev);
 		netif_device_attach(ndev);
 	} else if (priv->soc && priv->soc->gk6323 &&
-		   ndev->phydev && ndev->phydev->suspended) {
+		   ndev->phydev && ndev->phydev->suspended && !priv->wolopts) {
 		phy_set_bits(ndev->phydev, MII_BMCR, BMCR_PDOWN);
 	}
 	enable_irq(ndev->irq);

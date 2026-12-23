@@ -917,6 +917,8 @@ static int mv310_scdc_configure(struct mv310_hdmi *hdmi,
 			usleep_range(20000, 22000);
 		ret = mv310_ddc_transfer(hdmi, 0x54, SCDC_SINK_VERSION, 0,
 					 &version, 1, false);
+		if (ret == -ENODEV)
+			break;
 		if (ret)
 			continue;
 		if (!version) {
@@ -926,6 +928,8 @@ static int mv310_scdc_configure(struct mv310_hdmi *hdmi,
 		version = 1;
 		ret = mv310_ddc_transfer(hdmi, 0x54, SCDC_SOURCE_VERSION, 0,
 					 &version, 1, true);
+		if (ret == -ENODEV)
+			break;
 		if (ret)
 			continue;
 		if (hdmi->gk6323) {
@@ -937,6 +941,8 @@ static int mv310_scdc_configure(struct mv310_hdmi *hdmi,
 		}
 		ret = mv310_ddc_transfer(hdmi, 0x54, SCDC_TMDS_CONFIG, 0,
 					 &config, 1, true);
+		if (ret == -ENODEV)
+			break;
 		if (ret)
 			continue;
 		/* Stock GK6323 waits 20 ms before enabling PHY OE; MV310 waits >=1 ms. */
@@ -946,6 +952,8 @@ static int mv310_scdc_configure(struct mv310_hdmi *hdmi,
 			usleep_range(1000, 2000);
 		ret = mv310_ddc_transfer(hdmi, 0x54, SCDC_TMDS_CONFIG, 0,
 					 &readback, 1, false);
+		if (ret == -ENODEV)
+			break;
 		if (ret)
 			continue;
 		if ((readback & (SCDC_SCRAMBLING_ENABLE |

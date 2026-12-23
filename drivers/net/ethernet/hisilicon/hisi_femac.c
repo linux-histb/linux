@@ -609,12 +609,21 @@ static int hisi_femac_net_close(struct net_device *dev)
 	}
 
 	if (priv->soc && priv->soc->gk6323) {
-		netif_stop_queue(dev);
-		napi_disable(&priv->napi);
-		/* Reset MAC while FESTA MII clocks are still active. */
-		hisi_femac_port_reset(priv);
 		if (dev->phydev)
 			phy_stop(dev->phydev);
+		netif_stop_queue(dev);
+		napi_disable(&priv->napi);
+		/*
+		 * phy_stop() stopped the state machine and suspended FESTA;
+		 * briefly wake FESTA so MII clocks run during GLB_SOFT_RESET.
+		 */
+		if (dev->phydev) {
+			phy_resume(dev->phydev);
+			usleep_range(1000, 2000);
+		}
+		hisi_femac_port_reset(priv);
+		if (dev->phydev)
+			phy_suspend(dev->phydev);
 		hisi_femac_free_skb_rings(priv);
 		netdev_reset_queue(dev);
 		return 0;
@@ -1505,8 +1514,10 @@ static int hisi_femac_drv_probe(struct platform_device *pdev)
 		goto out_disconnect_phy;
 	}
 
-	if (priv->soc && priv->soc->gk6323)
+	if (priv->soc && priv->soc->gk6323) {
+		phy->mac_managed_pm = true;
 		phy_suspend(phy);
+	}
 
 	ret = register_netdev(ndev);
 	if (ret) {

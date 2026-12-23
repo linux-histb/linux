@@ -62,6 +62,7 @@ struct mv310_supply {
 	void __iomem *pwm;
 	struct regmap *sysctrl;
 	struct mutex lock;
+	struct mutex opp_lock;
 	struct clk *cpu_clk;
 	struct clk *gpu_clk;
 	int vote[2];
@@ -235,7 +236,7 @@ static int gk6323_load_gpu_floor(struct device *dev, struct mv310_supply *s)
 		0 : -ERANGE;
 }
 
-static int mv310_cpu_opp_uv(const struct mv310_supply *s, unsigned long rate)
+static int mv310_cpu_band_uv(const struct mv310_supply *s, unsigned long rate)
 {
 	u32 k, b, max, otp_add, low_temp_add, margin_mv = 0;
 	bool low_temp;
@@ -304,6 +305,26 @@ static int mv310_cpu_opp_uv(const struct mv310_supply *s, unsigned long rate)
 	uv = clamp_t(int, b * 1000, s->min_uv, s->max_uv);
 	if (s->core_floor_uv)
 		uv = max(uv, s->core_floor_uv);
+	return uv;
+}
+
+static int mv310_cpu_opp_uv(const struct mv310_supply *s, unsigned long rate)
+{
+	int uv, floor;
+
+	uv = mv310_cpu_band_uv(s, rate);
+	if (uv < 0 || !s->gk6323 || !s->calibration_valid)
+		return uv;
+	if (rate >= 1200000000) {
+		floor = mv310_cpu_band_uv(s, 800000000);
+		if (floor > uv)
+			uv = floor;
+	}
+	if (rate >= 1400000000) {
+		floor = mv310_cpu_band_uv(s, 1200000000);
+		if (floor > uv)
+			uv = floor;
+	}
 	return uv;
 }
 
@@ -495,13 +516,16 @@ static int mv310_cpufreq_policy_notify(struct notifier_block *nb,
 		return NOTIFY_DONE;
 	}
 
+	mutex_lock(&s->opp_lock);
 	ret = mv310_set_opps_voltage(cpu, s);
 	if (ret) {
+		mutex_unlock(&s->opp_lock);
 		dev_err(s->dev, "failed to calibrate CPU OPP voltages: %d\n", ret);
 		return NOTIFY_DONE;
 	}
 
 	ret = mv310_apply_cpu_vote(s);
+	mutex_unlock(&s->opp_lock);
 	if (ret) {
 		dev_err(s->dev, "failed to apply calibrated CPU voltage: %d\n", ret);
 		return NOTIFY_DONE;
@@ -551,6 +575,7 @@ static void gk6323_opp_work_fn(struct work_struct *work)
 	log_gpu = gpu && !s->gpu_calibrated;
 	mutex_unlock(&gk6323_supply_lock);
 
+	mutex_lock(&s->opp_lock);
 	cpu = get_cpu_device(0);
 	if (cpu && !mv310_set_opps_voltage(cpu, s) && em_pd_get(cpu))
 		em_dev_update_chip_binning(cpu);
@@ -569,10 +594,11 @@ static void gk6323_opp_work_fn(struct work_struct *work)
 		}
 	}
 	mv310_apply_cpu_vote(s);
-	if (gpu) {
+	if (gpu)
 		gk6323_apply_gpu_vote(s);
+	mutex_unlock(&s->opp_lock);
+	if (gpu)
 		put_device(gpu);
-	}
 }
 
 static int gk6323_bus_notify(struct notifier_block *nb,
@@ -712,6 +738,7 @@ static int mv310_supply_probe(struct platform_device *pdev)
 	s->min_uv = s->gk6323 ? GK6323_MIN_UV : MV310_MIN_UV;
 	s->max_uv = s->gk6323 ? GK6323_MAX_UV : MV310_MAX_UV;
 	mutex_init(&s->lock);
+	mutex_init(&s->opp_lock);
 	s->pwm = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(s->pwm))
 		return PTR_ERR(s->pwm);

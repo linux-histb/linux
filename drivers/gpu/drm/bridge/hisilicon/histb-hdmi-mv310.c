@@ -904,46 +904,69 @@ static int mv310_scdc_configure(struct mv310_hdmi *hdmi,
 			       unsigned long rate)
 {
 	u8 version, config, readback, zero = 0;
+	unsigned int tries;
 	int ret;
 
 	hdmi->scdc_active = false;
 	if (!info->hdmi.scdc.supported)
 		return rate > 340000000 ? -EINVAL : 0;
-	ret = mv310_ddc_transfer(hdmi, 0x54, SCDC_SINK_VERSION, 0,
-				 &version, 1, false);
-	if (ret)
-		return ret;
-	if (!version)
-		return -EIO;
-	version = 1;
-	ret = mv310_ddc_transfer(hdmi, 0x54, SCDC_SOURCE_VERSION, 0,
-				 &version, 1, true);
-	if (ret)
-		return ret;
-	if (hdmi->gk6323) {
-		/* Match stock hal_hdmi_scdc_attr_set: clear RR/test config. */
-		mv310_ddc_transfer(hdmi, 0x54, SCDC_CONFIG_0, 0, &zero, 1, true);
-		mv310_ddc_transfer(hdmi, 0x54, 0xc0, 0, &zero, 1, true);
-		usleep_range(20000, 22000);
-	}
 	config = rate > 340000000 ?
 		 SCDC_SCRAMBLING_ENABLE | SCDC_TMDS_BIT_CLOCK_RATIO_BY_40 : 0;
-	ret = mv310_ddc_transfer(hdmi, 0x54, SCDC_TMDS_CONFIG, 0,
-				 &config, 1, true);
+	for (tries = 0; tries < 3; tries++) {
+		if (tries)
+			usleep_range(20000, 22000);
+		ret = mv310_ddc_transfer(hdmi, 0x54, SCDC_SINK_VERSION, 0,
+					 &version, 1, false);
+		if (ret)
+			continue;
+		if (!version) {
+			ret = -EIO;
+			continue;
+		}
+		version = 1;
+		ret = mv310_ddc_transfer(hdmi, 0x54, SCDC_SOURCE_VERSION, 0,
+					 &version, 1, true);
+		if (ret)
+			continue;
+		if (hdmi->gk6323) {
+			/* Match stock hal_hdmi_scdc_attr_set: clear RR/test config. */
+			mv310_ddc_transfer(hdmi, 0x54, SCDC_CONFIG_0, 0, &zero,
+					   1, true);
+			mv310_ddc_transfer(hdmi, 0x54, 0xc0, 0, &zero, 1, true);
+			usleep_range(20000, 22000);
+		}
+		ret = mv310_ddc_transfer(hdmi, 0x54, SCDC_TMDS_CONFIG, 0,
+					 &config, 1, true);
+		if (ret)
+			continue;
+		/* Stock GK6323 waits 20 ms before enabling PHY OE; MV310 waits >=1 ms. */
+		if (hdmi->gk6323)
+			usleep_range(20000, 22000);
+		else
+			usleep_range(1000, 2000);
+		ret = mv310_ddc_transfer(hdmi, 0x54, SCDC_TMDS_CONFIG, 0,
+					 &readback, 1, false);
+		if (ret)
+			continue;
+		if ((readback & (SCDC_SCRAMBLING_ENABLE |
+				 SCDC_TMDS_BIT_CLOCK_RATIO_BY_40)) == config)
+			break;
+		if (tries == 2 && hdmi->gk6323 && rate > 340000000) {
+			/*
+			 * Some HDMI 2.0 sinks do not latch SCDC_TMDS_CONFIG until
+			 * PHY OE drives the scrambled clock; defer verification to
+			 * mv310_enable()'s post-OE 200 ms retry loop.
+			 */
+			dev_dbg(hdmi->dev,
+				"pre-OE SCDC_TMDS_CONFIG %#x != %#x; deferring verify\n",
+				readback, config);
+			ret = 0;
+			break;
+		}
+		ret = -EIO;
+	}
 	if (ret)
 		return ret;
-	/* Stock GK6323 waits 20 ms before enabling PHY OE; MV310 waits >=1 ms. */
-	if (hdmi->gk6323)
-		usleep_range(20000, 22000);
-	else
-		usleep_range(1000, 2000);
-	ret = mv310_ddc_transfer(hdmi, 0x54, SCDC_TMDS_CONFIG, 0,
-				 &readback, 1, false);
-	if (ret)
-		return ret;
-	if ((readback & (SCDC_SCRAMBLING_ENABLE |
-			 SCDC_TMDS_BIT_CLOCK_RATIO_BY_40)) != config)
-		return -EIO;
 	hdmi->scdc_active = rate > 340000000;
 	return 0;
 }

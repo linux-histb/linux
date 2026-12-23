@@ -569,7 +569,12 @@ static int hisi_femac_net_open(struct net_device *dev)
 {
 	struct hisi_femac_priv *priv = netdev_priv(dev);
 
-	hisi_femac_port_reset(priv);
+	/*
+	 * On GK6323, FESTA may be in BMCR_PDOWN (MII TX/RX clocks stopped) on
+	 * open; match stock gketh_net_open and do not pulse GLB_SOFT_RESET here.
+	 */
+	if (!priv->soc || !priv->soc->gk6323)
+		hisi_femac_port_reset(priv);
 	if (priv->soc) {
 		hisi_femac_port_init(priv);
 		hisi_femac_net_set_rx_mode(dev);
@@ -601,6 +606,18 @@ static int hisi_femac_net_close(struct net_device *dev)
 	if (priv->soc) {
 		hisi_femac_irq_disable(priv, IRQ_ENA_ALL | IRQ_ENA_PORT0_MASK);
 		synchronize_irq(dev->irq);
+	}
+
+	if (priv->soc && priv->soc->gk6323) {
+		netif_stop_queue(dev);
+		napi_disable(&priv->napi);
+		/* Reset MAC while FESTA MII clocks are still active. */
+		hisi_femac_port_reset(priv);
+		if (dev->phydev)
+			phy_stop(dev->phydev);
+		hisi_femac_free_skb_rings(priv);
+		netdev_reset_queue(dev);
+		return 0;
 	}
 
 	if (dev->phydev)
@@ -661,7 +678,15 @@ static netdev_tx_t hisi_femac_net_xmit(struct sk_buff *skb,
 	txq->head = (txq->head + 1) % txq->num;
 
 	writel(addr, priv->port_base + EQ_ADDR);
-	writel(skb->len + ETH_FCS_LEN, priv->port_base + EQFRM_LEN);
+	if (priv->soc && priv->soc->gk6323) {
+		/* Match stock gketh_net_hard_start_xmit: preserve EQFRM_LEN[31:11]. */
+		val = readl(priv->port_base + EQFRM_LEN);
+		val = (val & ~GENMASK(10, 0)) |
+		      ((skb->len + ETH_FCS_LEN) & GENMASK(10, 0));
+		writel(val, priv->port_base + EQFRM_LEN);
+	} else {
+		writel(skb->len + ETH_FCS_LEN, priv->port_base + EQFRM_LEN);
+	}
 
 	priv->tx_fifo_used_cnt++;
 

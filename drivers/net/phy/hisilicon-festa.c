@@ -4,6 +4,7 @@
  *
  * Matches PHY revisions by MDIO PHY ID and applies internal patch tables.
  */
+#include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/sched.h>
 #include <linux/phy.h>
@@ -102,6 +103,15 @@ static int festa_s28v112_read_status(struct phy_device *phydev)
 				bmcr & ~(BMCR_ISOLATE | BMCR_PDOWN));
 		if (ret < 0)
 			return ret;
+		usleep_range(1000, 2000);
+		bmcr = phy_read(phydev, MII_BMCR);
+		if (bmcr < 0)
+			return bmcr;
+		if (bmcr & BMCR_ISOLATE) {
+			ret = festa_s28v112_config_init(phydev);
+			if (ret < 0)
+				return ret;
+		}
 		if (phydev->autoneg == AUTONEG_ENABLE) {
 			ret = genphy_restart_aneg(phydev);
 			if (ret < 0)

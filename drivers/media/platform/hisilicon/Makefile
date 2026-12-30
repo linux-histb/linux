@@ -13,6 +13,8 @@ histb-vdec-y := histb-vdec-core.o histb-vdec-tables.o histb-vdec-v5r6.o \
 		histb-vdec-avs2.o histb-vdec-mvc.o histb-vdec-mvc-ingress.o \
 		histb-vdec-rv.o
 obj-$(CONFIG_VIDEO_GK6323_VDEC) += gk-vdec/
+obj-$(CONFIG_VIDEO_GK6323_TDE) += gk-tde.o
+gk-tde-y := gk-tde-core.o gk-tde-2d.o gk-tde-clut.o gk-tde-hwc.o gk-tde-v4l2.o
 obj-$(CONFIG_VIDEO_HISTB_VENC) += histb-venc.o
 histb-venc-y := histb-venc-core.o histb-venc-rc.o histb-venc-v500.o \
 		histb-venc-v500-syntax.o

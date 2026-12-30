@@ -274,6 +274,7 @@ struct uart_amba_port {
 	struct hrtimer		trigger_start_tx;
 	struct hrtimer		trigger_stop_tx;
 	bool			console_line_ended;
+	bool			cts_override;
 #ifdef CONFIG_PM_SLEEP
 	unsigned int		suspend_cr;
 #endif
@@ -1562,11 +1563,22 @@ static bool pl011_tx_chars(struct uart_amba_port *uap, bool from_irq)
 	return true;
 }
 
+static unsigned int pl011_read_modem_flags(struct uart_amba_port *uap)
+{
+	unsigned int flags = pl011_read(uap, REG_FR);
+
+	/* Ignore CTS transitions in both modem queries and software flow control. */
+	if (uap->cts_override)
+		flags |= uap->vendor->fr_cts;
+
+	return flags;
+}
+
 static void pl011_modem_status(struct uart_amba_port *uap)
 {
 	unsigned int status, delta;
 
-	status = pl011_read(uap, REG_FR) & UART01x_FR_MODEM_ANY;
+	status = pl011_read_modem_flags(uap) & UART01x_FR_MODEM_ANY;
 
 	delta = status ^ uap->old_status;
 	uap->old_status = status;
@@ -1667,7 +1679,7 @@ static unsigned int pl011_get_mctrl(struct uart_port *port)
 	struct uart_amba_port *uap =
 	    container_of(port, struct uart_amba_port, port);
 	unsigned int result = 0;
-	unsigned int status = pl011_read(uap, REG_FR);
+	unsigned int status = pl011_read_modem_flags(uap);
 
 	pl011_maybe_set_bit(status & UART01x_FR_DCD, &result, TIOCM_CAR);
 	pl011_maybe_set_bit(status & uap->vendor->fr_dsr, &result, TIOCM_DSR);
@@ -1940,7 +1952,7 @@ static int pl011_startup(struct uart_port *port)
 	/*
 	 * initialise the old status of the modem signals
 	 */
-	uap->old_status = pl011_read(uap, REG_FR) & UART01x_FR_MODEM_ANY;
+	uap->old_status = pl011_read_modem_flags(uap) & UART01x_FR_MODEM_ANY;
 
 	/* Startup DMA */
 	pl011_dma_startup(uap);
@@ -2111,6 +2123,26 @@ pl011_setup_status_masks(struct uart_port *port, struct ktermios *termios)
 		port->ignore_status_mask |= UART_DUMMY_DR_RX;
 }
 
+static unsigned int pl011_flow_control(struct uart_amba_port *uap,
+				       unsigned int cr, bool enable)
+{
+	struct uart_port *port = &uap->port;
+
+	port->status &= ~(UPSTAT_AUTOCTS | UPSTAT_AUTORTS);
+	if (!enable)
+		return cr & ~(UART011_CR_CTSEN | UART011_CR_RTSEN);
+
+	port->status |= UPSTAT_AUTORTS;
+	if (cr & UART011_CR_RTS)
+		cr |= UART011_CR_RTSEN;
+
+	if (uap->cts_override)
+		return cr & ~UART011_CR_CTSEN;
+
+	port->status |= UPSTAT_AUTOCTS;
+	return cr | UART011_CR_CTSEN;
+}
+
 static void
 pl011_set_termios(struct uart_port *port, struct ktermios *termios,
 		  const struct ktermios *old)
@@ -2197,16 +2229,7 @@ pl011_set_termios(struct uart_port *port, struct ktermios *termios,
 
 	old_cr = pl011_read(uap, REG_CR);
 
-	if (termios->c_cflag & CRTSCTS) {
-		if (old_cr & UART011_CR_RTS)
-			old_cr |= UART011_CR_RTSEN;
-
-		old_cr |= UART011_CR_CTSEN;
-		port->status |= UPSTAT_AUTOCTS | UPSTAT_AUTORTS;
-	} else {
-		old_cr &= ~(UART011_CR_CTSEN | UART011_CR_RTSEN);
-		port->status &= ~(UPSTAT_AUTOCTS | UPSTAT_AUTORTS);
-	}
+	old_cr = pl011_flow_control(uap, old_cr, termios->c_cflag & CRTSCTS);
 
 	if (uap->vendor->oversampling) {
 		if (baud > port->uartclk / 16)
@@ -2946,6 +2969,7 @@ static int pl011_probe(struct amba_device *dev, const struct amba_id *id)
 
 	uap->reg_offset = vendor->reg_offset;
 	uap->vendor = vendor;
+	uap->cts_override = device_property_read_bool(&dev->dev, "cts-override");
 	uap->fifosize = vendor->get_fifosize(dev);
 	uap->port.iotype = vendor->access_32b ? UPIO_MEM32 : UPIO_MEM;
 	uap->port.irq = dev->irq[0];

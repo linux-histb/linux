@@ -19,10 +19,13 @@ config VIDEO_HISTB_VPSS
 	select V4L2_MEM2MEM_DEV
 	select VIDEOBUF2_DMA_CONTIG
 	help
-	  Support the native CV200, MV310 and opt-in GK6323 linear VPSS paths for
-	  converting decoder surfaces into linear frames. The GK6323 path is limited
-	  to progressive linear NV12/NV21 crop/scale/writeback; tile, 10-bit, DEI,
-	  MCDI, compression and rotation require separate hardware evidence.
+	  Support the native CV200, MV310 and GK6323V100C VPSS video post-processing
+	  engines for converting decoder surfaces and running V4L2 M2M jobs.
+	  On GK6323, this includes tiled/HFBC detiling, linear NV12/NV21/NV16/NV61
+	  and packed 4:2:2 YUV crop/scale/flip/2-node 90/270-degree rotation,
+	  4-field MA-DEI, 4-strip 1080i MCDI, active zero-lag IFMD, SD SNR/DB/DM,
+	  3D pixel-MAD TNR, LCHDR, and native WCH_CTS10 P010 output via the
+	  internal kernel API for linear 10-bit input.
 
 	  To compile this driver as a module, choose M here. The module will be
 	  called histb-vpss.

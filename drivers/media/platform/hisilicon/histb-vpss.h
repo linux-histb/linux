@@ -2,6 +2,8 @@
 #ifndef HISTB_VPSS_H
 #define HISTB_VPSS_H
 
+#include <linux/errno.h>
+#include <linux/kconfig.h>
 #include <linux/types.h>
 
 struct device;
@@ -12,10 +14,26 @@ enum histb_vpss_input_layout {
 	HISTB_VPSS_INPUT_MV310_TILE,
 	HISTB_VPSS_INPUT_MV310_LINEAR,
 	HISTB_VPSS_INPUT_CV200_LINEAR,
-	/* GK6323 factory VPSS linear RCH/WCH path; no tile or DEI semantics. */
+	/* GK6323 factory VPSS linear RCH/WCH path. */
 	HISTB_VPSS_INPUT_GK6323_LINEAR,
+	/* GK6323 VDH 64x16 tiled 8-bit/10-bit (8+2b) and optional HFBC input. */
+	HISTB_VPSS_INPUT_GK6323_TILE,
 };
 
+enum histb_vpss_lchdr_mode {
+	HISTB_VPSS_LCHDR_OFF = 0,
+	HISTB_VPSS_LCHDR_HDR10_TO_SDR,
+	HISTB_VPSS_LCHDR_HDR10_TO_HLG,
+	HISTB_VPSS_LCHDR_HLG_TO_SDR,
+	HISTB_VPSS_LCHDR_HLG_TO_HDR10,
+	HISTB_VPSS_LCHDR_SDR_TO_HDR10,
+	HISTB_VPSS_LCHDR_SDR_TO_HLG,
+	HISTB_VPSS_LCHDR_SLF_TO_SDR,
+	HISTB_VPSS_LCHDR_SLF_TO_HDR10,
+	HISTB_VPSS_LCHDR_BT709_TO_BT2020,
+	HISTB_VPSS_LCHDR_BT2020_TO_BT709,
+	HISTB_VPSS_LCHDR_COUNT,
+};
 
 struct histb_vpss_frame {
 	dma_addr_t input_dma;
@@ -78,6 +96,27 @@ struct histb_vpss_frame {
 	u32 input_low_stride;
 	bool input_nv21;
 	bool output_nv21;
+	/* GK6323 HFBC lossless decompression (RCHN_CF +0x2c/+0x34, dcmp_mode). */
+	bool input_hfbc;
+	u32 input_head_y_offset;
+	u32 input_head_c_offset;
+	u32 input_head_stride;
+	/* GK6323 packed 4:2:2 byte order (0=UYVY, 1=VYUY, 2=YUYV, 3=YVYU). */
+	u8 input_packed_order;
+	u8 output_packed_order;
+	/* GK6323 VPSS LCHDR tone-mapping mode (enum histb_vpss_lchdr_mode). */
+	u8 lchdr_mode;
+	/*
+	 * Optional GK6323 semi-planar output chroma plane offset in bytes
+	 * relative to output_dma (0 defaults to output_stride * height).
+	 */
+	u32 output_c_offset;
+	/*
+	 * When true on GK6323, crop the top-left (width x height) region from
+	 * (input_width x input_height) rather than ZME-scaling when output is
+	 * smaller than input.
+	 */
+	bool input_crop_top_left;
 };
 struct histb_vpss_pq_settings {
 	u8 brightness;
@@ -88,10 +127,27 @@ struct histb_vpss_pq_settings {
 };
 
 
+#if IS_REACHABLE(CONFIG_VIDEO_HISTB_VPSS)
 struct histb_vpss *histb_vpss_get(struct device *consumer);
 void histb_vpss_put(struct histb_vpss *vpss);
 int histb_vpss_detile(struct histb_vpss *vpss,
 		      const struct histb_vpss_frame *frame);
+#else
+static inline struct histb_vpss *histb_vpss_get(struct device *consumer)
+{
+	return NULL;
+}
+
+static inline void histb_vpss_put(struct histb_vpss *vpss)
+{
+}
+
+static inline int histb_vpss_detile(struct histb_vpss *vpss,
+				    const struct histb_vpss_frame *frame)
+{
+	return -EOPNOTSUPP;
+}
+#endif
 
 /*
  * Hardware de-interlacing, the DI block inside the VPSS.
@@ -142,6 +198,7 @@ int histb_vpss_dei(struct histb_vpss *vpss,
 struct histb_vpss_mcdi;
 
 struct histb_vpss_field {
+	/* DMA base of the woven NV12 surface. bottom selects the second row. */
 	dma_addr_t addr;
 	u64 timestamp;
 	bool bottom;

@@ -68,6 +68,7 @@
  * @adev: amba device structure of wdt
  * @load_val: load value to be set for current timeout
  * @restart_load: load value used by the restart handler
+ * @value_needs_unlock: WDTVALUE is latched while the watchdog is locked
  */
 struct sp805_wdt {
 	struct watchdog_device		wdd;
@@ -78,6 +79,7 @@ struct sp805_wdt {
 	struct amba_device		*adev;
 	unsigned int			load_val;
 	u32				restart_load;
+	bool				value_needs_unlock;
 };
 
 static bool nowayout = WATCHDOG_NOWAYOUT;
@@ -89,7 +91,12 @@ MODULE_PARM_DESC(nowayout,
 static bool wdt_is_running(struct watchdog_device *wdd)
 {
 	struct sp805_wdt *wdt = watchdog_get_drvdata(wdd);
-	u32 wdtcontrol = readl_relaxed(wdt->base + WDTCONTROL);
+	u32 wdtcontrol;
+
+	if (clk_enable(wdt->clk))
+		return false;
+	wdtcontrol = readl_relaxed(wdt->base + WDTCONTROL);
+	clk_disable(wdt->clk);
 
 	return (wdtcontrol & ENABLE_MASK) == ENABLE_MASK;
 }
@@ -126,15 +133,25 @@ static int wdt_setload(struct watchdog_device *wdd, unsigned int timeout)
 static unsigned int wdt_timeleft(struct watchdog_device *wdd)
 {
 	struct sp805_wdt *wdt = watchdog_get_drvdata(wdd);
+	bool gated = !watchdog_active(wdd);
 	u64 load;
 
+	if (gated && clk_enable(wdt->clk))
+		return 0;
 	spin_lock(&wdt->lock);
+	/* GK6323 returns the last unlocked sample while WDTLOCK is set. */
+	if (wdt->value_needs_unlock)
+		writel_relaxed(UNLOCK, wdt->base + WDTLOCK);
 	load = readl_relaxed(wdt->base + WDTVALUE);
+	if (wdt->value_needs_unlock)
+		writel_relaxed(LOCK, wdt->base + WDTLOCK);
 
-	/*If the interrupt is inactive then time left is WDTValue + WDTLoad. */
+	/* The first countdown is followed by a second full period. */
 	if (!(readl_relaxed(wdt->base + WDTRIS) & INT_MASK))
 		load += (u64)wdt->load_val + 1;
 	spin_unlock(&wdt->lock);
+	if (gated)
+		clk_disable(wdt->clk);
 
 	return div_u64(load, wdt->rate);
 }
@@ -247,6 +264,7 @@ sp805_wdt_probe(struct amba_device *adev, const struct amba_id *id)
 	struct sp805_wdt *wdt;
 	struct reset_control *rst;
 	u64 rate = 0;
+	bool gk6323;
 	int ret = 0;
 
 	wdt = devm_kzalloc(&adev->dev, sizeof(*wdt), GFP_KERNEL);
@@ -255,11 +273,15 @@ sp805_wdt_probe(struct amba_device *adev, const struct amba_id *id)
 		goto err;
 	}
 
-	/* WDTLOAD zero does not restart Hi3798CV200 or Hi3798MV310. */
+	gk6323 = of_device_is_compatible(adev->dev.of_node, "goke,gk6323v100c-sp805");
+	wdt->value_needs_unlock = gk6323;
+
+	/* WDTLOAD zero does not restart Hi3798CV200, Hi3798MV310 or GK6323. */
 	if (of_device_is_compatible(adev->dev.of_node,
 				    "hisilicon,hi3798cv200-sp805") ||
 	    of_device_is_compatible(adev->dev.of_node,
-				    "hisilicon,hi3798mv310-sp805"))
+				    "hisilicon,hi3798mv310-sp805") ||
+	    gk6323)
 		wdt->restart_load = HISI_SP805_RESTART_LOAD;
 	wdt->base = devm_ioremap_resource(&adev->dev, &adev->res);
 	if (IS_ERR(wdt->base))
@@ -323,6 +345,7 @@ sp805_wdt_probe(struct amba_device *adev, const struct amba_id *id)
 	}
 
 	watchdog_stop_on_reboot(&wdt->wdd);
+	watchdog_stop_ping_on_suspend(&wdt->wdd);
 	ret = watchdog_register_device(&wdt->wdd);
 	if (ret)
 		goto err;
@@ -348,7 +371,7 @@ static int __maybe_unused sp805_wdt_suspend(struct device *dev)
 {
 	struct sp805_wdt *wdt = dev_get_drvdata(dev);
 
-	if (watchdog_active(&wdt->wdd))
+	if (watchdog_active(&wdt->wdd) || watchdog_hw_running(&wdt->wdd))
 		return wdt_disable(&wdt->wdd);
 
 	return 0;
@@ -358,7 +381,7 @@ static int __maybe_unused sp805_wdt_resume(struct device *dev)
 {
 	struct sp805_wdt *wdt = dev_get_drvdata(dev);
 
-	if (watchdog_active(&wdt->wdd))
+	if (watchdog_active(&wdt->wdd) || watchdog_hw_running(&wdt->wdd))
 		return wdt_enable(&wdt->wdd);
 
 	return 0;

@@ -10,6 +10,7 @@
 
 #include "lima_device.h"
 #include "lima_gp.h"
+#include "lima_mmu.h"
 #include "lima_regs.h"
 #include "lima_gem.h"
 #include "lima_vm.h"
@@ -22,14 +23,32 @@ static irqreturn_t lima_gp_irq_handler(int irq, void *data)
 	struct lima_ip *ip = data;
 	struct lima_device *dev = ip->dev;
 	struct lima_sched_pipe *pipe = dev->pipe + lima_pipe_gp;
-	struct lima_sched_task *task = pipe->current_task;
-	u32 state = gp_read(LIMA_GP_INT_STAT);
-	u32 status = gp_read(LIMA_GP_STATUS);
+	struct lima_sched_task *task;
+	unsigned long flags;
+	u32 state, status;
 	bool done = false;
 
+	spin_lock_irqsave(&pipe->irq_lock, flags);
+	state = gp_read(LIMA_GP_INT_STAT);
+	status = gp_read(LIMA_GP_STATUS);
+
 	/* for shared irq case */
-	if (!state)
+	if (!state) {
+		spin_unlock_irqrestore(&pipe->irq_lock, flags);
 		return IRQ_NONE;
+	}
+
+	task = pipe->current_task;
+	if (READ_ONCE(pipe->error)) {
+		/*
+		 * A concurrent gpmmu fault or prior GP error already claimed
+		 * this task; keep GP masked so work_tdr performs hard reset.
+		 */
+		gp_write(LIMA_GP_INT_MASK, 0);
+		gp_write(LIMA_GP_INT_CLEAR, state);
+		spin_unlock_irqrestore(&pipe->irq_lock, flags);
+		return IRQ_HANDLED;
+	}
 
 	if (state & LIMA_GP_IRQ_MASK_ERROR) {
 		if ((state & LIMA_GP_IRQ_MASK_ERROR) ==
@@ -40,13 +59,13 @@ static irqreturn_t lima_gp_irq_handler(int irq, void *data)
 			dev_err(dev->dev, "%s error irq state=%x status=%x\n",
 				lima_ip_name(ip), state, status);
 			if (task)
-				task->recoverable = false;
+				WRITE_ONCE(task->recoverable, false);
 		}
 
 		/* mask all interrupts before hard reset */
 		gp_write(LIMA_GP_INT_MASK, 0);
 
-		pipe->error = true;
+		WRITE_ONCE(pipe->error, true);
 		done = true;
 	} else {
 		bool valid = state & (LIMA_GP_IRQ_VS_END_CMD_LST |
@@ -54,10 +73,17 @@ static irqreturn_t lima_gp_irq_handler(int irq, void *data)
 		bool active = status & (LIMA_GP_STATUS_VS_ACTIVE |
 					LIMA_GP_STATUS_PLBU_ACTIVE);
 		done = valid && !active;
-		pipe->error = false;
+		if (done && pipe->num_mmu > 0 &&
+		    lima_mmu_has_error(pipe->mmu[0])) {
+			if (task)
+				WRITE_ONCE(task->recoverable, false);
+			gp_write(LIMA_GP_INT_MASK, 0);
+			WRITE_ONCE(pipe->error, true);
+		}
 	}
 
 	gp_write(LIMA_GP_INT_CLEAR, state);
+	spin_unlock_irqrestore(&pipe->irq_lock, flags);
 
 	if (done)
 		lima_sched_pipe_task_done(pipe);
@@ -228,11 +254,6 @@ static void lima_gp_task_error(struct lima_sched_pipe *pipe)
 	lima_gp_hard_reset(ip);
 }
 
-static void lima_gp_task_mmu_error(struct lima_sched_pipe *pipe)
-{
-	lima_sched_pipe_task_done(pipe);
-}
-
 static void lima_gp_task_mask_irq(struct lima_sched_pipe *pipe)
 {
 	struct lima_ip *ip = pipe->processor[0];
@@ -240,13 +261,60 @@ static void lima_gp_task_mask_irq(struct lima_sched_pipe *pipe)
 	gp_write(LIMA_GP_INT_MASK, 0);
 }
 
+static void lima_gp_task_mmu_error(struct lima_sched_pipe *pipe)
+{
+	struct lima_sched_task *task;
+	unsigned long flags;
+
+	/*
+	 * GP MMU faults require a hard MMU reset via work_tdr, never PLBU
+	 * heap-OOM recovery. Serialize with lima_gp_irq_handler() and
+	 * lima_gp_task_recover() under pipe->irq_lock so a concurrent
+	 * PLBU recovery or VS/PLBU completion cannot clear pipe->error or
+	 * leave gpmmu permanently wedged.
+	 */
+	spin_lock_irqsave(&pipe->irq_lock, flags);
+	task = pipe->current_task;
+	if (!task) {
+		spin_unlock_irqrestore(&pipe->irq_lock, flags);
+		return;
+	}
+	WRITE_ONCE(pipe->error, true);
+	WRITE_ONCE(task->recoverable, false);
+	lima_gp_task_mask_irq(pipe);
+	spin_unlock_irqrestore(&pipe->irq_lock, flags);
+
+	lima_sched_pipe_task_done(pipe);
+}
+
+static void lima_gp_task_unmask_irq(struct lima_sched_pipe *pipe)
+{
+	struct lima_ip *ip = pipe->processor[0];
+
+	if (ip->data.async_reset) {
+		if (!lima_gp_soft_reset_async_wait(ip))
+			return;
+		ip->data.async_reset = false;
+	}
+	gp_write(LIMA_GP_INT_CLEAR, LIMA_GP_IRQ_MASK_ALL);
+	gp_write(LIMA_GP_INT_MASK, LIMA_GP_IRQ_MASK_USED);
+}
+
 static int lima_gp_task_recover(struct lima_sched_pipe *pipe)
 {
 	struct lima_ip *ip = pipe->processor[0];
 	struct lima_sched_task *task = pipe->current_task;
-	struct drm_lima_gp_frame *frame = task->frame;
-	u32 *f = frame->frame;
-	size_t fail_size =
+	struct drm_lima_gp_frame *frame;
+	unsigned long flags;
+	u32 *f;
+	size_t fail_size;
+
+	if (!task || !READ_ONCE(task->recoverable))
+		return -EIO;
+
+	frame = task->frame;
+	f = frame->frame;
+	fail_size =
 		f[LIMA_GP_PLBU_ALLOC_END_ADDR >> 2] -
 		f[LIMA_GP_PLBU_ALLOC_START_ADDR >> 2];
 
@@ -258,6 +326,18 @@ static int lima_gp_task_recover(struct lima_sched_pipe *pipe)
 			return ret;
 	}
 
+	/*
+	 * Serialize against lima_gp_task_mmu_error() and check hardware gpmmu
+	 * status before clearing pipe->error and unmasking GP IRQs.
+	 */
+	spin_lock_irqsave(&pipe->irq_lock, flags);
+	if (pipe->current_task != task || !READ_ONCE(task->recoverable) ||
+	    (pipe->num_mmu > 0 && lima_mmu_has_error(pipe->mmu[0]))) {
+		spin_unlock_irqrestore(&pipe->irq_lock, flags);
+		return -EIO;
+	}
+
+	WRITE_ONCE(pipe->error, false);
 	gp_write(LIMA_GP_INT_MASK, LIMA_GP_IRQ_MASK_USED);
 	/* Resume from where we stopped, i.e. new start is old end */
 	gp_write(LIMA_GP_PLBU_ALLOC_START_ADDR,
@@ -267,6 +347,7 @@ static int lima_gp_task_recover(struct lima_sched_pipe *pipe)
 	gp_write(LIMA_GP_PLBU_ALLOC_END_ADDR,
 		 f[LIMA_GP_PLBU_ALLOC_END_ADDR >> 2]);
 	gp_write(LIMA_GP_CMD, LIMA_GP_CMD_UPDATE_PLBU_ALLOC);
+	spin_unlock_irqrestore(&pipe->irq_lock, flags);
 	return 0;
 }
 
@@ -375,6 +456,7 @@ int lima_gp_pipe_init(struct lima_device *dev)
 	pipe->task_mmu_error = lima_gp_task_mmu_error;
 	pipe->task_recover = lima_gp_task_recover;
 	pipe->task_mask_irq = lima_gp_task_mask_irq;
+	pipe->task_unmask_irq = lima_gp_task_unmask_irq;
 
 	return 0;
 }

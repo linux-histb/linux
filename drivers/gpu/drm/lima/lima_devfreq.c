@@ -9,6 +9,8 @@
 #include <linux/devfreq.h>
 #include <linux/devfreq_cooling.h>
 #include <linux/device.h>
+#include <linux/hi3798cv200-thermal.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
 #include <linux/property.h>
@@ -138,6 +140,13 @@ int lima_devfreq_init(struct lima_device *ldev)
 	if (ret)
 		return ret;
 
+	if (of_device_is_compatible(dev->of_node, "goke,gk6323v100c-mali")) {
+		ret = gk6323_regulator_calibrate_gpu_opps(dev);
+		if (ret)
+			return dev_err_probe(dev, ret,
+					     "failed to calibrate GPU OPPs\n");
+	}
+
 	lima_devfreq_reset(ldevfreq);
 
 	cur_freq = clk_get_rate(ldev->clk_gpu);
@@ -171,7 +180,7 @@ int lima_devfreq_init(struct lima_device *ldev)
 
 	ldevfreq->devfreq = devfreq;
 
-	cooling = of_devfreq_cooling_register(dev->of_node, devfreq);
+	cooling = devfreq_cooling_em_register(devfreq, NULL);
 	if (IS_ERR(cooling))
 		dev_info(dev, "Failed to register cooling device\n");
 	else

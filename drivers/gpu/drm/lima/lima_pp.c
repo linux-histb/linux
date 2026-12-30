@@ -18,6 +18,8 @@
 #define pp_write(reg, data) writel(data, ip->iomem + reg)
 #define pp_read(reg) readl(ip->iomem + reg)
 
+static void lima_pp_task_mask_irq(struct lima_sched_pipe *pipe);
+
 static void lima_pp_handle_irq(struct lima_ip *ip, u32 state)
 {
 	struct lima_device *dev = ip->dev;
@@ -51,8 +53,11 @@ static irqreturn_t lima_pp_irq_handler(int irq, void *data)
 
 	lima_pp_handle_irq(ip, state);
 
-	if (atomic_dec_and_test(&pipe->task))
+	if (atomic_dec_if_positive(&pipe->task) == 0) {
+		if (pipe->error)
+			lima_pp_task_mask_irq(pipe);
 		lima_sched_pipe_task_done(pipe);
+	}
 
 	return IRQ_HANDLED;
 }
@@ -64,25 +69,28 @@ static irqreturn_t lima_pp_bcast_irq_handler(int irq, void *data)
 	struct lima_sched_pipe *pipe = dev->pipe + lima_pipe_pp;
 	u32 status[LIMA_SCHED_PIPE_MAX_PROCESSOR];
 	u32 state[LIMA_SCHED_PIPE_MAX_PROCESSOR];
-	bool active = false, error = false;
+	bool error = false;
 	irqreturn_t ret = IRQ_NONE;
 	int i;
 
 	if (!atomic_read(&pipe->task))
 		return IRQ_NONE;
 
-	/* A shared GP/MMU IRQ does not imply that an idle PP has finished. */
+	/*
+	 * Read INT_STATUS before STATUS on each active PP: if END_OF_FRAME is
+	 * already latched in INT_STATUS, RENDERING_ACTIVE in STATUS is guaranteed
+	 * clear, whereas a PP finishing after INT_STATUS=0 keeps the level-high
+	 * aggregate GIC line asserted for immediate service without losing EOF.
+	 */
 	for (i = 0; i < pipe->num_processor; i++) {
 		struct lima_ip *ip = pipe->processor[i];
 
 		if (pipe->done & BIT(i))
 			continue;
 
-		/* Read status first so a finishing PP cannot lose its interrupt. */
-		status[i] = pp_read(LIMA_PP_STATUS);
 		state[i] = pp_read(LIMA_PP_INT_STATUS);
-		active |= status[i] & LIMA_PP_STATUS_RENDERING_ACTIVE;
-		error |= state[i] & LIMA_PP_IRQ_MASK_ERROR;
+		status[i] = pp_read(LIMA_PP_STATUS);
+		error |= !!(state[i] & LIMA_PP_IRQ_MASK_ERROR);
 		if (state[i])
 			ret = IRQ_HANDLED;
 	}
@@ -90,13 +98,31 @@ static irqreturn_t lima_pp_bcast_irq_handler(int irq, void *data)
 	if (ret == IRQ_NONE)
 		return IRQ_NONE;
 
-	/*
-	 * A shared GP/MMU IRQ can arrive between PP completions. Clearing an
-	 * early EOF would prevent the remaining PP from raising the aggregate
-	 * interrupt, so leave completion latched until all participating PPs idle.
-	 */
-	if (active && !error)
+	if (error) {
+		/*
+		 * Mask and clear every PP and the aggregate broadcast IRQ
+		 * before signaling fault completion so a level-high PP error
+		 * IRQ on a later core cannot survive after pipe->task reaches
+		 * zero (e.g. when ppmmu0 already decremented pipe->task) and
+		 * storm the shared level-triggered GIC line.
+		 */
+		for (i = 0; i < pipe->num_processor; i++) {
+			struct lima_ip *ip = pipe->processor[i];
+
+			if (!(pipe->done & BIT(i)) && state[i])
+				lima_pp_handle_irq(ip, state[i]);
+			pp_write(LIMA_PP_INT_MASK, 0);
+			pipe->done |= BIT(i);
+		}
+
+		if (pipe->ldev->ip[lima_ip_bcast].present)
+			lima_bcast_mask_irq(&pipe->ldev->ip[lima_ip_bcast]);
+
+		if (atomic_xchg(&pipe->task, 0) > 0)
+			lima_sched_pipe_task_done(pipe);
+
 		return IRQ_HANDLED;
+	}
 
 	for (i = 0; i < pipe->num_processor; i++) {
 		struct lima_ip *ip = pipe->processor[i];
@@ -104,13 +130,15 @@ static irqreturn_t lima_pp_bcast_irq_handler(int irq, void *data)
 		if (pipe->done & BIT(i))
 			continue;
 
-		if (state[i])
-			lima_pp_handle_irq(ip, state[i]);
-		else if (status[i] & LIMA_PP_STATUS_RENDERING_ACTIVE)
+		if (!state[i] ||
+		    (status[i] & LIMA_PP_STATUS_RENDERING_ACTIVE))
 			continue;
 
+		lima_pp_handle_irq(ip, state[i]);
 		pipe->done |= BIT(i);
-		if (atomic_dec_and_test(&pipe->task)) {
+		if (atomic_dec_if_positive(&pipe->task) == 0) {
+			if (pipe->error)
+				lima_pp_task_mask_irq(pipe);
 			/* Completion can free the task and start the next job. */
 			lima_sched_pipe_task_done(pipe);
 			return IRQ_HANDLED;
@@ -157,19 +185,25 @@ static int lima_pp_soft_reset_async_wait(struct lima_ip *ip)
 {
 	int i, err = 0;
 
-	if (!ip->data.async_reset)
-		return 0;
-
 	if (ip->id == lima_ip_pp_bcast) {
 		struct lima_device *dev = ip->dev;
 		struct lima_sched_pipe *pipe = dev->pipe + lima_pipe_pp;
-		struct drm_lima_m450_pp_frame *frame = pipe->current_task->frame;
 
-		for (i = 0; i < frame->num_pp; i++)
-			err |= lima_pp_soft_reset_async_wait_one(pipe->processor[i]);
-	} else
-		err = lima_pp_soft_reset_async_wait_one(ip);
+		for (i = 0; i < pipe->num_processor; i++) {
+			struct lima_ip *pp = pipe->processor[i];
 
+			if (!pp->data.async_reset)
+				continue;
+			err |= lima_pp_soft_reset_async_wait_one(pp);
+			pp->data.async_reset = false;
+		}
+		return err;
+	}
+
+	if (!ip->data.async_reset)
+		return 0;
+
+	err = lima_pp_soft_reset_async_wait_one(ip);
 	ip->data.async_reset = false;
 	return err;
 }
@@ -433,12 +467,27 @@ static void lima_pp_task_run(struct lima_sched_pipe *pipe,
 
 static void lima_pp_task_fini(struct lima_sched_pipe *pipe)
 {
-	if (pipe->bcast_processor)
-		lima_pp_soft_reset_async(pipe->bcast_processor);
-	else {
+	if (pipe->bcast_processor) {
+		struct drm_lima_m450_pp_frame *frame = pipe->current_task->frame;
+		struct lima_ip *ip = pipe->bcast_processor;
 		int i;
 
-		for (i = 0; i < pipe->num_processor; i++)
+		/*
+		 * LIMA_BCAST_BROADCAST_MASK currently enables processor[0..num_pp-1]
+		 * from lima_pp_task_run(), so broadcasting SOFT_RESET resets exactly
+		 * those cores. Track async_reset per-PP so subsequent num_pp
+		 * transitions (1 <-> 2) wait/unmask the exact cores that were reset.
+		 */
+		pp_write(LIMA_PP_INT_MASK, 0);
+		pp_write(LIMA_PP_INT_RAWSTAT, LIMA_PP_IRQ_MASK_ALL);
+		pp_write(LIMA_PP_CTRL, LIMA_PP_CTRL_SOFT_RESET);
+		for (i = 0; i < frame->num_pp; i++)
+			pipe->processor[i]->data.async_reset = true;
+	} else {
+		struct drm_lima_m400_pp_frame *frame = pipe->current_task->frame;
+		int i;
+
+		for (i = 0; i < frame->num_pp; i++)
 			lima_pp_soft_reset_async(pipe->processor[i]);
 	}
 }
@@ -457,14 +506,19 @@ static void lima_pp_task_error(struct lima_sched_pipe *pipe)
 		lima_pp_hard_reset(ip);
 	}
 
-	if (pipe->bcast_processor)
-		lima_bcast_reset(pipe->bcast_processor);
+	if (pipe->bcast_processor && pipe->ldev->ip[lima_ip_bcast].present)
+		lima_bcast_reset(&pipe->ldev->ip[lima_ip_bcast]);
+
+	atomic_set(&pipe->task, 0);
+	pipe->done = ~0U;
 }
 
 static void lima_pp_task_mmu_error(struct lima_sched_pipe *pipe)
 {
-	if (atomic_dec_and_test(&pipe->task))
+	if (atomic_dec_if_positive(&pipe->task) == 0) {
+		lima_pp_task_mask_irq(pipe);
 		lima_sched_pipe_task_done(pipe);
+	}
 }
 
 static void lima_pp_task_mask_irq(struct lima_sched_pipe *pipe)
@@ -477,8 +531,30 @@ static void lima_pp_task_mask_irq(struct lima_sched_pipe *pipe)
 		pp_write(LIMA_PP_INT_MASK, 0);
 	}
 
-	if (pipe->bcast_processor)
-		lima_bcast_mask_irq(pipe->bcast_processor);
+	if (pipe->bcast_processor && pipe->ldev->ip[lima_ip_bcast].present)
+		lima_bcast_mask_irq(&pipe->ldev->ip[lima_ip_bcast]);
+}
+
+static void lima_pp_task_unmask_irq(struct lima_sched_pipe *pipe)
+{
+	int i;
+
+	for (i = 0; i < pipe->num_processor; i++) {
+		struct lima_ip *ip = pipe->processor[i];
+
+		if (ip->data.async_reset) {
+			if (lima_pp_soft_reset_async_wait_one(ip)) {
+				pp_write(LIMA_PP_INT_CLEAR, LIMA_PP_IRQ_MASK_ALL);
+				pp_write(LIMA_PP_INT_MASK, LIMA_PP_IRQ_MASK_USED);
+			}
+			ip->data.async_reset = false;
+		} else {
+			pp_write(LIMA_PP_INT_MASK, LIMA_PP_IRQ_MASK_USED);
+		}
+	}
+
+	if (pipe->bcast_processor && pipe->ldev->ip[lima_ip_bcast].present)
+		lima_bcast_reset(&pipe->ldev->ip[lima_ip_bcast]);
 }
 
 static struct kmem_cache *lima_pp_task_slab;
@@ -513,6 +589,7 @@ int lima_pp_pipe_init(struct lima_device *dev)
 	pipe->task_error = lima_pp_task_error;
 	pipe->task_mmu_error = lima_pp_task_mmu_error;
 	pipe->task_mask_irq = lima_pp_task_mask_irq;
+	pipe->task_unmask_irq = lima_pp_task_unmask_irq;
 
 	return 0;
 }

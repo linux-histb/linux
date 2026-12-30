@@ -6,6 +6,7 @@
 
 #include <drm/gpu_scheduler.h>
 #include <linux/list.h>
+#include <linux/mutex.h>
 #include <linux/xarray.h>
 
 struct lima_device;
@@ -49,6 +50,7 @@ struct lima_sched_pipe {
 	u64 fence_context;
 	u32 fence_seqno;
 	spinlock_t fence_lock;
+	spinlock_t irq_lock;
 
 	struct lima_device *ldev;
 
@@ -81,8 +83,13 @@ struct lima_sched_pipe {
 	void (*task_mmu_error)(struct lima_sched_pipe *pipe);
 	int (*task_recover)(struct lima_sched_pipe *pipe);
 	void (*task_mask_irq)(struct lima_sched_pipe *pipe);
+	void (*task_unmask_irq)(struct lima_sched_pipe *pipe);
 
 	struct work_struct recover_work;
+	wait_queue_head_t idle_wq;
+	struct mutex pm_lock;
+	bool suspending;
+	bool resume_needs_start;
 };
 
 int lima_sched_task_init(struct lima_sched_task *task,
@@ -101,6 +108,7 @@ struct dma_fence *lima_sched_context_queue_task(struct lima_sched_task *task);
 int lima_sched_pipe_init(struct lima_sched_pipe *pipe, const char *name);
 void lima_sched_pipe_fini(struct lima_sched_pipe *pipe);
 void lima_sched_pipe_task_done(struct lima_sched_pipe *pipe);
+void lima_sched_pipe_sync_irqs(struct lima_sched_pipe *pipe);
 
 static inline void lima_sched_pipe_mmu_error(struct lima_sched_pipe *pipe)
 {

@@ -3,6 +3,7 @@
 
 #include <linux/iopoll.h>
 #include <linux/device.h>
+#include <linux/of.h>
 
 #include "lima_device.h"
 #include "lima_pmu.h"
@@ -44,6 +45,16 @@ static u32 lima_pmu_get_ip_mask(struct lima_ip *ip)
 			if (dev->ip[lima_ip_pp0 + i].present)
 				ret |= LIMA_PMU_POWER_PP_MASK(i);
 		}
+	} else if (of_device_is_compatible(dev->dev->of_node,
+					   "goke,gk6323v100c-mali")) {
+		/*
+		 * GK6323V100C 2-PP Mali-450 groups GP0+L2_0 on domain bit 0
+		 * (0x01) and PP0+PP1+L2_1 on domain bit 1 (0x02); bit 2 (0x04)
+		 * is unimplemented (stock pmu_domain_config). Do not gate on
+		 * ip[lima_ip_pp*].present because lima_pmu_init runs at i = 0
+		 * before pp0/pp1 are probed.
+		 */
+		ret |= LIMA450_PMU_POWER_PP0_MASK;
 	} else {
 		if (dev->ip[lima_ip_pp0].present)
 			ret |= LIMA450_PMU_POWER_PP0_MASK;
@@ -78,6 +89,11 @@ static int lima_pmu_hw_init(struct lima_ip *ip)
 
 	/* status reg 1=off 0=on */
 	stat = pmu_read(LIMA_PMU_STATUS);
+	if (of_device_is_compatible(ip->dev->dev->of_node,
+				    "goke,gk6323v100c-mali")) {
+		ip->data.mask = lima_pmu_get_ip_mask(ip);
+		stat &= ip->data.mask;
+	}
 
 	/* power up all ip */
 	if (stat) {
@@ -93,8 +109,7 @@ static void lima_pmu_hw_fini(struct lima_ip *ip)
 {
 	u32 stat;
 
-	if (!ip->data.mask)
-		ip->data.mask = lima_pmu_get_ip_mask(ip);
+	ip->data.mask = lima_pmu_get_ip_mask(ip);
 
 	stat = ~pmu_read(LIMA_PMU_STATUS) & ip->data.mask;
 	if (stat) {

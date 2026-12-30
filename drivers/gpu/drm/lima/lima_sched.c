@@ -8,6 +8,7 @@
 #include <linux/vmalloc.h>
 #include <linux/pm_runtime.h>
 
+#include "lima_bcast.h"
 #include "lima_devfreq.h"
 #include "lima_drv.h"
 #include "lima_sched.h"
@@ -209,6 +210,14 @@ static struct dma_fence *lima_sched_run_job(struct drm_sched_job *job)
 	struct lima_fence *fence;
 	int i, err;
 
+	/*
+	 * Clear any stale hardware fence from a prior attempt before returning
+	 * NULL on cancel/allocation/PM failure so work_tdr never observes an
+	 * old unsignaled fence on this task.
+	 */
+	dma_fence_put(task->fence);
+	task->fence = NULL;
+
 	/* after GPU reset */
 	if (job->s_fence->finished.error < 0)
 		return NULL;
@@ -223,8 +232,6 @@ static struct dma_fence *lima_sched_run_job(struct drm_sched_job *job)
 		return NULL;
 	}
 
-	/* A reset can resubmit this task with a new hardware fence. */
-	dma_fence_put(task->fence);
 	task->fence = &fence->base;
 
 	/* for caller usage of the fence, otherwise irq handler
@@ -232,7 +239,7 @@ static struct dma_fence *lima_sched_run_job(struct drm_sched_job *job)
 	 */
 	dma_fence_get(task->fence);
 
-	pipe->current_task = task;
+	WRITE_ONCE(pipe->current_task, task);
 
 	/* this is needed for MMU to work correctly, otherwise GP/PP
 	 * will hang or page fault for unknown reason after running for
@@ -400,6 +407,47 @@ out:
 	mutex_unlock(&dev->error_task_list_lock);
 }
 
+void lima_sched_pipe_sync_irqs(struct lima_sched_pipe *pipe)
+{
+	int i;
+
+	for (i = 0; i < pipe->num_processor; i++)
+		synchronize_irq(pipe->processor[i]->irq);
+	if (pipe->bcast_processor)
+		synchronize_irq(pipe->bcast_processor->irq);
+	for (i = 0; i < pipe->num_mmu; i++)
+		synchronize_irq(pipe->mmu[i]->irq);
+}
+
+static void lima_sched_pipe_mask_irqs(struct lima_sched_pipe *pipe)
+{
+	unsigned long flags;
+	int i;
+
+	spin_lock_irqsave(&pipe->irq_lock, flags);
+	pipe->task_mask_irq(pipe);
+	for (i = 0; i < pipe->num_mmu; i++)
+		lima_mmu_mask_irq(pipe->mmu[i]);
+	spin_unlock_irqrestore(&pipe->irq_lock, flags);
+}
+
+static void lima_sched_pipe_unmask_mmu_irqs(struct lima_sched_pipe *pipe)
+{
+	int i;
+
+	for (i = 0; i < pipe->num_mmu; i++)
+		lima_mmu_unmask_irq(pipe->mmu[i]);
+}
+
+static bool lima_sched_task_is_done(struct lima_sched_pipe *pipe,
+				    struct lima_sched_task *task)
+{
+	return !task->fence ||
+	       dma_fence_is_signaled(&task->base.s_fence->finished) ||
+	       dma_fence_is_signaled(task->fence) ||
+	       READ_ONCE(pipe->current_task) != task;
+}
+
 static enum drm_gpu_sched_stat lima_sched_timedout_job(struct drm_sched_job *job)
 {
 	struct lima_sched_pipe *pipe = to_lima_pipe(job->sched);
@@ -409,37 +457,96 @@ static enum drm_gpu_sched_stat lima_sched_timedout_job(struct drm_sched_job *job
 	int i;
 
 	/*
-	 * If the GPU managed to complete this jobs fence, the timeout is
-	 * spurious. Bail out.
+	 * Fast path before touching scheduler workqueues or hardware:
+	 * check s_fence->finished (always non-NULL and race-free against
+	 * concurrent lima_sched_run_job()) rather than dereferencing
+	 * task->fence while run_job() may still be allocating/sleeping.
 	 */
-	if (dma_fence_is_signaled(task->fence)) {
+	if (dma_fence_is_signaled(&job->s_fence->finished)) {
 		DRM_WARN("%s spurious timeout\n", lima_ip_name(ip));
-		return DRM_GPU_SCHED_STAT_RESET;
+		return DRM_GPU_SCHED_STAT_NO_HANG;
+	}
+
+	mutex_lock(&pipe->pm_lock);
+
+	/*
+	 * Stop scheduler submission before checking task state, runtime PM, or
+	 * touching any hardware register so work_run_job finishes and a late
+	 * completion of this job cannot start a successor job behind our back.
+	 */
+	drm_sched_wqueue_stop(&pipe->base);
+
+	if (lima_sched_task_is_done(pipe, task)) {
+		if (!pipe->suspending)
+			drm_sched_wqueue_start(&pipe->base);
+		else
+			wake_up_all(&pipe->idle_wq);
+		mutex_unlock(&pipe->pm_lock);
+		DRM_WARN("%s completed before timeout recovery\n",
+			 lima_ip_name(ip));
+		return DRM_GPU_SCHED_STAT_NO_HANG;
+	}
+
+	/*
+	 * Hold a runtime PM reference only while the GPU is already active.
+	 * If the device already runtime-suspended, the timed-out job already
+	 * completed and called lima_pm_idle(), so avoid clock-gated MMIO.
+	 */
+	if (pm_runtime_get_if_in_use(ldev->dev) <= 0) {
+		lima_sched_pipe_sync_irqs(pipe);
+		if (!pipe->suspending)
+			drm_sched_wqueue_start(&pipe->base);
+		else
+			wake_up_all(&pipe->idle_wq);
+		mutex_unlock(&pipe->pm_lock);
+		DRM_WARN("%s completed while runtime-suspended\n",
+			 lima_ip_name(ip));
+		return DRM_GPU_SCHED_STAT_NO_HANG;
 	}
 
 	/*
 	 * Lima IRQ handler may take a long time to process an interrupt
 	 * if there is another IRQ handler hogging the processing.
-	 * In order to catch such cases and not report spurious Lima job
-	 * timeouts, synchronize the IRQ handler and re-check the fence
-	 * status.
+	 * Synchronize all pipe IRQs before masking anything so delayed
+	 * completions return cleanly without touching interrupt masks.
 	 */
-	for (i = 0; i < pipe->num_processor; i++)
-		synchronize_irq(pipe->processor[i]->irq);
-	if (pipe->bcast_processor)
-		synchronize_irq(pipe->bcast_processor->irq);
+	lima_sched_pipe_sync_irqs(pipe);
 
-	if (dma_fence_is_signaled(task->fence)) {
+	if (lima_sched_task_is_done(pipe, task)) {
+		pm_runtime_mark_last_busy(ldev->dev);
+		pm_runtime_put_autosuspend(ldev->dev);
+		if (!pipe->suspending)
+			drm_sched_wqueue_start(&pipe->base);
+		else
+			wake_up_all(&pipe->idle_wq);
+		mutex_unlock(&pipe->pm_lock);
 		DRM_WARN("%s unexpectedly high interrupt latency\n", lima_ip_name(ip));
-		return DRM_GPU_SCHED_STAT_RESET;
+		return DRM_GPU_SCHED_STAT_NO_HANG;
 	}
 
 	/*
-	 * The task might still finish while this timeout handler runs.
-	 * To prevent a race condition on its completion, mask all irqs
-	 * on the running core until the next hard reset completes.
+	 * Disable and flush recover_work BEFORE masking pipe IRQs so an
+	 * already-running GP heap-recovery worker cannot re-enable GP
+	 * interrupts after masking and no IRQ can re-queue it during teardown.
 	 */
-	pipe->task_mask_irq(pipe);
+	disable_work_sync(&pipe->recover_work);
+	lima_sched_pipe_mask_irqs(pipe);
+	lima_sched_pipe_sync_irqs(pipe);
+
+	if (lima_sched_task_is_done(pipe, task)) {
+		pipe->task_unmask_irq(pipe);
+		lima_sched_pipe_unmask_mmu_irqs(pipe);
+		enable_work(&pipe->recover_work);
+		pm_runtime_mark_last_busy(ldev->dev);
+		pm_runtime_put_autosuspend(ldev->dev);
+		if (!pipe->suspending)
+			drm_sched_wqueue_start(&pipe->base);
+		else
+			wake_up_all(&pipe->idle_wq);
+		mutex_unlock(&pipe->pm_lock);
+		DRM_WARN("%s completed while masking timeout IRQ\n", lima_ip_name(ip));
+		return DRM_GPU_SCHED_STAT_NO_HANG;
+	}
 
 	if (!pipe->error)
 		DRM_ERROR("%s job timeout\n", lima_ip_name(ip));
@@ -453,21 +560,41 @@ static enum drm_gpu_sched_stat lima_sched_timedout_job(struct drm_sched_job *job
 
 	pipe->task_error(pipe);
 
-	if (pipe->bcast_mmu)
-		lima_mmu_page_fault_resume(pipe->bcast_mmu);
-	else {
-		for (i = 0; i < pipe->num_mmu; i++)
-			lima_mmu_page_fault_resume(pipe->mmu[i]);
-	}
+	/*
+	 * Always inspect and reset each MMU individually: Mali-450
+	 * ppmmu_bcast performs a bitwise AND across selected PPMMUs on APB
+	 * reads, so a single-PP fault reads PAGE_FAULT_ACTIVE == 0 and
+	 * DTE_ADDR == 0 completes as soon as the faster MMU resets.
+	 * Clear current_task/current_vm before re-enabling MMU IRQs so no
+	 * spurious post-reset IRQ can target the completed/aborted job.
+	 */
+	for (i = 0; i < pipe->num_mmu; i++)
+		lima_mmu_page_fault_resume(pipe->mmu[i]);
 
 	lima_vm_put(pipe->current_vm);
 	pipe->current_vm = NULL;
-	pipe->current_task = NULL;
+	WRITE_ONCE(pipe->current_task, NULL);
+	lima_sched_pipe_unmask_mmu_irqs(pipe);
 
 	lima_pm_idle(ldev);
+	enable_work(&pipe->recover_work);
+
+	if (pipe->suspending) {
+		pipe->resume_needs_start = true;
+		mutex_unlock(&pipe->pm_lock);
+		pm_runtime_mark_last_busy(ldev->dev);
+		pm_runtime_put_autosuspend(ldev->dev);
+		wake_up_all(&pipe->idle_wq);
+		return DRM_GPU_SCHED_STAT_ENODEV;
+	}
 
 	drm_sched_resubmit_jobs(&pipe->base);
 	drm_sched_start(&pipe->base, 0);
+	mutex_unlock(&pipe->pm_lock);
+
+	pm_runtime_mark_last_busy(ldev->dev);
+	pm_runtime_put_autosuspend(ldev->dev);
+	wake_up_all(&pipe->idle_wq);
 
 	return DRM_GPU_SCHED_STAT_RESET;
 }
@@ -531,6 +658,9 @@ int lima_sched_pipe_init(struct lima_sched_pipe *pipe, const char *name)
 
 	pipe->fence_context = dma_fence_context_alloc(1);
 	spin_lock_init(&pipe->fence_lock);
+	spin_lock_init(&pipe->irq_lock);
+	init_waitqueue_head(&pipe->idle_wq);
+	mutex_init(&pipe->pm_lock);
 
 	INIT_WORK(&pipe->recover_work, lima_sched_recover_work);
 
@@ -540,6 +670,7 @@ int lima_sched_pipe_init(struct lima_sched_pipe *pipe, const char *name)
 void lima_sched_pipe_fini(struct lima_sched_pipe *pipe)
 {
 	drm_sched_fini(&pipe->base);
+	lima_vm_put(pipe->current_vm);
 }
 
 void lima_sched_pipe_task_done(struct lima_sched_pipe *pipe)
@@ -547,16 +678,17 @@ void lima_sched_pipe_task_done(struct lima_sched_pipe *pipe)
 	struct lima_sched_task *task = pipe->current_task;
 	struct lima_device *ldev = pipe->ldev;
 
-	if (pipe->error) {
-		if (task && task->recoverable)
+	if (READ_ONCE(pipe->error)) {
+		if (task && READ_ONCE(task->recoverable))
 			schedule_work(&pipe->recover_work);
 		else
 			drm_sched_fault(&pipe->base);
 	} else {
 		pipe->task_fini(pipe);
-		pipe->current_task = NULL;
+		WRITE_ONCE(pipe->current_task, NULL);
 		dma_fence_signal(task->fence);
 
 		lima_pm_idle(ldev);
+		wake_up_all(&pipe->idle_wq);
 	}
 }

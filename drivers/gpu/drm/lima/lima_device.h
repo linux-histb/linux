@@ -62,6 +62,8 @@ struct lima_ip {
 	union {
 		/* gp/pp */
 		bool async_reset;
+		/* mmu */
+		bool faulted;
 		/* l2 cache */
 		spinlock_t lock;
 		/* pmu/bcast */

@@ -480,8 +480,100 @@ static const struct of_device_id dt_match[] = {
 };
 MODULE_DEVICE_TABLE(of, dt_match);
 
+static void lima_system_restart_scheds(struct lima_device *ldev)
+{
+	int i;
+
+	for (i = 0; i < lima_pipe_num; i++) {
+		struct lima_sched_pipe *pipe = &ldev->pipe[i];
+
+		/*
+		 * Wait for any in-flight timeout handler (including drm_sched's
+		 * post-callback free_guilty / NO_HANG reinsert) to finish
+		 * while suspending is still true, then serialize restart
+		 * against any newly queued work_tdr under pm_lock.
+		 */
+		cancel_delayed_work_sync(&pipe->base.work_tdr);
+
+		mutex_lock(&pipe->pm_lock);
+		pipe->suspending = false;
+		if (pipe->resume_needs_start) {
+			pipe->resume_needs_start = false;
+			drm_sched_start(&pipe->base, -ECANCELED);
+		} else {
+			drm_sched_wqueue_start(&pipe->base);
+			drm_sched_resume_timeout(&pipe->base,
+						 pipe->base.timeout);
+		}
+		mutex_unlock(&pipe->pm_lock);
+	}
+}
+
+static int __maybe_unused lima_system_suspend(struct device *dev)
+{
+	struct lima_device *ldev = dev_get_drvdata(dev);
+	int i, ret;
+
+	for (i = 0; i < lima_pipe_num; i++) {
+		struct lima_sched_pipe *pipe = &ldev->pipe[i];
+
+		mutex_lock(&pipe->pm_lock);
+		pipe->suspending = true;
+		drm_sched_wqueue_stop(&pipe->base);
+		mutex_unlock(&pipe->pm_lock);
+	}
+
+	for (i = 0; i < lima_pipe_num; i++) {
+		struct lima_sched_pipe *pipe = &ldev->pipe[i];
+
+		flush_work(&pipe->recover_work);
+		wait_event_timeout(pipe->idle_wq,
+				   !READ_ONCE(pipe->current_task) &&
+				   !atomic_read(&pipe->base.credit_count),
+				   msecs_to_jiffies(2000));
+		lima_sched_pipe_sync_irqs(pipe);
+		flush_work(&pipe->recover_work);
+		if (READ_ONCE(pipe->current_task) ||
+		    atomic_read(&pipe->base.credit_count)) {
+			ret = -EBUSY;
+			goto err_restart;
+		}
+		cancel_work_sync(&pipe->recover_work);
+		cancel_delayed_work_sync(&pipe->base.work_tdr);
+		if (READ_ONCE(pipe->current_task) ||
+		    atomic_read(&pipe->base.credit_count)) {
+			ret = -EBUSY;
+			goto err_restart;
+		}
+	}
+
+	ret = pm_runtime_force_suspend(dev);
+	if (ret)
+		goto err_restart;
+
+	return 0;
+
+err_restart:
+	lima_system_restart_scheds(ldev);
+	return ret;
+}
+
+static int __maybe_unused lima_system_resume(struct device *dev)
+{
+	struct lima_device *ldev = dev_get_drvdata(dev);
+	int ret;
+
+	ret = pm_runtime_force_resume(dev);
+	if (ret)
+		return ret;
+
+	lima_system_restart_scheds(ldev);
+
+	return 0;
+}
+
 static const struct dev_pm_ops lima_pm_ops = {
-	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+	SET_SYSTEM_SLEEP_PM_OPS(lima_system_suspend, lima_system_resume)
 	SET_RUNTIME_PM_OPS(lima_device_suspend, lima_device_resume, NULL)
 };
 

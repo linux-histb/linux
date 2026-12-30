@@ -4,6 +4,7 @@
 #ifndef __LIMA_BCAST_H__
 #define __LIMA_BCAST_H__
 
+struct lima_device;
 struct lima_ip;
 
 int lima_bcast_resume(struct lima_ip *ip);

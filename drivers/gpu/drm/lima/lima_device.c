@@ -95,6 +95,7 @@ static int lima_clk_enable(struct lima_device *dev)
 		goto error_out0;
 
 	if (dev->reset) {
+		udelay(2);
 		err = reset_control_deassert(dev->reset);
 		if (err) {
 			dev_err(dev->dev,

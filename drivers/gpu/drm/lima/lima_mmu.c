@@ -49,6 +49,9 @@ static irqreturn_t lima_mmu_irq_handler(int irq, void *data)
 	if (status & LIMA_MMU_INT_READ_BUS_ERROR)
 		dev_err(dev->dev, "%s irq bus error\n", lima_ip_name(ip));
 
+	/* record fault before masking/clearing so lima_mmu_has_error() never relies on INT_MASK */
+	WRITE_ONCE(ip->data.faulted, true);
+
 	/* mask all interrupts before resume */
 	mmu_write(LIMA_MMU_INT_MASK, 0);
 	mmu_write(LIMA_MMU_INT_CLEAR, status);
@@ -71,6 +74,9 @@ static int lima_mmu_hw_init(struct lima_ip *ip)
 	if (err)
 		return err;
 
+	WRITE_ONCE(ip->data.faulted, false);
+	mmu_write(LIMA_MMU_INT_CLEAR,
+		  LIMA_MMU_INT_PAGE_FAULT | LIMA_MMU_INT_READ_BUS_ERROR);
 	mmu_write(LIMA_MMU_INT_MASK,
 		  LIMA_MMU_INT_PAGE_FAULT | LIMA_MMU_INT_READ_BUS_ERROR);
 	mmu_write(LIMA_MMU_DTE_ADDR, dev->empty_vm->pd.dma);
@@ -147,6 +153,8 @@ void lima_mmu_switch_vm(struct lima_ip *ip, struct lima_vm *vm)
 
 	lima_mmu_send_command(LIMA_MMU_COMMAND_DISABLE_STALL,
 			      LIMA_MMU_STATUS, v,
+			      ip->id == lima_ip_ppmmu_bcast ?
+			      (v & LIMA_MMU_STATUS_STALL_NOT_ACTIVE) :
 			      !(v & LIMA_MMU_STATUS_STALL_ACTIVE));
 }
 
@@ -154,19 +162,58 @@ void lima_mmu_page_fault_resume(struct lima_ip *ip)
 {
 	struct lima_device *dev = ip->dev;
 	u32 status = mmu_read(LIMA_MMU_STATUS);
+	u32 rawstat = mmu_read(LIMA_MMU_INT_RAWSTAT);
 	u32 v;
 
-	if (status & LIMA_MMU_STATUS_PAGE_FAULT_ACTIVE) {
+	if ((status & LIMA_MMU_STATUS_PAGE_FAULT_ACTIVE) ||
+	    (rawstat & (LIMA_MMU_INT_PAGE_FAULT | LIMA_MMU_INT_READ_BUS_ERROR)) ||
+	    READ_ONCE(ip->data.faulted)) {
 		dev_info(dev->dev, "%s resume\n", lima_ip_name(ip));
 
 		mmu_write(LIMA_MMU_INT_MASK, 0);
+		mmu_write(LIMA_MMU_INT_CLEAR,
+			  LIMA_MMU_INT_PAGE_FAULT | LIMA_MMU_INT_READ_BUS_ERROR);
 		mmu_write(LIMA_MMU_DTE_ADDR, 0xCAFEBABE);
 		lima_mmu_send_command(LIMA_MMU_COMMAND_HARD_RESET,
 				      LIMA_MMU_DTE_ADDR, v, v == 0);
-		mmu_write(LIMA_MMU_INT_MASK, LIMA_MMU_INT_PAGE_FAULT | LIMA_MMU_INT_READ_BUS_ERROR);
+		WRITE_ONCE(ip->data.faulted, false);
+		mmu_write(LIMA_MMU_INT_CLEAR,
+			  LIMA_MMU_INT_PAGE_FAULT | LIMA_MMU_INT_READ_BUS_ERROR);
 		mmu_write(LIMA_MMU_DTE_ADDR, dev->empty_vm->pd.dma);
 		lima_mmu_send_command(LIMA_MMU_COMMAND_ENABLE_PAGING,
 				      LIMA_MMU_STATUS, v,
 				      v & LIMA_MMU_STATUS_PAGING_ENABLED);
 	}
+}
+
+bool lima_mmu_has_error(struct lima_ip *ip)
+{
+	if (!ip || ip->id == lima_ip_ppmmu_bcast)
+		return false;
+
+	if (READ_ONCE(ip->data.faulted))
+		return true;
+
+	if (mmu_read(LIMA_MMU_STATUS) & LIMA_MMU_STATUS_PAGE_FAULT_ACTIVE)
+		return true;
+
+	return !!(mmu_read(LIMA_MMU_INT_RAWSTAT) &
+		  (LIMA_MMU_INT_PAGE_FAULT | LIMA_MMU_INT_READ_BUS_ERROR));
+}
+
+void lima_mmu_mask_irq(struct lima_ip *ip)
+{
+	if (ip->id == lima_ip_ppmmu_bcast)
+		return;
+
+	mmu_write(LIMA_MMU_INT_MASK, 0);
+}
+
+void lima_mmu_unmask_irq(struct lima_ip *ip)
+{
+	if (ip->id == lima_ip_ppmmu_bcast)
+		return;
+
+	mmu_write(LIMA_MMU_INT_MASK,
+		  LIMA_MMU_INT_PAGE_FAULT | LIMA_MMU_INT_READ_BUS_ERROR);
 }

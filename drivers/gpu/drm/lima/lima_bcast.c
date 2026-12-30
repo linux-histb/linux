@@ -45,7 +45,11 @@ void lima_bcast_suspend(struct lima_ip *ip)
 
 int lima_bcast_mask_irq(struct lima_ip *ip)
 {
-	bcast_write(LIMA_BCAST_BROADCAST_MASK, 0);
+	/*
+	 * Only mask aggregate PP interrupts here; keep BROADCAST_MASK intact
+	 * so an in-flight lima_pp_soft_reset_async(pipe->bcast_processor)
+	 * triggered by a late completion still reaches every active PP core.
+	 */
 	bcast_write(LIMA_BCAST_INTERRUPT_MASK, 0);
 	return 0;
 }

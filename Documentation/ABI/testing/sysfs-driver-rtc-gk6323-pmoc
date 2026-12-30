@@ -1,0 +1,97 @@
+What:		/sys/bus/platform/devices/f8407000.rtc/wakeup_reason
+Date:		December 2026
+KernelVersion:	6.18
+Contact:	hiper25 <whydonit@gmail.com>
+Description:
+		(RO) Human-readable name of the hardware source that woke the
+		SoC from the last 8051 PMOC S3/S5 standby session ("none",
+		"ir", "timer", "cec", "eth_wol", "usb", "gpio5", or "keyled").
+
+What:		/sys/bus/platform/devices/f8407000.rtc/wakeup_key
+Date:		December 2026
+KernelVersion:	6.18
+Contact:	hiper25 <whydonit@gmail.com>
+Description:
+		(RO) Hexadecimal wake key or source mask latched by PMOC.
+		The minimum width is eight digits. Long raw IR words include
+		their upper bits. A matching toggle reports the configured key.
+
+What:		/sys/bus/platform/devices/f8407000.rtc/ir_wake
+Date:		December 2026
+KernelVersion:	6.18
+Contact:	hiper25 <whydonit@gmail.com>
+Description:
+		(RW) Present with GK6323 PMOC IR mailbox version 1. A single
+		write selects one wake protocol and one complete wire word for
+		subsequent deep suspend or power-off. Use "default" to restore
+		the board's decoded key table. A cold boot restores the default.
+		Linux runtime reception remains under rc-core.
+
+		Write the protocol name, a space and an unsigned integer with
+		an optional 0x prefix. For nec, tc9012, nec-2-header and sony-12
+		use the 32-bit hardware IR_DATAL value. For raw-12, raw-nec,
+		raw-48 and raw-40 use the 12, 32, 48 or 40 bits in least
+		significant bit first transmission order. For example, the
+		raw NEC word for bytes 22 dd dc 23 is "raw-nec 0x23dcdd22".
+
+		rc-5 takes the complete 14-bit Manchester word including both
+		start fields. rc-6-6a takes a 37-bit word with prefix 0x1c
+		and a 32-bit body. Both toggle values are accepted for RC5
+		bit 11 and RC6 bit 15. The configured word is returned on
+		readback. Supply wire words, including the protocol header.
+
+What:		/sys/bus/platform/devices/f8407000.rtc/standby_seconds
+Date:		December 2026
+KernelVersion:	6.18
+Contact:	hiper25 <whydonit@gmail.com>
+Description:
+		(RO) Elapsed seconds spent in the most recent 8051 PMOC standby
+		session as counted by the always-on 8051 Timer0.
+
+What:		/sys/bus/platform/devices/f8407000.rtc/cec_wake
+Date:		December 2026
+KernelVersion:	6.18
+Contact:	hiper25 <whydonit@gmail.com>
+Description:
+		(RW) Boolean ("0" or "1") controlling whether HDMI CEC wake is
+		advertised to the 8051 PMOC firmware in the standby mailbox
+		(0xf840704c BIT(0)). Reads report the effective advertised
+		state: even when DT sets goke,cec-wake-default, reads return "0"
+		if userspace explicitly cleared, unregistered, or failed to
+		claim a non-unregistered CEC logical address (mask 0). Writing
+		"1" enables CEC wake and, when suppressed with a zero logical
+		address mask, clears the suppression so 8051 standby falls back
+		to Playback Device 1 (LA 4 / 0x0010); writing "0" disables CEC
+		wake without discarding any negotiated logical address mask.
+
+What:		/sys/bus/platform/devices/f8407000.rtc/keyled_wake
+Date:		December 2026
+KernelVersion:	6.18
+Contact:	hiper25 <whydonit@gmail.com>
+Description:
+		(RW) Boolean ("0" or "1") controlling whether CT1642 KeyLED
+		standby wake is enabled in the 8051 PMOC mailbox.
+
+What:		/sys/bus/platform/devices/f8407000.rtc/gpio_wake_mask
+Date:		December 2026
+KernelVersion:	6.18
+Contact:	hiper25 <whydonit@gmail.com>
+Description:
+		(RW) 8-bit bitmask ("0x%02x") selecting which GPIO5 lines can
+		wake the SoC during 8051 PMOC standby.
+
+What:		/sys/bus/platform/devices/f8407000.rtc/gpio_wake_polarity
+Date:		December 2026
+KernelVersion:	6.18
+Contact:	hiper25 <whydonit@gmail.com>
+Description:
+		(RW) 8-bit bitmask ("0x%02x") configuring the active high/low
+		or rising/falling polarity for each GPIO5 standby wake line.
+
+What:		/sys/bus/platform/devices/f8407000.rtc/gpio_wake_level
+Date:		December 2026
+KernelVersion:	6.18
+Contact:	hiper25 <whydonit@gmail.com>
+Description:
+		(RW) 8-bit bitmask ("0x%02x") selecting level-triggered vs
+		edge-triggered detection for each GPIO5 standby wake line.

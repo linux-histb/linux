@@ -377,7 +377,7 @@ config HW_RANDOM_HISI
 
 config HW_RANDOM_HISTB
 	tristate "Hisilicon STB Random Number Generator support"
-	depends on ARCH_HISI || COMPILE_TEST
+	depends on ARCH_GOKE || ARCH_HISI || COMPILE_TEST
 	default ARCH_HISI
 	help
 	  This driver provides kernel-side support for the Random Number

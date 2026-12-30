@@ -97,9 +97,11 @@ config HISTB_SOCINFO
 	depends on (ARCH_HISI || ARCH_GOKE) && OF
 	default y
 	select SOC_BUS
+	select MFD_SYSCON if ARCH_GOKE
 	help
 	  Expose standardized SoC family, soc_id, and machine model attributes
 	  under /sys/devices/soc0 for Hi3798CV200, Hi3798MV310, and
-	  GK6323V100C boards.
+	  GK6323V100C boards. On GK6323V100C the revision attribute reports
+	  the raw 37-bit hardware chip ID when both syscons are available.
 
 endmenu

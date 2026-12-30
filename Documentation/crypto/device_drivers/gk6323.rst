@@ -1,0 +1,36 @@
+.. SPDX-License-Identifier: GPL-2.0-only
+
+GK6323 Multicipher
+==================
+
+The SYMC and HASH engines share an interrupt, clock and reset. Enable this
+driver only where Linux owns that reset. One ordered crypto engine serves
+the skcipher and ahash queues. Applications can use AF_ALG. See
+:doc:`../userspace-if` for the socket interface. Select the driver name
+from /proc/crypto when measuring a specific implementation.
+
+SYMC handles AES, SM4 and Triple DES. Legacy single DES in ECB, CBC, CFB
+and OFB is available only with CONFIG_CRYPTO_USER_API_ENABLE_OBSOLETE.
+HASH handles SHA-1, SHA-224, SHA-256, SHA-384, SHA-512 and SM3.
+
+Memory copies
+-------------
+
+With DMAengine enabled, the DMA_MEMCPY channel uses SYMC mode 5. A kernel
+client requests a memcpy channel, maps the source and destination for the
+channel device, prepares the transfer with dmaengine_prep_dma_memcpy(),
+submits it and issues pending work. Byte offsets and lengths are supported
+inside the low 2 GiB aperture. The client keeps the mappings until completion
+or synchronous termination. A transfer uses the client's DMA addresses
+directly. No cipher key or private userspace interface is involved.
+
+The copy worker takes exclusive ownership of the engine for at most 1 MiB
+per submission. This lets a cipher or digest proceed between chunks.
+Terminate suppresses the unfinished callback. Synchronize waits for the
+in-flight chunk and callbacks. Suspend stops the worker before draining
+the crypto engine. Resume restarts issued work after hardware recovery.
+
+To exercise the channel with the standard test module, use the channel
+whose device link in /sys/class/dma resolves to the Multicipher device.
+Place the test parameters before the channel parameter, which creates
+the threads. See :doc:`../../driver-api/dmaengine/dmatest`.

@@ -27,19 +27,22 @@
 #include <linux/sysfs.h>
 #include <linux/workqueue.h>
 #include "histb-hdmi-audio.h"
+#include "histb-hdmi-hdr.h"
 #include "histb-hdmi-hdcp.h"
 #if IS_ENABLED(CONFIG_CEC_CORE)
 #include <media/cec.h>
 #endif
 
 #include <drm/drm_atomic.h>
+#include <drm/drm_atomic_helper.h>
 #include <drm/drm_atomic_state_helper.h>
 #include <drm/drm_bridge.h>
 #include <drm/drm_connector.h>
+#include <drm/drm_drv.h>
 #include <drm/drm_edid.h>
-#include <drm/drm_managed.h>
 #include <drm/drm_modes.h>
 #include <drm/drm_print.h>
+#include <drm/drm_probe_helper.h>
 #include <drm/drm_property.h>
 #include <drm/drm_device.h>
 #include <drm/drm_modeset_lock.h>
@@ -252,7 +255,6 @@
 #define HISTB_HDMI_PERI_AUDIO_I2S	BIT(1)
 
 #define HISTB_HDMI_INFOFRAME_BYTES	31
-#define HISTB_HDMI14_MAX_TMDS_RATE	340000000ULL
 #define HISTB_HDMI_MAX_TMDS_RATE	594000000ULL
 
 #define HISTB_HDMI_DDC_EDID_ADDR	0xa0
@@ -366,6 +368,15 @@ static const struct histb_hdmi_phy_config histb_hdmi_phy_configs[] = {
 	},
 };
 
+enum histb_hdmi_link_state {
+	HISTB_HDMI_LINK_OFF,
+	HISTB_HDMI_LINK_PREPARED,
+	HISTB_HDMI_LINK_CHECKING,
+	HISTB_HDMI_LINK_RETRAIN,
+	HISTB_HDMI_LINK_FAILED,
+	HISTB_HDMI_LINK_READY,
+};
+
 struct histb_hdmi {
 	struct device *dev;
 	void __iomem *base;
@@ -373,16 +384,17 @@ struct histb_hdmi {
 	struct reset_control_bulk_data resets[ARRAY_SIZE(histb_hdmi_reset_names)];
 	struct regmap *perictrl;
 	u32 perictrl_offset;
-	struct mutex ddc_lock; /* Serializes access to the internal DDC master. */
-	struct mutex audio_lock; /* Serializes ACR/I2S updates with bridge state. */
+	struct mutex audio_lock; /* Serializes audio, link and power state. */
+	struct mutex ddc_lock; /* Nests inside audio_lock during TX reset. */
+	struct mutex cec_lock; /* TX reset nests this inside ddc_lock. */
 	struct mutex packet_lock; /* Shared indexed AVI/audio/DRM packet port. */
 	struct histb_hdmi_audio audio;
 	struct i2c_adapter ddc;
 	struct drm_bridge bridge;
 	struct drm_connector *active_connector;
-	struct drm_connector *hdcp_connector;
-	struct drm_device *connector_dev;
+	struct drm_connector *connector;
 	struct delayed_work hpd_work;
+	struct delayed_work link_work;
 	struct delayed_work hdcp_work;
 	struct histb_hdcp_io hdcp_io;
 	struct histb_hdcp14 *hdcp14;
@@ -400,9 +412,14 @@ struct histb_hdmi {
 	bool hpd_polling;
 	bool aux_enabled;
 	bool pixel_enabled;
-	bool mode_ready;
+	enum histb_hdmi_link_state link_state;
+	bool mode_is_hdmi;
+	bool mode_has_hdmi_infoframe;
+	bool enable_retried;
 	bool high_tmds;
 	bool scdc_enabled;
+	bool sink_bt2020_rgb;
+	bool sink_bt2020_ycc;
 #if IS_ENABLED(CONFIG_CEC_CORE)
 	struct cec_adapter *cec_adap;
 	struct delayed_work cec_work;
@@ -452,7 +469,7 @@ static u16 histb_hdmi_readw(struct histb_hdmi *hdmi, u32 reg)
 }
 #if IS_ENABLED(CONFIG_CEC_CORE)
 
-/* All CEC MMIO is serialized with HDMI resets by audio_lock. Completion
+/* All CEC MMIO is serialized with HDMI resets by cec_lock. Completion
  * and receive callbacks run outside it: the CEC core takes adap->lock.
  */
 static void histb_hdmi_cec_hw_config(struct histb_hdmi *hdmi)
@@ -505,7 +522,7 @@ static void histb_hdmi_cec_work(struct work_struct *work)
 	unsigned int count = 0, i, operands;
 	u8 status0, status1, tx_status = 0, rx_count;
 
-	mutex_lock(&hdmi->audio_lock);
+	mutex_lock(&hdmi->cec_lock);
 	if (!hdmi->cec_enabled || hdmi->cec_suspended || !hdmi->aux_enabled)
 		goto unlock;
 	status0 = histb_hdmi_readb(hdmi, HISTB_HDMI_CEC_STATUS0);
@@ -557,7 +574,7 @@ static void histb_hdmi_cec_work(struct work_struct *work)
 	}
 	mod_delayed_work(system_wq, &hdmi->cec_work, msecs_to_jiffies(10));
 unlock:
-	mutex_unlock(&hdmi->audio_lock);
+	mutex_unlock(&hdmi->cec_lock);
 	if (tx_status)
 		cec_transmit_attempt_done(hdmi->cec_adap, tx_status);
 	for (i = 0; i < count; i++)
@@ -567,9 +584,10 @@ unlock:
 static int histb_hdmi_cec_adap_enable(struct cec_adapter *adap, bool enable)
 {
 	struct histb_hdmi *hdmi = cec_get_drvdata(adap);
-	guard(mutex)(&hdmi->audio_lock);
 
-	if (enable && (!hdmi->aux_enabled || hdmi->cec_suspended || hdmi->removing))
+	guard(mutex)(&hdmi->cec_lock);
+
+	if (enable && (!hdmi->aux_enabled || hdmi->cec_suspended || READ_ONCE(hdmi->removing)))
 		return -EHOSTDOWN;
 	hdmi->cec_enabled = enable;
 	hdmi->cec_tx_pending = false;
@@ -585,7 +603,8 @@ static int histb_hdmi_cec_adap_enable(struct cec_adapter *adap, bool enable)
 static int histb_hdmi_cec_adap_log_addr(struct cec_adapter *adap, u8 logical_addr)
 {
 	struct histb_hdmi *hdmi = cec_get_drvdata(adap);
-	guard(mutex)(&hdmi->audio_lock);
+
+	guard(mutex)(&hdmi->cec_lock);
 
 	hdmi->cec_log_addr_mask = logical_addr == CEC_LOG_ADDR_INVALID ? 0 :
 		BIT(logical_addr);
@@ -608,7 +627,7 @@ static int histb_hdmi_cec_adap_transmit(struct cec_adapter *adap, u8 attempts,
 	if (!msg->len || msg->len > CEC_MAX_MSG_SIZE)
 		return -EINVAL;
 	usleep_range(free_us, free_us + 1000);
-	guard(mutex)(&hdmi->audio_lock);
+	guard(mutex)(&hdmi->cec_lock);
 	if (!hdmi->cec_enabled || hdmi->cec_suspended || !hdmi->aux_enabled)
 		return -EHOSTDOWN;
 	if (hdmi->cec_tx_pending)
@@ -640,13 +659,13 @@ static void histb_hdmi_cec_pause(struct histb_hdmi *hdmi)
 {
 	bool pending;
 
-	mutex_lock(&hdmi->audio_lock);
+	mutex_lock(&hdmi->cec_lock);
 	hdmi->cec_suspended = true;
 	pending = hdmi->cec_tx_pending || hdmi->cec_tx_failed;
 	hdmi->cec_tx_pending = false;
 	hdmi->cec_tx_failed = false;
 	histb_hdmi_cec_hw_config(hdmi);
-	mutex_unlock(&hdmi->audio_lock);
+	mutex_unlock(&hdmi->cec_lock);
 	cancel_delayed_work_sync(&hdmi->cec_work);
 	if (pending && !IS_ERR_OR_NULL(hdmi->cec_adap))
 		cec_transmit_attempt_done(hdmi->cec_adap, CEC_TX_STATUS_ERROR);
@@ -744,26 +763,11 @@ static void histb_hdmi_video_path_hw_init(struct histb_hdmi *hdmi)
 	histb_hdmi_reset_video_path(hdmi);
 }
 
-static u8 histb_hdmi_depth_pack_mode(unsigned int bpc)
+static void histb_hdmi_configure_output_depth(struct histb_hdmi *hdmi, u8 pack_mode)
 {
-	switch (bpc) {
-	case 10:
-		return 1;
-	case 12:
-		return 2;
-	case 8:
-	default:
-		return 0;
-	}
-}
-
-static void histb_hdmi_configure_output_depth(struct histb_hdmi *hdmi,
-					      unsigned int bpc)
-{
-	u8 pack_mode = histb_hdmi_depth_pack_mode(bpc);
 	u8 p2t = pack_mode;
 
-	if (bpc > 8)
+	if (pack_mode)
 		p2t |= HISTB_HDMI_DEEP_COLOR_PACKET;
 
 	histb_hdmi_updateb(hdmi, HISTB_HDMI_P2T_CTRL,
@@ -867,7 +871,7 @@ static void histb_hdmi_tmds_enable(struct histb_hdmi *hdmi, bool enable)
 			   HISTB_HDMI_PHY_OUTPUT_ENABLE);
 }
 
-static void histb_hdmi_validate_link(struct histb_hdmi *hdmi)
+static int histb_hdmi_validate_link(struct histb_hdmi *hdmi)
 {
 	u8 sys_stat = 0;
 	u8 tmds_ctrl = 0;
@@ -892,24 +896,19 @@ static void histb_hdmi_validate_link(struct histb_hdmi *hdmi)
 		usleep_range(1000, 2000);
 	}
 
-	if (!(sys_stat & HISTB_HDMI_SYS_STAT_P_STABLE))
+	if (!(sys_stat & HISTB_HDMI_SYS_STAT_P_STABLE) ||
+	    !(tmds_ctrl & HISTB_HDMI_PHY_TMDS_ENABLE) ||
+	    (dp_ctrl & HISTB_HDMI_PHY_OUTPUT_ENABLE) != HISTB_HDMI_PHY_OUTPUT_ENABLE ||
+	    !(histb_hdmi_readb(hdmi, HISTB_HDMI_TPI_HPD_RSEN) & HISTB_HDMI_HPD_CONNECTED)) {
 		dev_warn_ratelimited(hdmi->dev,
-			 "HDMI TX clock is not stable after TMDS enable (SYS_STAT=0x%02x)\n",
-			 sys_stat);
-	if (!(tmds_ctrl & HISTB_HDMI_PHY_TMDS_ENABLE) ||
-	    (dp_ctrl & HISTB_HDMI_PHY_OUTPUT_ENABLE) !=
-	    HISTB_HDMI_PHY_OUTPUT_ENABLE)
-		dev_warn_ratelimited(hdmi->dev,
-			 "HDMI TMDS output controls are not enabled (tmds=0x%02x dp=0x%02x)\n",
-			 tmds_ctrl, dp_ctrl);
+				     "TX link failed (sys=%#x tmds=%#x dp=%#x)\n",
+				     sys_stat, tmds_ctrl, dp_ctrl);
+		return -EIO;
+	}
 	if (!pixel_count || !line_count)
-		dev_warn_ratelimited(hdmi->dev,
-			 "HDMI VideoPath FDET has no active DE (status=0x%02x pixels=%u lines=%u)\n",
-			 fdet_status, pixel_count, line_count);
-	if (!(sys_stat & HISTB_HDMI_SYS_STAT_RSEN))
-		dev_warn_ratelimited(hdmi->dev,
-			 "HDMI receiver sense is low (SYS_STAT=0x%02x)\n",
-			 sys_stat);
+		dev_warn_ratelimited(hdmi->dev, "No active DE (status=%#x pixels=%u lines=%u)\n",
+				     fdet_status, pixel_count, line_count);
+	return 0;
 }
 
 static void histb_hdmi_infoframe_enable(struct histb_hdmi *hdmi,
@@ -980,6 +979,7 @@ static void histb_hdmi_disable_infoframes(struct histb_hdmi *hdmi)
 {
 	static const u8 selectors[] = { 0, 2, 3, 5, 8 };
 	unsigned int i;
+
 	guard(mutex)(&hdmi->packet_lock);
 
 	for (i = 0; i < ARRAY_SIZE(selectors); i++) {
@@ -1215,7 +1215,7 @@ static void histb_hdmi_configure_mode(struct histb_hdmi *hdmi,
 	/* PWD_SRST resets CPI too: restore it after the last mode reset. */
 	histb_hdmi_cec_hw_config(hdmi);
 #endif
-	histb_hdmi_configure_output_depth(hdmi, bpc);
+	histb_hdmi_configure_output_depth(hdmi, histb_hdmi_pack_mode(format, bpc));
 	histb_hdmi_writeb(hdmi, HISTB_HDMI_VP_OUTPUT_SYNC, sync);
 
 	/* The full-range RGB input pin order does not depend on the sink format. */
@@ -1235,6 +1235,7 @@ static void histb_hdmi_configure_mode(struct histb_hdmi *hdmi,
 	histb_hdmi_updateb(hdmi, HISTB_HDMI_TEST_TXCTRL,
 			   HISTB_HDMI_MODE,
 			   is_hdmi ? HISTB_HDMI_MODE : 0);
+	hdmi->mode_is_hdmi = is_hdmi;
 	histb_hdmi_disable_infoframes(hdmi);
 	drm_dbg_kms(hdmi->bridge.dev,
 		 "CV200 HDMI mode %ux%u@%u %s %u bpc tmds=%llu sync=%02x in=%04x in_map=%04x out=%04x out_map=%04x ratio=%02x csc=%04x dither=%02x pack=%02x phy_depth=%02x\n",
@@ -1520,18 +1521,30 @@ static const struct i2c_algorithm histb_hdmi_ddc_algorithm = {
 	.functionality = histb_hdmi_ddc_functionality,
 };
 
+static bool histb_hdmi_connected(struct histb_hdmi *hdmi)
+{
+	return histb_hdmi_readb(hdmi, HISTB_HDMI_TPI_HPD_RSEN) & HISTB_HDMI_HPD_CONNECTED;
+}
+
 static enum drm_connector_status histb_hdmi_bridge_detect(struct drm_bridge *bridge,
 							  struct drm_connector *connector)
 {
 	struct histb_hdmi *hdmi = bridge_to_histb_hdmi(bridge);
-	u8 hpd_rsen;
 
-	if (!READ_ONCE(hdmi->aux_enabled))
-		return connector_status_unknown;
-	hpd_rsen = histb_hdmi_readb(hdmi, HISTB_HDMI_TPI_HPD_RSEN);
+	scoped_guard(mutex, &hdmi->audio_lock) {
+		if (!hdmi->aux_enabled)
+			return connector_status_unknown;
+		if (histb_hdmi_connected(hdmi))
+			return connector_status_connected;
 
-	return hpd_rsen & HISTB_HDMI_HPD_CONNECTED ?
-		       connector_status_connected : connector_status_disconnected;
+		histb_audio_invalidate(&hdmi->audio);
+		WRITE_ONCE(hdmi->sink_bt2020_rgb, false);
+		WRITE_ONCE(hdmi->sink_bt2020_ycc, false);
+	}
+#if IS_ENABLED(CONFIG_CEC_CORE)
+	cec_phys_addr_invalidate(hdmi->cec_adap);
+#endif
+	return connector_status_disconnected;
 }
 
 /* Called with audio_lock held. Never revive audio on a disabled display or
@@ -1544,13 +1557,12 @@ static int histb_hdmi_audio_restore(void *data)
 	struct drm_connector *connector = hdmi->active_connector;
 
 	lockdep_assert_held(&hdmi->audio_lock);
-	if (!hdmi->aux_enabled || !hdmi->pixel_enabled || !hdmi->mode_ready ||
-	    !connector || histb_hdmi_bridge_detect(&hdmi->bridge, NULL) !=
-			 connector_status_connected ||
-	    !connector->display_info.is_hdmi || !connector->display_info.has_audio)
+	if (!hdmi->aux_enabled || !hdmi->pixel_enabled || !connector || !hdmi->mode_is_hdmi ||
+	    hdmi->link_state != HISTB_HDMI_LINK_READY ||
+	    !histb_hdmi_connected(hdmi))
 		return -ENODEV;
 
-	return histb_audio_enable(&hdmi->audio, connector);
+	return histb_audio_enable(&hdmi->audio);
 }
 
 /* Stop under audio_lock, before dropping pixel/auxiliary clocks. A queued
@@ -1559,7 +1571,7 @@ static int histb_hdmi_audio_restore(void *data)
 static void histb_hdmi_hdcp_stop(struct histb_hdmi *hdmi)
 {
 	guard(mutex)(&hdmi->ddc_lock);
-	if (hdmi->hdcp_protocol == 22)
+	if (hdmi->hdcp_protocol == 22 || histb_hdcp22_checking(hdmi->hdcp22))
 		histb_hdcp22_stop(hdmi->hdcp22);
 	else if (hdmi->hdcp_protocol == 14)
 		histb_hdcp14_stop(hdmi->hdcp14);
@@ -1568,7 +1580,17 @@ static void histb_hdmi_hdcp_stop(struct histb_hdmi *hdmi)
 	hdmi->cipher_active = false;
 }
 
-static int histb_hdmi_hdcp_start(struct histb_hdmi *hdmi)
+/* Only callers holding connection_mutex may publish loss of encryption. */
+static void histb_hdmi_hdcp_drop(struct histb_hdmi *hdmi, struct drm_connector *connector)
+{
+	drm_modeset_lock_assert_held(&connector->dev->mode_config.connection_mutex);
+	histb_hdmi_hdcp_stop(hdmi);
+	if (connector->state->content_protection == DRM_MODE_CONTENT_PROTECTION_ENABLED)
+		drm_hdcp_update_content_protection(connector,
+						   DRM_MODE_CONTENT_PROTECTION_DESIRED);
+}
+
+static int histb_hdmi_hdcp_start(struct histb_hdmi *hdmi, bool type1)
 {
 	int ret = -ENODEV;
 
@@ -1576,6 +1598,8 @@ static int histb_hdmi_hdcp_start(struct histb_hdmi *hdmi)
 	guard(mutex)(&hdmi->ddc_lock);
 	if (hdmi->hdcp22) {
 		ret = histb_hdcp22_start(hdmi->hdcp22);
+		if (ret == -EINPROGRESS)
+			return ret;
 		if (!ret) {
 			hdmi->hdcp_protocol = 22;
 			drm_dbg_kms(hdmi->bridge.dev,
@@ -1589,7 +1613,7 @@ static int histb_hdmi_hdcp_start(struct histb_hdmi *hdmi)
 	/* Content Type 0 permits a genuine 1.4 fallback, never plaintext
 	 * masquerading as Enabled. No Content Type 1 property is exposed.
 	 */
-	if (!hdmi->hdcp14)
+	if (type1 || !hdmi->hdcp14)
 		return ret;
 	ret = reset_control_deassert(hdmi->cipher_reset);
 	if (ret)
@@ -1611,7 +1635,7 @@ static int histb_hdmi_hdcp_start(struct histb_hdmi *hdmi)
 static void histb_hdmi_hdcp_queue(struct histb_hdmi *hdmi, unsigned long delay)
 {
 	lockdep_assert_held(&hdmi->audio_lock);
-	if (hdmi->attached && hdmi->hdcp_connector)
+	if (hdmi->attached && hdmi->connector && (hdmi->hdcp14 || hdmi->hdcp22))
 		mod_delayed_work(system_wq, &hdmi->hdcp_work, delay);
 }
 
@@ -1622,14 +1646,14 @@ static void histb_hdmi_hdcp_work(struct work_struct *work)
 	struct drm_connector *connector;
 	struct drm_device *drm;
 	unsigned long delay = msecs_to_jiffies(50);
-	bool retry = false;
+	bool type1, retry = false;
 	int ret;
 
 	/* Detach drains this worker before bridge.dev or the connector can go
 	 * away. Never wait for connection_mutex: teardown may already own it.
 	 */
 	mutex_lock(&hdmi->audio_lock);
-	if (!hdmi->attached || !hdmi->hdcp_connector) {
+	if (!hdmi->attached || !hdmi->connector) {
 		mutex_unlock(&hdmi->audio_lock);
 		return;
 	}
@@ -1642,23 +1666,33 @@ static void histb_hdmi_hdcp_work(struct work_struct *work)
 		return;
 	}
 	mutex_lock(&hdmi->audio_lock);
-	connector = hdmi->hdcp_connector;
+	connector = hdmi->connector;
 	if (!hdmi->attached || !connector)
 		goto unlock;
-	if (!hdmi->hdcp_requested || !hdmi->aux_enabled || !hdmi->mode_ready ||
-	    histb_hdmi_bridge_detect(&hdmi->bridge, NULL) != connector_status_connected) {
-		histb_hdmi_hdcp_stop(hdmi);
-		if (connector->state->content_protection ==
-		    DRM_MODE_CONTENT_PROTECTION_ENABLED)
-			drm_hdcp_update_content_protection(connector,
-					DRM_MODE_CONTENT_PROTECTION_DESIRED);
-		retry = hdmi->hdcp_requested && hdmi->mode_ready && hdmi->aux_enabled;
+	if (!hdmi->hdcp_requested || !hdmi->aux_enabled ||
+	    hdmi->link_state != HISTB_HDMI_LINK_READY ||
+	    !histb_hdmi_connected(hdmi)) {
+		histb_hdmi_hdcp_drop(hdmi, connector);
+		retry = hdmi->hdcp_requested && hdmi->aux_enabled &&
+			hdmi->link_state == HISTB_HDMI_LINK_READY;
 		delay = msecs_to_jiffies(500);
 		goto unlock;
 	}
 	retry = true;
+	if (histb_hdmi_commit_pending(connector->state)) {
+		if (histb_hdcp22_checking(hdmi->hdcp22))
+			histb_hdmi_hdcp_stop(hdmi);
+		goto unlock;
+	}
+	type1 = connector->state->hdcp_content_type == DRM_MODE_HDCP_CONTENT_TYPE1;
+	if (type1 && hdmi->hdcp_protocol == 14)
+		histb_hdmi_hdcp_drop(hdmi, connector);
 	if (!hdmi->hdcp_protocol) {
-		ret = histb_hdmi_hdcp_start(hdmi);
+		ret = histb_hdmi_hdcp_start(hdmi, type1);
+		if (ret == -EINPROGRESS) {
+			delay = msecs_to_jiffies(5);
+			goto unlock;
+		}
 		if (ret)
 			goto failed;
 	}
@@ -1672,18 +1706,15 @@ static void histb_hdmi_hdcp_work(struct work_struct *work)
 	if (ret == 1 && connector->state->content_protection ==
 	    DRM_MODE_CONTENT_PROTECTION_DESIRED)
 		drm_hdcp_update_content_protection(connector,
-					DRM_MODE_CONTENT_PROTECTION_ENABLED);
+						   DRM_MODE_CONTENT_PROTECTION_ENABLED);
 	else if (!ret && connector->state->content_protection ==
 		 DRM_MODE_CONTENT_PROTECTION_ENABLED)
 		drm_hdcp_update_content_protection(connector,
-					DRM_MODE_CONTENT_PROTECTION_DESIRED);
+						   DRM_MODE_CONTENT_PROTECTION_DESIRED);
 	goto unlock;
 
 failed:
-	histb_hdmi_hdcp_stop(hdmi);
-	if (connector->state->content_protection == DRM_MODE_CONTENT_PROTECTION_ENABLED)
-		drm_hdcp_update_content_protection(connector,
-					DRM_MODE_CONTENT_PROTECTION_DESIRED);
+	histb_hdmi_hdcp_drop(hdmi, connector);
 	dev_warn_ratelimited(hdmi->dev, "HDCP authentication unavailable/failed: %d\n", ret);
 	delay = msecs_to_jiffies(2000);
 unlock:
@@ -1693,8 +1724,7 @@ unlock:
 	drm_modeset_unlock(&drm->mode_config.connection_mutex);
 }
 
-/* Registered after the managed connector, so it runs before its cleanup. */
-static void histb_hdmi_connector_release(struct drm_device *drm, void *data);
+static void histb_hdmi_quiesce(void *data);
 
 int histb_hdmi_connector_init(struct drm_bridge *bridge,
 			      struct drm_connector *connector)
@@ -1702,9 +1732,9 @@ int histb_hdmi_connector_init(struct drm_bridge *bridge,
 	struct histb_hdmi *hdmi;
 	int ret;
 
-	if (!of_device_is_compatible(bridge->of_node, "hisilicon,hi3798cv200-hdmi"))
+	if (!of_device_is_compatible(bridge->of_node, "hisilicon,hi3798cv200-hdmi") &&
+	    !of_device_is_compatible(bridge->of_node, "goke,gk6323v100c-hdmi"))
 		return 0;
-	hdmi = bridge_to_histb_hdmi(bridge);
 	ret = drm_mode_create_hdmi_colorspace_property(connector,
 					BIT(DRM_MODE_COLORIMETRY_BT2020_RGB) |
 					BIT(DRM_MODE_COLORIMETRY_BT2020_YCC));
@@ -1713,18 +1743,17 @@ int histb_hdmi_connector_init(struct drm_bridge *bridge,
 	ret = drm_connector_attach_colorspace_property(connector);
 	if (ret)
 		return ret;
-	ret = drm_connector_attach_hdr_output_metadata_property(connector);
-	if (ret)
-		return ret;
+	if (of_device_is_compatible(bridge->of_node, "goke,gk6323v100c-hdmi"))
+		return 0;
+
+	hdmi = bridge_to_histb_hdmi(bridge);
 	if (hdmi->hdcp14 || hdmi->hdcp22) {
 		ret = drm_connector_attach_content_protection_property(connector, false);
 		if (ret)
 			return ret;
 	}
 	mutex_lock(&hdmi->audio_lock);
-	hdmi->connector_dev = connector->dev;
-	if (hdmi->hdcp14 || hdmi->hdcp22)
-		hdmi->hdcp_connector = connector;
+	hdmi->connector = connector;
 	mutex_unlock(&hdmi->audio_lock);
 #if IS_ENABLED(CONFIG_CEC_CORE)
 	{
@@ -1734,75 +1763,287 @@ int histb_hdmi_connector_init(struct drm_bridge *bridge,
 		cec_s_conn_info(hdmi->cec_adap, &info);
 	}
 #endif
-	return drmm_add_action_or_reset(connector->dev,
-					histb_hdmi_connector_release, hdmi);
+	/* The VDP device link keeps the supplier alive through consumer unbind. */
+	return devm_add_action_or_reset(connector->dev->dev, histb_hdmi_quiesce, hdmi);
 }
 EXPORT_SYMBOL_GPL(histb_hdmi_connector_init);
 
 static bool histb_hdmi_scdc_enable(struct histb_hdmi *hdmi,
 				   struct drm_connector *connector);
 
+static bool histb_hdmi_scdc_matches(struct drm_connector *connector)
+{
+	const u8 mask = SCDC_SCRAMBLING_ENABLE | SCDC_TMDS_BIT_CLOCK_RATIO_BY_40;
+	u8 cfg;
+
+	return connector->ddc && !drm_scdc_readb(connector->ddc, SCDC_TMDS_CONFIG, &cfg) &&
+	       (cfg & mask) == mask;
+}
+
+static int histb_hdmi_start_link(struct histb_hdmi *hdmi,
+				 const struct drm_connector_state *state,
+				 const struct drm_display_info *sink)
+{
+	int ret;
+
+	lockdep_assert_held(&hdmi->audio_lock);
+	hdmi->link_state = HISTB_HDMI_LINK_FAILED;
+	if (hdmi->high_tmds) {
+		/* A replacement sink may have lost the 1/40 ratio and scrambling. */
+		histb_hdmi_tmds_enable(hdmi, false);
+		hdmi->scdc_enabled = false;
+		if (!sink->hdmi.scdc.supported || !sink->hdmi.scdc.scrambling.supported ||
+		    !histb_hdmi_scdc_enable(hdmi, state->connector))
+			return -EIO;
+	}
+	histb_hdmi_tmds_enable(hdmi, true);
+	if (histb_hdmi_validate_link(hdmi) ||
+	    (hdmi->high_tmds && !histb_hdmi_scdc_matches(state->connector))) {
+		histb_hdmi_tmds_enable(hdmi, false);
+		return -EIO;
+	}
+	if (sink->is_hdmi) {
+		ret = histb_hdmi_write_packets(&hdmi->bridge, state);
+		if (ret) {
+			histb_hdmi_tmds_enable(hdmi, false);
+			return ret;
+		}
+	}
+	if (!histb_hdmi_connected(hdmi)) {
+		histb_hdmi_tmds_enable(hdmi, false);
+		return -EIO;
+	}
+	hdmi->mode_has_hdmi_infoframe = sink->has_hdmi_infoframe;
+	hdmi->link_state = HISTB_HDMI_LINK_CHECKING;
+	return 0;
+}
+
+static void histb_hdmi_link_ready(struct histb_hdmi *hdmi,
+				  const struct drm_connector_state *state)
+{
+	hdmi->link_state = HISTB_HDMI_LINK_READY;
+	hdmi->enable_retried = false;
+	if (hdmi->attached && (hdmi->hdcp14 || hdmi->hdcp22)) {
+		hdmi->hdcp_requested = state->content_protection !=
+			DRM_MODE_CONTENT_PROTECTION_UNDESIRED;
+		histb_hdmi_hdcp_queue(hdmi, 0);
+	}
+}
+
+static bool histb_hdmi_cache_probe(struct histb_hdmi *hdmi, struct drm_connector *connector)
+{
+	if (!histb_audio_cache_probe(&hdmi->audio, connector))
+		return false;
+
+	/* An EDID change can invalidate the transport even with an identical ELD. */
+	if (hdmi->link_state == HISTB_HDMI_LINK_READY) {
+		if (hdmi->audio.active)
+			histb_audio_disable(&hdmi->audio);
+		hdmi->link_state = HISTB_HDMI_LINK_CHECKING;
+	}
+	return true;
+}
+
+static void histb_hdmi_bridge_hpd_notify(struct drm_bridge *bridge,
+					 enum drm_connector_status status)
+{
+	struct histb_hdmi *hdmi = bridge_to_histb_hdmi(bridge);
+
+	/* Our HPD worker already updated the cache under the modeset locks. */
+	if (status != connector_status_connected || current_work() == &hdmi->hpd_work.work)
+		return;
+
+	guard(mutex)(&hdmi->audio_lock);
+	if (!hdmi->attached || !hdmi->connector || hdmi->removing ||
+	    hdmi->audio.sink == HISTB_AUDIO_REFRESHING)
+		return;
+	if (histb_hdmi_cache_probe(hdmi, hdmi->connector)) {
+		hdmi->enable_retried = false;
+		if (hdmi->active_connector)
+			mod_delayed_work(system_wq, &hdmi->link_work, 0);
+	}
+}
+
+static void histb_hdmi_reconnect(struct histb_hdmi *hdmi, struct drm_connector *connector)
+{
+	struct drm_device *dev = connector->dev;
+	struct drm_modeset_acquire_ctx ctx;
+	struct drm_crtc *crtc;
+	bool notify = false;
+	int ret;
+
+	DRM_MODESET_LOCK_ALL_BEGIN(dev, ctx, 0, ret);
+	crtc = connector->state ? connector->state->crtc : NULL;
+	if (!crtc || !crtc->state || !crtc->state->active)
+		goto out;
+
+	mutex_lock(&hdmi->audio_lock);
+	if (!hdmi->attached || hdmi->removing || !hdmi->aux_enabled ||
+	    hdmi->active_connector != connector || hdmi->link_state == HISTB_HDMI_LINK_OFF ||
+	    hdmi->link_state == HISTB_HDMI_LINK_PREPARED)
+		goto unlock;
+
+	if (!histb_hdmi_connected(hdmi)) {
+		if (hdmi->link_state == HISTB_HDMI_LINK_FAILED)
+			goto bad;
+		goto unlock;
+	}
+
+	/* HPD will queue us again once DRM has published this sink. */
+	if (hdmi->audio.sink == HISTB_AUDIO_REFRESHING)
+		goto unlock;
+	/* Forced probes and reprobes before pre_enable can skip the notification. */
+	histb_hdmi_cache_probe(hdmi, connector);
+	/* A nonblocking swap publishes future packets before the producer fence.
+	 * Keep the recheck if enable queued us just before hw_done.
+	 */
+	if (crtc->state->commit && !completion_done(&crtc->state->commit->hw_done)) {
+		mod_delayed_work(system_wq, &hdmi->link_work, msecs_to_jiffies(20));
+		goto unlock;
+	}
+
+	if (connector->state->link_status == DRM_LINK_STATUS_BAD ||
+	    hdmi->link_state == HISTB_HDMI_LINK_FAILED ||
+	    !histb_hdmi_sink_supports_state(connector, hdmi->mode_is_hdmi,
+					    hdmi->mode_has_hdmi_infoframe,
+					    hdmi->sink_bt2020_rgb, hdmi->sink_bt2020_ycc)) {
+		if (hdmi->enable_retried && connector->state->link_status == DRM_LINK_STATUS_BAD)
+			goto bad;
+		hdmi->enable_retried = true;
+		mutex_unlock(&hdmi->audio_lock);
+		ret = histb_hdmi_reset_crtc(crtc, &ctx);
+		mutex_lock(&hdmi->audio_lock);
+		if (ret == -EDEADLK)
+			goto unlock;
+		if (ret || hdmi->link_state != HISTB_HDMI_LINK_READY)
+			goto bad;
+		connector->state->link_status = DRM_LINK_STATUS_GOOD;
+		goto unlock;
+	}
+
+	if (hdmi->link_state == HISTB_HDMI_LINK_RETRAIN ||
+	    (hdmi->high_tmds && !histb_hdmi_scdc_matches(connector))) {
+		histb_audio_disable(&hdmi->audio);
+		histb_hdmi_hdcp_drop(hdmi, connector);
+		if (histb_hdmi_start_link(hdmi, connector->state, &connector->display_info))
+			goto bad;
+	}
+
+	if (hdmi->link_state == HISTB_HDMI_LINK_CHECKING)
+		histb_hdmi_link_ready(hdmi, connector->state);
+	if (hdmi->mode_is_hdmi && !hdmi->audio.active &&
+	    histb_hdmi_audio_restore(hdmi) && hdmi->audio.configured)
+		dev_warn_ratelimited(hdmi->dev, "HDMI PCM hotplug restore failed\n");
+	goto unlock;
+
+bad:
+	hdmi->enable_retried = true;
+	/* A scanout fault during reset may already have gated the link clock. */
+	if (hdmi->link_state != HISTB_HDMI_LINK_OFF) {
+		histb_audio_disable(&hdmi->audio);
+		histb_hdmi_hdcp_drop(hdmi, connector);
+		histb_hdmi_tmds_enable(hdmi, false);
+		histb_hdmi_disable_infoframes(hdmi);
+		hdmi->link_state = HISTB_HDMI_LINK_FAILED;
+	}
+	notify = connector->state->link_status != DRM_LINK_STATUS_BAD;
+	connector->state->link_status = DRM_LINK_STATUS_BAD;
+unlock:
+	mutex_unlock(&hdmi->audio_lock);
+out:
+	DRM_MODESET_LOCK_ALL_END(dev, ctx, ret);
+	if (notify)
+		drm_kms_helper_connector_hotplug_event(connector);
+}
+
+/* Serialize EDID reprobes, HPD retraining and the single atomic enable retry. */
+static void histb_hdmi_link_work(struct work_struct *work)
+{
+	struct histb_hdmi *hdmi = container_of(to_delayed_work(work), struct histb_hdmi,
+					      link_work);
+	struct drm_connector *connector;
+	int idx;
+
+	mutex_lock(&hdmi->audio_lock);
+	connector = hdmi->active_connector;
+	if (!hdmi->attached || hdmi->removing || !connector) {
+		mutex_unlock(&hdmi->audio_lock);
+		return;
+	}
+	drm_connector_get(connector);
+	mutex_unlock(&hdmi->audio_lock);
+
+	if (drm_dev_enter(connector->dev, &idx)) {
+		histb_hdmi_reconnect(hdmi, connector);
+		drm_dev_exit(idx);
+	}
+	drm_connector_put(connector);
+}
+
 static void histb_hdmi_hpd_work(struct work_struct *work)
 {
 	struct histb_hdmi *hdmi = container_of(to_delayed_work(work),
 					      struct histb_hdmi, hpd_work);
+	struct drm_connector *connector;
 	enum drm_connector_status status;
-	bool status_changed;
-	u8 intr1;
+	bool connected;
+	u8 intr1 = 0;
+	int idx;
 
-	if (!READ_ONCE(hdmi->hpd_enabled))
+	if (!READ_ONCE(hdmi->hpd_enabled) ||
+	    histb_hdmi_wait_for_poll(&hdmi->bridge, &hdmi->hpd_work))
 		return;
 
 	if (hdmi->hpd_polling) {
-		/* R002 polls the aggregate interrupt and TPI state in process context. */
+		/* INTR1 is write-one-to-clear, including short HPD pulses. */
 		intr1 = histb_hdmi_readb(hdmi, HISTB_HDMI_INTR1) &
 			HISTB_HDMI_INTR_HPD_RSEN;
-
-		/* INTR1 is write-one-to-clear; do this even without a GIC IRQ. */
 		if (intr1)
 			histb_hdmi_writeb(hdmi, HISTB_HDMI_INTR1, intr1);
 	}
-
 	status = histb_hdmi_bridge_detect(&hdmi->bridge, NULL);
-	status_changed = READ_ONCE(hdmi->last_reported_status) != status;
-	if (status != connector_status_connected) {
-		mutex_lock(&hdmi->audio_lock);
+	if (hdmi->hpd_polling && !intr1 && READ_ONCE(hdmi->last_reported_status) == status)
+		goto reschedule;
+
+	connected = status == connector_status_connected;
+	mutex_lock(&hdmi->audio_lock);
+	connector = hdmi->connector;
+	if (!hdmi->attached || !connector || !READ_ONCE(hdmi->hpd_enabled) || hdmi->removing) {
+		mutex_unlock(&hdmi->audio_lock);
+		return;
+	}
+	drm_connector_get(connector);
+	hdmi->enable_retried = false;
+	if (connected) {
+		if (hdmi->link_state == HISTB_HDMI_LINK_READY ||
+		    hdmi->link_state == HISTB_HDMI_LINK_CHECKING)
+			hdmi->link_state = HISTB_HDMI_LINK_RETRAIN;
+		histb_audio_begin_refresh(&hdmi->audio);
+	} else {
 		hdmi->scdc_enabled = false;
-		histb_audio_disable(&hdmi->audio);
 		histb_hdmi_hdcp_stop(hdmi);
 		histb_hdmi_hdcp_queue(hdmi, 0);
-		mutex_unlock(&hdmi->audio_lock);
 	}
-#if IS_ENABLED(CONFIG_CEC_CORE)
-	if (status != connector_status_connected)
-		cec_phys_addr_invalidate(hdmi->cec_adap);
-#endif
-	if (status == connector_status_connected) {
-		mutex_lock(&hdmi->audio_lock);
-		/* A TV can lose SCDC while KMS keeps the same active mode. */
-		if (status_changed && hdmi->mode_ready && hdmi->pixel_enabled &&
-		    hdmi->high_tmds && hdmi->active_connector) {
-			histb_hdmi_tmds_enable(hdmi, false);
-			hdmi->scdc_enabled = false;
-			if (histb_hdmi_scdc_enable(hdmi, hdmi->active_connector))
-				histb_hdmi_tmds_enable(hdmi, true);
-			else
-				dev_err(hdmi->dev,
-					"HDMI SCDC hotplug restore failed; keeping TMDS disabled\n");
-		}
-		/* An already-running PCM keeps its configuration across HPD loss. */
-		if (!hdmi->audio.active && hdmi->mode_ready && hdmi->pixel_enabled &&
-		    (!hdmi->high_tmds || hdmi->scdc_enabled) &&
-		    histb_hdmi_audio_restore(hdmi) && hdmi->audio.configured)
-			dev_warn_ratelimited(hdmi->dev,
-					     "HDMI PCM hotplug restore failed\n");
-		mutex_unlock(&hdmi->audio_lock);
-	}
-	if (status_changed) {
-		WRITE_ONCE(hdmi->last_reported_status, status);
-		drm_bridge_hpd_notify(&hdmi->bridge, status);
-	}
+	mutex_unlock(&hdmi->audio_lock);
+	if (!drm_dev_enter(connector->dev, &idx))
+		goto put;
+	histb_hdmi_refresh_sink(&hdmi->bridge, connector, &hdmi->audio, connected, NULL);
+	if (connected) {
+		guard(mutex)(&hdmi->audio_lock);
 
+		if (hdmi->attached && !hdmi->removing && hdmi->active_connector == connector)
+			mod_delayed_work(system_wq, &hdmi->link_work, 0);
+	}
+	if (!READ_ONCE(hdmi->hpd_enabled) ||
+	    histb_hdmi_wait_for_poll(&hdmi->bridge, &hdmi->hpd_work))
+		goto exit;
+	WRITE_ONCE(hdmi->last_reported_status, status);
+	drm_bridge_hpd_notify(&hdmi->bridge, status);
+exit:
+	drm_dev_exit(idx);
+put:
+	drm_connector_put(connector);
+reschedule:
 	if (hdmi->hpd_polling && READ_ONCE(hdmi->hpd_enabled))
 		schedule_delayed_work(&hdmi->hpd_work,
 				      msecs_to_jiffies(HISTB_HDMI_HPD_POLL_PERIOD_MS));
@@ -1837,7 +2078,7 @@ static void histb_hdmi_bridge_hpd_enable(struct drm_bridge *bridge)
 
 	guard(mutex)(&hdmi->audio_lock);
 
-	if (!hdmi->attached || !hdmi->aux_enabled)
+	if (!hdmi->attached || hdmi->removing || !hdmi->aux_enabled)
 		return;
 	WRITE_ONCE(hdmi->hpd_enabled, true);
 	WRITE_ONCE(hdmi->last_reported_status, -1);
@@ -1868,25 +2109,26 @@ static void histb_hdmi_bridge_hpd_disable(struct drm_bridge *bridge)
 	cancel_delayed_work(&hdmi->hpd_work);
 }
 
-static void histb_hdmi_quiesce(struct histb_hdmi *hdmi)
+static void histb_hdmi_quiesce(void *data)
 {
-	/* Close every HDCP enqueue path before draining either worker. Atomic
-	 * callbacks use audio_lock too, but never wait for a worker here.
-	 */
+	struct histb_hdmi *hdmi = data;
+
+	/* A deferred encoder detach can follow destruction of the bridge HPD mutex. */
 	mutex_lock(&hdmi->audio_lock);
+	if (!hdmi->attached) {
+		mutex_unlock(&hdmi->audio_lock);
+		return;
+	}
 	hdmi->attached = false;
 	hdmi->hdcp_requested = false;
 	mutex_unlock(&hdmi->audio_lock);
 
-	/* Clear the core's connector callback, mask the source, then drain the
-	 * IRQ and HPD worker before the final HDCP stop/cancel. Do not hold
-	 * hpd_mutex, audio_lock or connection_mutex across the drains. Encoder
-	 * cleanup and the managed connector release call us outside modeset locks.
-	 */
+	/* Drain workers outside hpd_mutex, audio_lock and connection_mutex. */
 	drm_bridge_hpd_disable(&hdmi->bridge);
 	if (hdmi->tx_irq >= 0 && !hdmi->hpd_polling)
 		synchronize_irq(hdmi->tx_irq);
 	cancel_delayed_work_sync(&hdmi->hpd_work);
+	cancel_delayed_work_sync(&hdmi->link_work);
 	mutex_lock(&hdmi->audio_lock);
 	histb_hdmi_hdcp_stop(hdmi);
 	histb_audio_disable(&hdmi->audio);
@@ -1898,17 +2140,11 @@ static void histb_hdmi_quiesce(struct histb_hdmi *hdmi)
 #endif
 
 	mutex_lock(&hdmi->audio_lock);
-	hdmi->hdcp_connector = NULL;
+	hdmi->connector = NULL;
 	hdmi->active_connector = NULL;
+	WRITE_ONCE(hdmi->sink_bt2020_rgb, false);
+	WRITE_ONCE(hdmi->sink_bt2020_ycc, false);
 	mutex_unlock(&hdmi->audio_lock);
-}
-
-static void histb_hdmi_connector_release(struct drm_device *drm, void *data)
-{
-	struct histb_hdmi *hdmi = data;
-
-	hdmi->connector_dev = NULL;
-	histb_hdmi_quiesce(hdmi);
 }
 
 static int histb_hdmi_bridge_attach(struct drm_bridge *bridge,
@@ -1916,6 +2152,7 @@ static int histb_hdmi_bridge_attach(struct drm_bridge *bridge,
 				  enum drm_bridge_attach_flags flags)
 {
 	struct histb_hdmi *hdmi = bridge_to_histb_hdmi(bridge);
+
 	guard(mutex)(&hdmi->audio_lock);
 
 	if (hdmi->removing)
@@ -1926,16 +2163,7 @@ static int histb_hdmi_bridge_attach(struct drm_bridge *bridge,
 
 static void histb_hdmi_bridge_detach(struct drm_bridge *bridge)
 {
-	struct histb_hdmi *hdmi = bridge_to_histb_hdmi(bridge);
-
-	/* Remove the managed callback as well: the provider may be removed
-	 * before the DRM device's last reference is dropped.
-	 */
-	if (hdmi->connector_dev)
-		drmm_release_action(hdmi->connector_dev,
-				    histb_hdmi_connector_release, hdmi);
-	else
-		histb_hdmi_quiesce(hdmi);
+	histb_hdmi_quiesce(bridge_to_histb_hdmi(bridge));
 }
 
 static const struct drm_edid *
@@ -1943,15 +2171,37 @@ histb_hdmi_bridge_edid_read(struct drm_bridge *bridge,
 			    struct drm_connector *connector)
 {
 	struct histb_hdmi *hdmi = bridge_to_histb_hdmi(bridge);
-	const struct drm_edid *edid;
+	const struct drm_edid *edid = NULL;
+	bool bt2020_rgb = false, bt2020_ycc = false;
 
 	{
 		guard(mutex)(&hdmi->ddc_lock);
 
-		if (!READ_ONCE(hdmi->aux_enabled))
-			return NULL;
-		edid = drm_edid_read_custom(connector, histb_hdmi_read_edid_block, hdmi);
+		if (READ_ONCE(hdmi->aux_enabled))
+			edid = drm_edid_read_custom(connector,
+						    histb_hdmi_read_edid_block,
+						    hdmi);
 	}
+	mutex_lock(&hdmi->audio_lock);
+	if (drm_edid_valid(edid) && hdmi->aux_enabled && !hdmi->removing &&
+	    histb_hdmi_connected(hdmi)) {
+		histb_hdmi_edid_bt2020(edid, &bt2020_rgb, &bt2020_ycc);
+		/* A direct reprobe can precede pre_enable while a commit waits on a fence. */
+		if (hdmi->attached && hdmi->audio.sink != HISTB_AUDIO_REFRESHING &&
+		    histb_audio_record_probe(&hdmi->audio, connector)) {
+			hdmi->enable_retried = false;
+			if (hdmi->link_state != HISTB_HDMI_LINK_OFF &&
+			    hdmi->link_state != HISTB_HDMI_LINK_PREPARED)
+				mod_delayed_work(system_wq, &hdmi->link_work, 0);
+		}
+	} else {
+		histb_audio_invalidate(&hdmi->audio);
+		drm_edid_free(edid);
+		edid = NULL;
+	}
+	WRITE_ONCE(hdmi->sink_bt2020_rgb, bt2020_rgb);
+	WRITE_ONCE(hdmi->sink_bt2020_ycc, bt2020_ycc);
+	mutex_unlock(&hdmi->audio_lock);
 #if IS_ENABLED(CONFIG_CEC_CORE)
 	cec_s_phys_addr_from_edid(hdmi->cec_adap, edid ? drm_edid_raw(edid) : NULL);
 #endif
@@ -2019,6 +2269,7 @@ static int histb_hdmi_clear_infoframe(struct drm_bridge *bridge,
 {
 	struct histb_hdmi *hdmi = bridge_to_histb_hdmi(bridge);
 	int ret;
+
 	guard(mutex)(&hdmi->packet_lock);
 
 	ret = histb_hdmi_infoframe_select(hdmi, type);
@@ -2038,6 +2289,7 @@ static int histb_hdmi_write_infoframe(struct drm_bridge *bridge,
 	struct histb_hdmi *hdmi = bridge_to_histb_hdmi(bridge);
 	unsigned int i;
 	int ret;
+
 	guard(mutex)(&hdmi->packet_lock);
 
 	if (!buffer || !len || len > HISTB_HDMI_INFOFRAME_BYTES)
@@ -2191,6 +2443,9 @@ static void histb_hdmi_abort_mode(struct histb_hdmi *hdmi)
 	histb_hdmi_scdc_disable(hdmi);
 	histb_hdmi_disable_infoframes(hdmi);
 
+	/* SCDC transfers take ddc_lock through the adapter. */
+	guard(mutex)(&hdmi->ddc_lock);
+	guard(mutex)(&hdmi->cec_lock);
 	/* Clear any partial TX/PHY state, but keep the auxiliary clocks enabled. */
 	ret = reset_control_bulk_assert(ARRAY_SIZE(hdmi->resets), hdmi->resets);
 	if (ret) {
@@ -2214,174 +2469,43 @@ static void histb_hdmi_abort_mode(struct histb_hdmi *hdmi)
 	}
 }
 
-/* drm_display_info in this kernel does not retain CTA Colorimetry DB bits.
- * Read the immutable connector EDID blob while the modeset lock is held.
- */
-static bool histb_hdmi_sink_bt2020(struct drm_connector *connector, bool rgb)
-{
-	const struct drm_property_blob *blob = connector->edid_blob_ptr;
-	const u8 *edid, *cta;
-	size_t block, pos, end, length;
-
-	if (!blob || blob->length < EDID_LENGTH)
-		return false;
-	edid = blob->data;
-	for (block = 1; block <= edid[126] &&
-	     block < blob->length / EDID_LENGTH; block++) {
-		cta = edid + block * EDID_LENGTH;
-		if (cta[0] != 0x02 || cta[1] < 3)
-			continue;
-		end = cta[2] ? cta[2] : 127;
-		if (end < 4 || end > 127)
-			continue;
-		for (pos = 4; pos < end; pos += length + 1) {
-			length = cta[pos] & 0x1f;
-			if (pos + length + 1 > end)
-				break;
-			/* CTA extended tag 5: BT.2020 RGB bit 7, NCL YCC bit 6. */
-			if ((cta[pos] >> 5) == 7 && length >= 3 &&
-			    cta[pos + 1] == 5 && (cta[pos + 2] & BIT(rgb ? 7 : 6)))
-				return true;
-		}
-	}
-	return false;
-}
-
-static bool histb_hdmi_hdr_try_yuv420(struct drm_bridge *bridge,
-				    struct drm_connector *connector,
-				    struct drm_connector_state *conn_state,
-				    const struct drm_display_mode *mode)
-{
-	const struct drm_display_info *info = &connector->display_info;
-	unsigned int max_bpc, bpc;
-
-	if (connector->color_format_property &&
-	    conn_state->color_format != DRM_CONNECTOR_COLOR_FORMAT_AUTO)
-		return false;
-	if (!connector->ycbcr_420_allowed ||
-	    !(info->color_formats & DRM_COLOR_FORMAT_YCBCR420) ||
-	    !drm_mode_is_420(info, mode) ||
-	    !histb_hdmi_sink_bt2020(connector, false))
-		return false;
-
-	max_bpc = connector->color_format_property ?
-		  conn_state->max_requested_bpc : conn_state->max_bpc;
-	max_bpc = clamp_t(unsigned int, max_bpc, 8, connector->max_bpc);
-	max_bpc = min(max_bpc, 12U) & ~1U;
-
-	for (bpc = max_bpc; bpc >= 10; bpc -= 2) {
-		unsigned long long clock;
-
-		if (bpc == 12 &&
-		    !(info->hdmi.y420_dc_modes & DRM_EDID_YCBCR420_DC_36))
-			continue;
-		if (bpc == 10 &&
-		    !(info->hdmi.y420_dc_modes & DRM_EDID_YCBCR420_DC_30))
-			continue;
-
-		clock = drm_hdmi_compute_mode_clock(mode, bpc,
-						    HDMI_COLORSPACE_YUV420);
-		if (!clock)
-			continue;
-		if (info->max_tmds_clock &&
-		    clock > (unsigned long long)info->max_tmds_clock * 1000)
-			continue;
-		if (histb_hdmi_tmds_char_rate_valid(bridge, mode, clock) !=
-		    MODE_OK)
-			continue;
-
-		conn_state->hdmi.output_format = HDMI_COLORSPACE_YUV420;
-		conn_state->hdmi.output_bpc = bpc;
-		conn_state->hdmi.tmds_char_rate = clock;
-		return true;
-	}
-
-	return false;
-}
-
 static int histb_hdmi_bridge_atomic_check(struct drm_bridge *bridge,
 					  struct drm_bridge_state *bridge_state,
 					  struct drm_crtc_state *crtc_state,
 					  struct drm_connector_state *conn_state)
 {
+	struct histb_hdmi *hdmi = bridge_to_histb_hdmi(bridge);
 	struct hdmi_avi_infoframe *avi;
 	int ret;
 	struct drm_connector_state *old_state =
 		drm_atomic_get_old_connector_state(bridge_state->base.state,
 						   conn_state->connector);
-	const struct hdr_output_metadata *metadata;
-	const struct hdr_metadata_infoframe *type1;
-	const struct hdr_static_metadata *sink =
-		&conn_state->connector->display_info.hdr_sink_metadata.hdmi_type1;
-	unsigned int i;
 
-	/* The VDP supplies nonlinear BT.2020 RGB. TX either bypasses CSC for
-	 * RGB or uses its native BT.2020 NCL RGB-to-limited-YCbCr conversion.
-	 */
-	if (conn_state->hdr_output_metadata) {
-		if (conn_state->hdr_output_metadata->length != sizeof(*metadata))
-			return -EINVAL;
-		metadata = conn_state->hdr_output_metadata->data;
-		type1 = &metadata->hdmi_metadata_type1;
-		if (metadata->metadata_type || type1->metadata_type ||
-		    (type1->eotf != HDMI_EOTF_SMPTE_ST2084 &&
-		     type1->eotf != HDMI_EOTF_BT_2100_HLG) ||
-		    !(sink->eotf & BIT(type1->eotf)) ||
-		    !(sink->metadata_type & BIT(0)) ||
-		    !conn_state->connector->display_info.is_hdmi ||
-		    (conn_state->colorspace != DRM_MODE_COLORIMETRY_BT2020_RGB &&
-		     conn_state->colorspace != DRM_MODE_COLORIMETRY_BT2020_YCC))
-			return -EINVAL;
-		for (i = 0; i < ARRAY_SIZE(type1->display_primaries); i++)
-			if (type1->display_primaries[i].x > 50000 ||
-			    type1->display_primaries[i].y > 50000)
-				return -EINVAL;
-		if (type1->white_point.x > 50000 || type1->white_point.y > 50000 ||
-		    (type1->max_display_mastering_luminance &&
-		     type1->min_display_mastering_luminance >
-		     (u32)type1->max_display_mastering_luminance * 10000) ||
-		    (type1->max_cll && type1->max_fall > type1->max_cll))
-			return -EINVAL;
-	} else if (conn_state->colorspace != DRM_MODE_COLORIMETRY_DEFAULT) {
-		/* No wide-gamut SDR conversion exists in this VDP/TX route. */
-		return -EINVAL;
+	if (drm_hdmi_connector_is_powering_down(crtc_state, old_state, conn_state)) {
+		histb_hdmi_check_modeset_state(crtc_state, old_state, conn_state, false,
+					       &histb_hdmi_state(bridge_state)->cp_demoted);
+		return 0;
 	}
 
+	ret = histb_hdmi_check_metadata(conn_state);
+	if (ret)
+		return ret;
 	ret = drm_atomic_helper_connector_hdmi_check(conn_state->connector,
 						     bridge_state->base.state);
 	if (ret)
 		return ret;
-	/* The DRM HDMI helper prefers 8-bit RGB over subsampled >=10-bit
-	 * modes when 10-bit RGB exceeds TMDS limits (e.g. 4K@50/60). For HDR,
-	 * promote AUTO output to >=10-bit YUV420 so 4K@50/60 HDR10/HLG works.
-	 */
-	if (conn_state->hdr_output_metadata &&
-	    conn_state->hdmi.output_bpc < 10)
-		histb_hdmi_hdr_try_yuv420(bridge, conn_state->connector,
-					  conn_state,
-					  &crtc_state->adjusted_mode);
 	if (conn_state->hdmi.tmds_char_rate > HISTB_HDMI14_MAX_TMDS_RATE &&
 	    (!conn_state->connector->display_info.hdmi.scdc.supported ||
 	     !conn_state->connector->display_info.hdmi.scdc.scrambling.supported))
 		return -EINVAL;
-	if (conn_state->hdr_output_metadata) {
-		bool rgb = conn_state->hdmi.output_format == HDMI_COLORSPACE_RGB;
-
-		if (conn_state->hdmi.output_bpc < 10 ||
-		    (rgb && conn_state->colorspace != DRM_MODE_COLORIMETRY_BT2020_RGB) ||
-		    !histb_hdmi_sink_bt2020(conn_state->connector, rgb))
-			return -EINVAL;
-	}
+	if (!histb_hdmi_hdr_format_valid(conn_state, READ_ONCE(hdmi->sink_bt2020_rgb),
+					 READ_ONCE(hdmi->sink_bt2020_ycc)))
+		return -EINVAL;
 	/* Bridge packets are programmed during enable. Metadata-only updates
 	 * must therefore traverse disable/enable too, including HDR -> SDR.
 	 */
-	if (old_state &&
-	    (!drm_connector_atomic_hdr_metadata_equal(old_state, conn_state) ||
-	     old_state->colorspace != conn_state->colorspace ||
-	     old_state->content_protection != conn_state->content_protection ||
-	     old_state->hdmi.output_format != conn_state->hdmi.output_format ||
-	     old_state->hdmi.output_bpc != conn_state->hdmi.output_bpc))
-		crtc_state->mode_changed = true;
+	histb_hdmi_check_modeset_state(crtc_state, old_state, conn_state, false,
+				       &histb_hdmi_state(bridge_state)->cp_demoted);
 
 	avi = &conn_state->hdmi.infoframes.avi.data.avi;
 	avi->colorspace = conn_state->hdmi.output_format;
@@ -2404,6 +2528,7 @@ static int histb_hdmi_bridge_atomic_check(struct drm_bridge *bridge,
 			HDMI_YCC_QUANTIZATION_RANGE_LIMITED;
 	}
 
+	histb_hdmi_snapshot_sink(bridge_state, old_state, conn_state, &hdmi->audio);
 	return 0;
 }
 
@@ -2411,6 +2536,7 @@ static void
 histb_hdmi_bridge_atomic_pre_enable(struct drm_bridge *bridge,
 				    struct drm_atomic_state *state)
 {
+	const struct histb_hdmi_bridge_state *checked = histb_hdmi_new_state(state, bridge);
 	struct histb_hdmi *hdmi = bridge_to_histb_hdmi(bridge);
 	struct drm_connector_state *conn_state;
 	struct drm_connector *connector;
@@ -2434,6 +2560,12 @@ histb_hdmi_bridge_atomic_pre_enable(struct drm_bridge *bridge,
 		return;
 	}
 
+	if (checked->explicit_recovery)
+		hdmi->enable_retried = false;
+	hdmi->active_connector = connector;
+	hdmi->link_state = HISTB_HDMI_LINK_FAILED;
+	if (!hdmi->aux_enabled)
+		return;
 	crtc_state = drm_atomic_get_new_crtc_state(state, conn_state->crtc);
 	if (!crtc_state) {
 		drm_err(bridge->dev, "missing HDMI CRTC state\n");
@@ -2491,34 +2623,31 @@ histb_hdmi_bridge_atomic_pre_enable(struct drm_bridge *bridge,
 	}
 
 	hdmi->pixel_enabled = true;
-	hdmi->active_connector = connector;
 	/* Match the vendor CV200 clock-route settle time before PHY setup. */
 	usleep_range(1000, 2000);
-	ret = histb_hdmi_vendor_reset_sequence(hdmi);
-	if (ret) {
-		drm_err(bridge->dev, "failed to reset HDMI bus/core: %pe\n",
-			ERR_PTR(ret));
-		goto disable_pixel;
+	/* Exclude DDC through the final PWD_SRST in configure_mode. */
+	scoped_guard(mutex, &hdmi->ddc_lock) {
+		guard(mutex)(&hdmi->cec_lock);
+
+		ret = histb_hdmi_vendor_reset_sequence(hdmi);
+		if (!ret)
+			ret = histb_hdmi_hw_init(hdmi);
+		if (ret) {
+			drm_err(bridge->dev, "failed to reset HDMI TX: %pe\n", ERR_PTR(ret));
+			goto disable_pixel;
+		}
+		histb_hdmi_configure_mode(hdmi, &crtc_state->adjusted_mode,
+					  conn_state->hdmi.tmds_char_rate ?: pixel_rate,
+					  checked->sink.is_hdmi,
+					  conn_state->hdmi.output_format,
+					  conn_state->hdmi.output_bpc,
+					  !!conn_state->hdr_output_metadata);
 	}
-	ret = histb_hdmi_hw_init(hdmi);
-	if (ret) {
-		drm_err(bridge->dev, "failed to reinitialize HDMI TX: %pe\n",
-			ERR_PTR(ret));
-		goto disable_pixel;
-	}
-	histb_hdmi_configure_mode(hdmi, &crtc_state->adjusted_mode,
-				  conn_state->hdmi.tmds_char_rate ?: pixel_rate,
-				  connector->display_info.is_hdmi,
-				  conn_state->hdmi.output_format,
-				  conn_state->hdmi.output_bpc,
-				  !!conn_state->hdr_output_metadata);
-	hdmi->mode_ready = true;
+	hdmi->link_state = HISTB_HDMI_LINK_PREPARED;
 	return;
 
 disable_pixel:
 	histb_hdmi_abort_mode(hdmi);
-	hdmi->mode_ready = false;
-	hdmi->active_connector = NULL;
 	hdmi->pixel_enabled = false;
 	clk_disable_unprepare(pixel_clk);
 }
@@ -2527,48 +2656,41 @@ static void
 histb_hdmi_bridge_atomic_enable(struct drm_bridge *bridge,
 				struct drm_atomic_state *state)
 {
+	const struct histb_hdmi_bridge_state *checked = histb_hdmi_new_state(state, bridge);
 	struct histb_hdmi *hdmi = bridge_to_histb_hdmi(bridge);
+	const struct drm_connector_state *conn_state;
 	struct drm_connector *connector;
 	int ret;
+
 	guard(mutex)(&hdmi->audio_lock);
 
-	if (!hdmi->mode_ready)
+	connector = hdmi->active_connector;
+	if (!connector || !hdmi->attached || hdmi->removing || !hdmi->aux_enabled)
 		return;
-
-	connector = drm_atomic_get_new_connector_for_encoder(state,
-							     bridge->encoder);
-	if (!connector) {
-		drm_err(bridge->dev, "failed to find HDMI connector state\n");
-		return;
+	if (hdmi->link_state == HISTB_HDMI_LINK_FAILED)
+		goto retry;
+	conn_state = drm_atomic_get_new_connector_state(state, connector);
+	ret = histb_hdmi_start_link(hdmi, conn_state, &checked->sink);
+	if (ret) {
+		drm_err(bridge->dev, "HDMI link enable failed: %pe\n", ERR_PTR(ret));
+		goto retry;
 	}
+	if (histb_hdmi_sink_changed(&hdmi->audio, checked))
+		goto retry;
 
-	if (hdmi->high_tmds && !histb_hdmi_scdc_enable(hdmi, connector)) {
-		drm_err(bridge->dev,
-			"failed to configure HDMI 2.0 SCDC; keeping TMDS disabled\n");
-		return;
-	}
+	histb_hdmi_link_ready(hdmi, conn_state);
+	ret = histb_audio_enable_checked(&hdmi->audio, checked);
+	if (ret)
+		dev_err(hdmi->dev, "HDMI PCM restore failed: %d\n", ret);
+	return;
 
-	histb_hdmi_tmds_enable(hdmi, true);
-	histb_hdmi_validate_link(hdmi);
-
-	if (connector->display_info.is_hdmi) {
-		ret = drm_atomic_helper_connector_hdmi_update_infoframes(connector,
-									 state);
-		if (ret) {
-			drm_err(bridge->dev,
-				"failed to program HDMI infoframes: %pe\n",
-				ERR_PTR(ret));
-			histb_hdmi_tmds_enable(hdmi, false);
-			return;
-		}
-		ret = histb_audio_enable(&hdmi->audio, connector);
-		if (ret)
-			dev_err(hdmi->dev, "HDMI PCM restore failed: %d\n", ret);
-	}
-	if (hdmi->attached && (hdmi->hdcp14 || hdmi->hdcp22)) {
-		hdmi->hdcp_requested = connector->state->content_protection !=
-			DRM_MODE_CONTENT_PROTECTION_UNDESIRED;
-		histb_hdmi_hdcp_queue(hdmi, 0);
+retry:
+	/* reset_crtc runs this enable synchronously inside link_work. */
+	if (current_work() != &hdmi->link_work.work &&
+	    (hdmi->link_state == HISTB_HDMI_LINK_CHECKING || !hdmi->enable_retried)) {
+		if (hdmi->link_state == HISTB_HDMI_LINK_FAILED)
+			hdmi->enable_retried = true;
+		mod_delayed_work(system_wq, &hdmi->link_work, 0);
 	}
 }
 
@@ -2578,15 +2700,24 @@ histb_hdmi_bridge_atomic_disable(struct drm_bridge *bridge,
 {
 	struct histb_hdmi *hdmi = bridge_to_histb_hdmi(bridge);
 
+	histb_hdmi_notify_cp_demoted(bridge, state);
 	guard(mutex)(&hdmi->audio_lock);
+	if (histb_hdmi_disabling(bridge, state))
+		hdmi->enable_retried = false;
+	if (hdmi->link_state == HISTB_HDMI_LINK_OFF && !hdmi->pixel_enabled)
+		return;
+
 	hdmi->hdcp_requested = false;
-	histb_hdmi_hdcp_stop(hdmi);
-	histb_hdmi_hdcp_queue(hdmi, 0);
-	histb_audio_disable(&hdmi->audio);
-	histb_hdmi_tmds_enable(hdmi, false);
-	histb_hdmi_scdc_disable(hdmi);
-	histb_hdmi_disable_infoframes(hdmi);
-	hdmi->mode_ready = false;
+	if (hdmi->aux_enabled) {
+		histb_audio_disable(&hdmi->audio);
+		histb_hdmi_hdcp_stop(hdmi);
+		histb_hdmi_hdcp_queue(hdmi, 0);
+		histb_hdmi_tmds_enable(hdmi, false);
+		histb_hdmi_scdc_disable(hdmi);
+		histb_hdmi_disable_infoframes(hdmi);
+	}
+	hdmi->link_state = HISTB_HDMI_LINK_OFF;
+	hdmi->active_connector = NULL;
 }
 
 static void
@@ -2601,15 +2732,14 @@ histb_hdmi_bridge_atomic_post_disable(struct drm_bridge *bridge,
 		clk_disable_unprepare(pixel_clk);
 		hdmi->pixel_enabled = false;
 	}
-	hdmi->active_connector = NULL;
 	hdmi->high_tmds = false;
 }
 
 static const struct drm_bridge_funcs histb_hdmi_bridge_funcs = {
 	.attach = histb_hdmi_bridge_attach,
 	.detach = histb_hdmi_bridge_detach,
-	.atomic_reset = drm_atomic_helper_bridge_reset,
-	.atomic_duplicate_state = drm_atomic_helper_bridge_duplicate_state,
+	.atomic_reset = histb_hdmi_reset,
+	.atomic_duplicate_state = histb_hdmi_duplicate_state,
 	.atomic_destroy_state = drm_atomic_helper_bridge_destroy_state,
 	.atomic_check = histb_hdmi_bridge_atomic_check,
 	.atomic_pre_enable = histb_hdmi_bridge_atomic_pre_enable,
@@ -2617,6 +2747,7 @@ static const struct drm_bridge_funcs histb_hdmi_bridge_funcs = {
 	.atomic_disable = histb_hdmi_bridge_atomic_disable,
 	.atomic_post_disable = histb_hdmi_bridge_atomic_post_disable,
 	.detect = histb_hdmi_bridge_detect,
+	.hpd_notify = histb_hdmi_bridge_hpd_notify,
 	.hpd_enable = histb_hdmi_bridge_hpd_enable,
 	.hpd_disable = histb_hdmi_bridge_hpd_disable,
 	.edid_read = histb_hdmi_bridge_edid_read,
@@ -2626,38 +2757,43 @@ static const struct drm_bridge_funcs histb_hdmi_bridge_funcs = {
 	.hdmi_write_infoframe = histb_hdmi_write_infoframe,
 };
 
-static void histb_hdmi_disable_resources(struct histb_hdmi *hdmi)
+static int histb_hdmi_disable_resources(struct histb_hdmi *hdmi)
 {
+	int ret;
+
 	guard(mutex)(&hdmi->audio_lock);
+	if (!hdmi->aux_enabled)
+		return 0;
+
 	hdmi->hdcp_requested = false;
 	histb_hdmi_hdcp_stop(hdmi);
 	histb_audio_disable(&hdmi->audio);
-	if (hdmi->aux_enabled) {
-		histb_hdmi_tmds_enable(hdmi, false);
-		histb_hdmi_scdc_disable(hdmi);
-	}
-	if (hdmi->pixel_enabled) {
-		struct clk *pixel_clk =
-			hdmi->clks[HISTB_HDMI_PIXEL_CLK_INDEX].clk;
+	histb_hdmi_tmds_enable(hdmi, false);
+	histb_hdmi_scdc_disable(hdmi);
+	histb_hdmi_disable_infoframes(hdmi);
+	hdmi->link_state = HISTB_HDMI_LINK_OFF;
+	hdmi->active_connector = NULL;
+	WRITE_ONCE(hdmi->sink_bt2020_rgb, false);
+	WRITE_ONCE(hdmi->sink_bt2020_ycc, false);
 
-		clk_disable_unprepare(pixel_clk);
+	/* Drain DDC and reject new transactions before resetting the TX. */
+	guard(mutex)(&hdmi->ddc_lock);
+	guard(mutex)(&hdmi->cec_lock);
+	if (hdmi->pixel_enabled) {
+		clk_disable_unprepare(hdmi->clks[HISTB_HDMI_PIXEL_CLK_INDEX].clk);
 		hdmi->pixel_enabled = false;
 	}
-	if (hdmi->aux_enabled) {
-		WRITE_ONCE(hdmi->aux_enabled, false);
-		if (hdmi->tx_irq >= 0 && !hdmi->hpd_polling)
-			synchronize_irq(hdmi->tx_irq);
-		reset_control_bulk_assert(ARRAY_SIZE(hdmi->resets),
-					  hdmi->resets);
-		clk_bulk_disable_unprepare(HISTB_HDMI_AUX_CLK_COUNT,
-					   hdmi->clks);
-	}
+	WRITE_ONCE(hdmi->aux_enabled, false);
+	if (hdmi->tx_irq >= 0 && !hdmi->hpd_polling)
+		synchronize_irq(hdmi->tx_irq);
+	ret = reset_control_bulk_assert(ARRAY_SIZE(hdmi->resets), hdmi->resets);
+	clk_bulk_disable_unprepare(HISTB_HDMI_AUX_CLK_COUNT, hdmi->clks);
+	return ret;
 }
 
 static int __maybe_unused histb_hdmi_suspend(struct device *dev)
 {
 	struct histb_hdmi *hdmi = dev_get_drvdata(dev);
-	struct clk *pixel_clk;
 	int ret = 0;
 
 #if IS_ENABLED(CONFIG_CEC_CORE)
@@ -2669,49 +2805,28 @@ static int __maybe_unused histb_hdmi_suspend(struct device *dev)
 	if (hdmi->tx_irq >= 0)
 		synchronize_irq(hdmi->tx_irq);
 	cancel_delayed_work_sync(&hdmi->hpd_work);
+	cancel_delayed_work_sync(&hdmi->link_work);
+#if IS_ENABLED(CONFIG_CEC_CORE)
+	cec_phys_addr_invalidate(hdmi->cec_adap);
+#endif
 	mutex_lock(&hdmi->audio_lock);
 	hdmi->hdcp_requested = false;
 	histb_hdmi_hdcp_stop(hdmi);
 	mutex_unlock(&hdmi->audio_lock);
 	cancel_delayed_work_sync(&hdmi->hdcp_work);
-	if (hdmi->hdcp_connector && hdmi->bridge.dev) {
+	if (hdmi->connector && (hdmi->hdcp14 || hdmi->hdcp22) && hdmi->bridge.dev) {
 		ret = drm_modeset_lock(&hdmi->bridge.dev->mode_config.connection_mutex,
 				       NULL);
 		if (ret)
 			return ret;
-		if (hdmi->hdcp_connector->state->content_protection ==
+		if (hdmi->connector->state->content_protection ==
 		    DRM_MODE_CONTENT_PROTECTION_ENABLED)
-			drm_hdcp_update_content_protection(hdmi->hdcp_connector,
+			drm_hdcp_update_content_protection(hdmi->connector,
 					DRM_MODE_CONTENT_PROTECTION_DESIRED);
 		drm_modeset_unlock(&hdmi->bridge.dev->mode_config.connection_mutex);
 	}
 
-	guard(mutex)(&hdmi->audio_lock);
-	histb_audio_disable(&hdmi->audio);
-	if (!hdmi->aux_enabled)
-		return 0;
-
-	histb_hdmi_tmds_enable(hdmi, false);
-	histb_hdmi_scdc_disable(hdmi);
-	histb_hdmi_disable_infoframes(hdmi);
-	hdmi->mode_ready = false;
-
-	if (hdmi->pixel_enabled) {
-		pixel_clk = hdmi->clks[HISTB_HDMI_PIXEL_CLK_INDEX].clk;
-		clk_disable_unprepare(pixel_clk);
-		hdmi->pixel_enabled = false;
-	}
-
-	/* Tear down the resource lifecycle with all three reset lines. */
-	ret = reset_control_bulk_assert(ARRAY_SIZE(hdmi->resets),
-					hdmi->resets);
-	WRITE_ONCE(hdmi->aux_enabled, false);
-	if (hdmi->tx_irq >= 0 && !hdmi->hpd_polling)
-		synchronize_irq(hdmi->tx_irq);
-	clk_bulk_disable_unprepare(HISTB_HDMI_AUX_CLK_COUNT, hdmi->clks);
-	hdmi->active_connector = NULL;
-
-	return ret;
+	return histb_hdmi_disable_resources(hdmi);
 }
 
 static int __maybe_unused histb_hdmi_resume(struct device *dev)
@@ -2720,13 +2835,16 @@ static int __maybe_unused histb_hdmi_resume(struct device *dev)
 	int ret;
 
 	guard(mutex)(&hdmi->audio_lock);
+	hdmi->enable_retried = false;
 	if (hdmi->aux_enabled)
 		return 0;
 
+	guard(mutex)(&hdmi->ddc_lock);
+	guard(mutex)(&hdmi->cec_lock);
 	ret = clk_bulk_prepare_enable(HISTB_HDMI_AUX_CLK_COUNT, hdmi->clks);
 	if (ret)
 		return ret;
-	hdmi->aux_enabled = true;
+	WRITE_ONCE(hdmi->aux_enabled, true);
 
 	ret = reset_control_bulk_deassert(ARRAY_SIZE(hdmi->resets),
 					hdmi->resets);
@@ -2749,9 +2867,11 @@ static int __maybe_unused histb_hdmi_resume(struct device *dev)
 	return 0;
 
 disable_aux:
+	WRITE_ONCE(hdmi->aux_enabled, false);
+	if (hdmi->tx_irq >= 0 && !hdmi->hpd_polling)
+		synchronize_irq(hdmi->tx_irq);
 	reset_control_bulk_assert(ARRAY_SIZE(hdmi->resets), hdmi->resets);
 	clk_bulk_disable_unprepare(HISTB_HDMI_AUX_CLK_COUNT, hdmi->clks);
-	hdmi->aux_enabled = false;
 	return ret;
 }
 
@@ -2814,6 +2934,16 @@ static int histb_hdmi_hdcp_init(struct platform_device *pdev,
 	return 0;
 }
 
+static void histb_hdmi_unregister(struct histb_hdmi *hdmi)
+{
+	histb_audio_unregister(&hdmi->audio);
+#if IS_ENABLED(CONFIG_CEC_CORE)
+	if (hdmi->cec_adap)
+		devm_release_action(hdmi->dev, histb_hdmi_cec_release, hdmi);
+#endif
+	histb_hdmi_disable_resources(hdmi);
+}
+
 static int histb_hdmi_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -2827,6 +2957,7 @@ static int histb_hdmi_probe(struct platform_device *pdev)
 		return PTR_ERR(hdmi);
 	hdmi->dev = dev;
 	mutex_init(&hdmi->audio_lock);
+	mutex_init(&hdmi->cec_lock);
 	mutex_init(&hdmi->packet_lock);
 	mutex_init(&hdmi->ddc_lock);
 	INIT_DELAYED_WORK(&hdmi->hdcp_work, histb_hdmi_hdcp_work);
@@ -2837,6 +2968,7 @@ static int histb_hdmi_probe(struct platform_device *pdev)
 	hdmi->audio.restore = histb_hdmi_audio_restore;
 	hdmi->audio.extended = true;
 	INIT_DELAYED_WORK(&hdmi->hpd_work, histb_hdmi_hpd_work);
+	INIT_DELAYED_WORK(&hdmi->link_work, histb_hdmi_link_work);
 #if IS_ENABLED(CONFIG_CEC_CORE)
 	INIT_DELAYED_WORK(&hdmi->cec_work, histb_hdmi_cec_work);
 #endif
@@ -2954,9 +3086,9 @@ static int histb_hdmi_probe(struct platform_device *pdev)
 		BIT(HDMI_COLORSPACE_YUV444) |
 		BIT(HDMI_COLORSPACE_YUV422) |
 		BIT(HDMI_COLORSPACE_YUV420);
+	hdmi->bridge.ycbcr_420_allowed = true;
 	hdmi->bridge.color_format_property = true;
 	hdmi->bridge.max_bpc = 12;
-
 
 	ret = histb_audio_register(dev, &hdmi->audio);
 	if (ret) {
@@ -2982,22 +3114,22 @@ static int histb_hdmi_probe(struct platform_device *pdev)
 		} else {
 			dev_info(dev, "registered HDMI-CEC adapter\n");
 			ret = devm_add_action_or_reset(dev, histb_hdmi_cec_release, hdmi);
-			if (ret) {
-				histb_hdmi_disable_resources(hdmi);
-				return ret;
-			}
+			if (ret)
+				goto unregister;
 		}
 	}
 #endif
 	ret = devm_drm_bridge_add(dev, &hdmi->bridge);
-	if (ret) {
-		histb_hdmi_disable_resources(hdmi);
-		return ret;
-	}
+	if (ret)
+		goto unregister;
 	platform_set_drvdata(pdev, hdmi);
 	dev_info(dev, "registered HDMI bridge with HPD, DDC and TMDS output\n");
 
 	return 0;
+
+unregister:
+	histb_hdmi_unregister(hdmi);
+	return ret;
 }
 
 static void histb_hdmi_remove(struct platform_device *pdev)
@@ -3005,15 +3137,10 @@ static void histb_hdmi_remove(struct platform_device *pdev)
 	struct histb_hdmi *hdmi = platform_get_drvdata(pdev);
 
 	mutex_lock(&hdmi->audio_lock);
-	hdmi->removing = true;
+	WRITE_ONCE(hdmi->removing, true);
 	mutex_unlock(&hdmi->audio_lock);
-	histb_hdmi_bridge_detach(&hdmi->bridge);
-	histb_audio_unregister(&hdmi->audio);
-#if IS_ENABLED(CONFIG_CEC_CORE)
-	if (hdmi->cec_adap)
-		devm_release_action(&pdev->dev, histb_hdmi_cec_release, hdmi);
-#endif
-	histb_hdmi_disable_resources(hdmi);
+	histb_hdmi_quiesce(hdmi);
+	histb_hdmi_unregister(hdmi);
 }
 
 static const struct of_device_id histb_hdmi_of_match[] = {

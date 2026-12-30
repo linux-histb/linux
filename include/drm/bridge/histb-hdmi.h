@@ -7,5 +7,7 @@ struct drm_connector;
 
 int histb_hdmi_connector_init(struct drm_bridge *bridge,
 			      struct drm_connector *connector);
+int histb_mv310_connector_init(struct drm_bridge *bridge,
+			       struct drm_connector *connector);
 
 #endif

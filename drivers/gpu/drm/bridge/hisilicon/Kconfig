@@ -4,6 +4,7 @@ config DRM_HISI_HISTB_HDMI
 	tristate "HiSilicon HiSTB HDMI transmitter"
 	depends on DRM && OF && COMMON_CLK && I2C && RESET_CONTROLLER
 	depends on ARCH_HISI || ARCH_GOKE || COMPILE_TEST
+	depends on RTC_DRV_GK6323_PMOC || !RTC_DRV_GK6323_PMOC
 	select DRM_DISPLAY_HELPER
 	select DRM_DISPLAY_HDMI_STATE_HELPER
 	select DRM_DISPLAY_HDCP_HELPER
@@ -19,12 +20,18 @@ config DRM_HISI_HISTB_HDMI
 	  Hi3798CV200, Hi3798MV310 and GK6323V100C. The drivers use the DRM bridge API and
 	  provide physical hot-plug detection and internal DDC EDID reads.
 	  MV310 uses its native hisiv100 controller and external HDMI PHY,
-	  supporting progressive RGB video at 8 bpc and stereo I2S PCM. CV200
+	  supporting progressive RGB video at 8 bpc and stereo I2S PCM.
+	  GK6323 uses internal S/PDIF for stereo PCM and two-channel IEC61937
+	  carriers for AC-3, DTS and E-AC-3, subject to sink support. CV200
 	  provides 2/6/8-channel LPCM and IEC61937/HBR audio through hdmi-codec
 	  when ASoC is enabled, subject to sink capabilities. Board sound links
 	  connect the AIAO CPU DAI to the transmitter's sound DAI.
+	  With a CEC interrupt, the hisiv100 bridge also exposes a CEC
+	  adapter and optional remote control input via the RC framework.
 	  CV200 also supports HDR10/HLG signaling for ten-bit BT.2020 RGB
 	  scanout, and HDCP with the optional cipher/MCU resources and licensed
-	  board firmware/key packages. These are not MV310 capabilities.
+	  board firmware/key packages. GK6323V100C supports HDCP 2.2 with
+	  the internal MCU firmware, 8/10/12 bpc RGB and YCbCr links and
+	  HDR10/HLG signalling for BT.2020 graphics and 10-bit V0 video.
 
 	  If M is selected, the modules are histb-hdmi and histb-hdmi-mv310.

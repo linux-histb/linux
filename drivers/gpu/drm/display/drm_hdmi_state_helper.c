@@ -538,6 +538,11 @@ hdmi_clock_valid(const struct drm_connector *connector,
 	if (info->max_tmds_clock && clock > info->max_tmds_clock * 1000)
 		return MODE_CLOCK_HIGH;
 
+	/* HDMI 2.0 requires SCDC scrambling above 340 MHz. */
+	if (clock > 340000000ULL &&
+	    (!info->hdmi.scdc.supported || !info->hdmi.scdc.scrambling.supported))
+		return MODE_CLOCK_HIGH;
+
 	if (funcs && funcs->tmds_char_rate_valid) {
 		enum drm_mode_status status;
 
@@ -641,6 +646,57 @@ hdmi_compute_format_bpc(const struct drm_connector *connector,
 	return -EINVAL;
 }
 
+static bool
+hdmi_compute_hdr_ycc_config(const struct drm_connector *connector,
+			    struct drm_connector_state *conn_state,
+			    const struct drm_display_mode *mode,
+			    unsigned int max_bpc)
+{
+	static const enum hdmi_colorspace hi_order[] = {
+		HDMI_COLORSPACE_YUV420,
+		HDMI_COLORSPACE_YUV422,
+	};
+	static const enum hdmi_colorspace lo_order[] = {
+		HDMI_COLORSPACE_YUV444,
+		HDMI_COLORSPACE_YUV422,
+		HDMI_COLORSPACE_YUV420,
+	};
+	const enum hdmi_colorspace *order;
+	unsigned int count, i, bpc;
+
+	if (!conn_state->hdr_output_metadata ||
+	    conn_state->colorspace != DRM_MODE_COLORIMETRY_BT2020_YCC ||
+	    max_bpc < 10)
+		return false;
+
+	if (mode->clock > 340000) {
+		order = hi_order;
+		count = ARRAY_SIZE(hi_order);
+	} else {
+		order = lo_order;
+		count = ARRAY_SIZE(lo_order);
+	}
+
+	for (i = 0; i < count; i++) {
+		enum hdmi_colorspace fmt = order[i];
+
+		if (fmt == HDMI_COLORSPACE_YUV420 && !connector->ycbcr_420_allowed)
+			continue;
+
+		for (bpc = max_bpc; bpc >= 10; bpc -= 2) {
+			if (!hdmi_try_format_bpc(connector, conn_state, mode,
+						 bpc, fmt))
+				continue;
+
+			conn_state->hdmi.output_bpc = bpc;
+			conn_state->hdmi.output_format = fmt;
+			return true;
+		}
+	}
+
+	return false;
+}
+
 static int
 hdmi_compute_config(const struct drm_connector *connector,
 		    struct drm_connector_state *conn_state,
@@ -653,6 +709,10 @@ hdmi_compute_config(const struct drm_connector *connector,
 	if (!connector->color_format_property) {
 		max_bpc = clamp_t(unsigned int, conn_state->max_bpc,
 				  8, connector->max_bpc);
+		max_bpc &= ~1U;
+		if (hdmi_compute_hdr_ycc_config(connector, conn_state, mode,
+						max_bpc))
+			return 0;
 		ret = hdmi_compute_format_bpc(connector, conn_state, mode,
 					      max_bpc, HDMI_COLORSPACE_RGB);
 		if (ret) {
@@ -697,6 +757,9 @@ hdmi_compute_config(const struct drm_connector *connector,
 	default:
 		return -EINVAL;
 	}
+
+	if (hdmi_compute_hdr_ycc_config(connector, conn_state, mode, max_bpc))
+		return 0;
 
 	/* Prefer full chroma (RGB, then YUV444) before subsampling. */
 	for (bpc = max_bpc; bpc >= 8; bpc -= 2) {
@@ -872,6 +935,44 @@ hdmi_generate_infoframes(const struct drm_connector *connector,
 }
 
 /**
+ * drm_hdmi_connector_is_powering_down() - Check for DPMS off with unchanged HDMI settings
+ * @crtc_state: Pending CRTC state
+ * @old: Previous connector state
+ * @new: Pending connector state
+ *
+ * A disconnected sink can no longer validate its last working configuration.
+ * Only reuse it while powering down the same route and transport.
+ *
+ * Return: True for an active to inactive transition with unchanged HDMI settings.
+ */
+bool drm_hdmi_connector_is_powering_down(const struct drm_crtc_state *crtc_state,
+					 struct drm_connector_state *old,
+					 struct drm_connector_state *new)
+{
+	const struct drm_crtc_state *old_crtc;
+
+	if (!old || !new->crtc || old->crtc != new->crtc ||
+	    crtc_state->active || crtc_state->mode_changed)
+		return false;
+
+	old_crtc = drm_atomic_get_old_crtc_state(new->state, new->crtc);
+	return old_crtc && old_crtc->active &&
+	       old->best_encoder == new->best_encoder &&
+	       old->link_status == new->link_status &&
+	       old->color_format == new->color_format &&
+	       old->max_requested_bpc == new->max_requested_bpc &&
+	       old->colorspace == new->colorspace &&
+	       old->picture_aspect_ratio == new->picture_aspect_ratio &&
+	       old->content_type == new->content_type &&
+	       old->hdcp_content_type == new->hdcp_content_type &&
+	       old->hdmi.broadcast_rgb == new->hdmi.broadcast_rgb &&
+	       old->hdmi.output_format == new->hdmi.output_format &&
+	       old->hdmi.output_bpc == new->hdmi.output_bpc &&
+	       drm_connector_atomic_hdr_metadata_equal(old, new);
+}
+EXPORT_SYMBOL(drm_hdmi_connector_is_powering_down);
+
+/**
  * drm_atomic_helper_connector_hdmi_check() - Helper to check HDMI connector atomic state
  * @connector: DRM Connector
  * @state: the DRM State object
@@ -890,14 +991,19 @@ int drm_atomic_helper_connector_hdmi_check(struct drm_connector *connector,
 		drm_atomic_get_old_connector_state(state, connector);
 	struct drm_connector_state *new_conn_state =
 		drm_atomic_get_new_connector_state(state, connector);
-	const struct drm_display_mode *mode =
-		connector_state_get_mode(new_conn_state);
+	struct drm_crtc_state *crtc_state;
 	int ret;
 
 	if (!new_conn_state->crtc || !new_conn_state->best_encoder)
 		return 0;
 
-	ret = hdmi_compute_config(connector, new_conn_state, mode);
+	crtc_state = drm_atomic_get_crtc_state(state, new_conn_state->crtc);
+	if (IS_ERR(crtc_state))
+		return PTR_ERR(crtc_state);
+	if (drm_hdmi_connector_is_powering_down(crtc_state, old_conn_state, new_conn_state))
+		return 0;
+
+	ret = hdmi_compute_config(connector, new_conn_state, &crtc_state->mode);
 	if (ret)
 		return ret;
 
@@ -909,16 +1015,8 @@ int drm_atomic_helper_connector_hdmi_check(struct drm_connector *connector,
 
 	if (old_conn_state->hdmi.broadcast_rgb != new_conn_state->hdmi.broadcast_rgb ||
 	    old_conn_state->hdmi.output_bpc != new_conn_state->hdmi.output_bpc ||
-	    old_conn_state->hdmi.output_format != new_conn_state->hdmi.output_format) {
-		struct drm_crtc *crtc = new_conn_state->crtc;
-		struct drm_crtc_state *crtc_state;
-
-		crtc_state = drm_atomic_get_crtc_state(state, crtc);
-		if (IS_ERR(crtc_state))
-			return PTR_ERR(crtc_state);
-
+	    old_conn_state->hdmi.output_format != new_conn_state->hdmi.output_format)
 		crtc_state->mode_changed = true;
-	}
 
 	return 0;
 }
@@ -935,9 +1033,26 @@ enum drm_mode_status
 drm_hdmi_connector_mode_valid(struct drm_connector *connector,
 			      const struct drm_display_mode *mode)
 {
+	const struct drm_display_info *info = &connector->display_info;
+	enum drm_mode_status status = MODE_NO_420;
 	unsigned long long clock;
 
-	clock = drm_hdmi_compute_mode_clock(mode, 8, HDMI_COLORSPACE_RGB);
+	if (!drm_mode_is_420_only(info, mode)) {
+		clock = drm_hdmi_compute_mode_clock(mode, 8, HDMI_COLORSPACE_RGB);
+		if (!clock)
+			return MODE_ERROR;
+
+		status = hdmi_clock_valid(connector, mode, clock);
+		if (status == MODE_OK)
+			return status;
+	}
+
+	/* Match the 8 bpc fallback available during atomic format selection. */
+	if (!connector->ycbcr_420_allowed ||
+	    !sink_supports_format_bpc(connector, info, mode, HDMI_COLORSPACE_YUV420, 8))
+		return status;
+
+	clock = drm_hdmi_compute_mode_clock(mode, 8, HDMI_COLORSPACE_YUV420);
 	if (!clock)
 		return MODE_ERROR;
 

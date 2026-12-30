@@ -264,7 +264,7 @@ static void drm_bridge_connector_reset(struct drm_connector *connector)
 		to_drm_bridge_connector(connector);
 
 	drm_atomic_helper_connector_reset(connector);
-	if (bridge_connector->bridge_hdmi)
+	if (bridge_connector->bridge_hdmi && connector->state)
 		__drm_atomic_helper_connector_hdmi_reset(connector,
 							 connector->state);
 }
@@ -776,9 +776,6 @@ struct drm_connector *drm_bridge_connector_init(struct drm_device *drm,
 		return ERR_PTR(-EINVAL);
 
 	if (bridge_connector->bridge_hdmi) {
-		if (bridge_connector->bridge_hdmi->color_format_property)
-			connector->ycbcr_420_allowed =
-				!!(supported_formats & BIT(HDMI_COLORSPACE_YUV420));
 		if (!connector->ycbcr_420_allowed)
 			supported_formats &= ~BIT(HDMI_COLORSPACE_YUV420);
 

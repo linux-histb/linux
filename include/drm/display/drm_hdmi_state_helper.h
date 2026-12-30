@@ -3,9 +3,12 @@
 #ifndef DRM_HDMI_STATE_HELPER_H_
 #define DRM_HDMI_STATE_HELPER_H_
 
+#include <linux/types.h>
+
 struct drm_atomic_state;
 struct drm_connector;
 struct drm_connector_state;
+struct drm_crtc_state;
 struct drm_display_mode;
 struct hdmi_audio_infoframe;
 
@@ -13,6 +16,10 @@ enum drm_connector_status;
 
 void __drm_atomic_helper_connector_hdmi_reset(struct drm_connector *connector,
 					      struct drm_connector_state *new_conn_state);
+
+bool drm_hdmi_connector_is_powering_down(const struct drm_crtc_state *crtc_state,
+					 struct drm_connector_state *old,
+					 struct drm_connector_state *new);
 
 int drm_atomic_helper_connector_hdmi_check(struct drm_connector *connector,
 					   struct drm_atomic_state *state);

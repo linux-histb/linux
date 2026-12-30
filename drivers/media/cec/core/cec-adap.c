@@ -1387,7 +1387,8 @@ static int cec_config_log_addr(struct cec_adapter *adap,
  */
 static void cec_adap_unconfigure(struct cec_adapter *adap)
 {
-	if (!adap->needs_hpd || adap->phys_addr != CEC_PHYS_ADDR_INVALID)
+	if (!adap->devnode.unregistered &&
+	    (!adap->needs_hpd || adap->phys_addr != CEC_PHYS_ADDR_INVALID))
 		WARN_ON(call_op(adap, adap_log_addr, CEC_LOG_ADDR_INVALID));
 	adap->log_addrs.log_addr_mask = 0;
 	adap->is_configured = false;
@@ -1459,6 +1460,10 @@ static int cec_config_thread_func(void *arg)
 	dprintk(1, "physical address: %x.%x.%x.%x, claim %d logical addresses\n",
 		cec_phys_addr_exp(adap->phys_addr), las->num_log_addrs);
 	las->log_addr_mask = 0;
+
+	if (adap->devnode.unregistered ||
+	    adap->phys_addr == CEC_PHYS_ADDR_INVALID || !las->num_log_addrs)
+		goto unconfigure;
 
 	if (las->log_addr_type[0] == CEC_LOG_ADDR_TYPE_UNREGISTERED)
 		goto configured;
@@ -1533,6 +1538,12 @@ configured:
 		las->log_addr_mask = 1 << las->log_addr[0];
 		for (i = 1; i < las->num_log_addrs; i++)
 			las->log_addr[i] = CEC_LOG_ADDR_INVALID;
+		if (!adap->devnode.unregistered &&
+		    las->log_addr_type[0] != CEC_LOG_ADDR_TYPE_UNREGISTERED &&
+		    (!adap->needs_hpd ||
+		     adap->phys_addr != CEC_PHYS_ADDR_INVALID))
+			WARN_ON(call_op(adap, adap_log_addr,
+					CEC_LOG_ADDR_INVALID));
 	}
 	for (i = las->num_log_addrs; i < CEC_MAX_LOG_ADDRS; i++)
 		las->log_addr[i] = CEC_LOG_ADDR_INVALID;
@@ -1583,7 +1594,7 @@ configured:
 		}
 	}
 	adap->kthread_config = NULL;
-	complete(&adap->config_completion);
+	complete_all(&adap->config_completion);
 	mutex_unlock(&adap->lock);
 	call_void_op(adap, configured);
 	return 0;
@@ -1595,7 +1606,7 @@ unconfigure:
 	adap->is_configuring = false;
 	adap->must_reconfigure = false;
 	adap->kthread_config = NULL;
-	complete(&adap->config_completion);
+	complete_all(&adap->config_completion);
 	mutex_unlock(&adap->lock);
 	return 0;
 }
@@ -1791,10 +1802,16 @@ int __cec_s_log_addrs(struct cec_adapter *adap,
 		return -ENODEV;
 
 	if (!log_addrs || log_addrs->num_log_addrs == 0) {
+		bool need_notify;
+
 		if (!adap->log_addrs.num_log_addrs)
 			return 0;
-		if (adap->is_configuring || adap->is_configured)
+		need_notify = !adap->is_configuring && !adap->is_configured;
+		if (!need_notify) {
 			cec_adap_unconfigure(adap);
+			if (adap->phys_addr == CEC_PHYS_ADDR_INVALID)
+				need_notify = true;
+		}
 		adap->log_addrs.num_log_addrs = 0;
 		for (i = 0; i < CEC_MAX_LOG_ADDRS; i++)
 			adap->log_addrs.log_addr[i] = CEC_LOG_ADDR_INVALID;
@@ -1802,6 +1819,11 @@ int __cec_s_log_addrs(struct cec_adapter *adap,
 		adap->log_addrs.vendor_id = CEC_VENDOR_ID_NONE;
 		adap->log_addrs.cec_version = CEC_OP_CEC_VERSION_2_0;
 		cec_adap_enable(adap);
+		if (need_notify && adap->is_enabled &&
+		    (!adap->needs_hpd ||
+		     adap->phys_addr != CEC_PHYS_ADDR_INVALID))
+			WARN_ON(call_op(adap, adap_log_addr,
+					CEC_LOG_ADDR_INVALID));
 		return 0;
 	}
 
@@ -1938,6 +1960,10 @@ int __cec_s_log_addrs(struct cec_adapter *adap,
 	log_addrs->log_addr_mask = adap->log_addrs.log_addr_mask;
 	adap->log_addrs = *log_addrs;
 	err = cec_adap_enable(adap);
+	if (!err && adap->is_enabled &&
+	    (!adap->needs_hpd || adap->phys_addr != CEC_PHYS_ADDR_INVALID) &&
+	    adap->log_addrs.log_addr_type[0] == CEC_LOG_ADDR_TYPE_UNREGISTERED)
+		WARN_ON(call_op(adap, adap_log_addr, CEC_LOG_ADDR_INVALID));
 	if (!err && adap->phys_addr != CEC_PHYS_ADDR_INVALID)
 		cec_claim_log_addrs(adap, block);
 	return err;

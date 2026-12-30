@@ -554,7 +554,9 @@ int histb_hdcp14_poll(struct histb_hdcp14 *hdcp, struct drm_connector *connector
 		hdcp->state = HDCP14_AUTHENTICATED;
 		break;
 	case HDCP14_AUTHENTICATED:
-		if (!(query & LOCAL_SECURE) || auth != AUTH_AUTHENTICATED ||
+		if ((intr & INTR_LINK_CHANGE) ||
+		    (hdcp14_read(hdcp, COPP_CTRL) & ENCRYPTION_INHIBIT) ||
+		    !(query & LOCAL_SECURE) || auth != AUTH_AUTHENTICATED ||
 		    !!(query & HDCP_REPEATER) != hdcp->repeater)
 			return hdcp14_fail(hdcp, -EAGAIN);
 		if (hdcp->repeater) {
@@ -590,9 +592,9 @@ int histb_hdcp14_poll(struct histb_hdcp14 *hdcp, struct drm_connector *connector
 		if (ret)
 			return hdcp14_fail(hdcp, ret);
 	}
-	/* Only this path can turn on encryption. */
+	/* The next poll verifies the live link and the inhibit readback together. */
 	hdcp14_update(hdcp, COPP_CTRL, ENCRYPTION_INHIBIT, 0);
-	return 1;
+	return 0;
 }
 
 MODULE_FIRMWARE(HDCP14_FIRMWARE);

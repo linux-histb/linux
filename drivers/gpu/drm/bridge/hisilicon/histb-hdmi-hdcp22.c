@@ -131,6 +131,7 @@ struct histb_hdcp22 {
 	u32 seq_m;
 	u8 receiver_id[HDCP_2_2_RECEIVER_ID_LEN];
 	u8 receiver_ids[HDCP_2_2_RECEIVER_IDS_MAX_LEN];
+	bool checking;
 	bool running;
 	bool receiver_checked;
 	bool repeater_ready;
@@ -167,10 +168,40 @@ static void hdcp22_disable_encryption(struct histb_hdcp22 *hdcp)
 	hdcp->encrypted = false;
 }
 
+bool histb_hdcp22_checking(struct histb_hdcp22 *hdcp)
+{
+	return hdcp && hdcp->checking;
+}
+
+static int hdcp22_finish_program(struct histb_hdcp22 *hdcp, int ret)
+{
+	struct histb_hdcp_io *io = hdcp->io;
+	int cleanup_ret;
+
+	hdcp->checking = false;
+	writel(readl(io->avcttpt) & ~AVCTTPT_CUPD_HW, io->avcttpt);
+	cleanup_ret = regmap_update_bits(io->peri, PERI_HDMITX_CTRL,
+					PERI_CUPD_DONE, 0);
+	if (!ret)
+		ret = cleanup_ret;
+	usleep_range(2000, 2500);
+	cleanup_ret = regmap_update_bits(io->peri, PERI_HDMITX_CTRL,
+					PERI_CUPD_START, 0);
+	if (!ret)
+		ret = cleanup_ret;
+	/* Close CPU PRAM access after the update, including all error paths. */
+	writel(readl(io->avcttpt) | AVCTTPT_PRAM_WR_LOCK |
+	       AVCTTPT_PRAM_RD_LOCK, io->avcttpt);
+	hdcp22_write(hdcp, HDCP22_INTR0, HDCP22_CCHK_DONE);
+	return ret;
+}
+
 void histb_hdcp22_stop(struct histb_hdcp22 *hdcp)
 {
 	if (!hdcp)
 		return;
+	if (hdcp->checking)
+		hdcp22_finish_program(hdcp, -ECANCELED);
 
 	hdcp22_disable_encryption(hdcp);
 	hdcp22_update(hdcp, HDCP22_CTL0, HDCP22_ENABLE, 0);
@@ -200,10 +231,9 @@ static int hdcp22_load_program(struct histb_hdcp22 *hdcp)
 {
 	const struct firmware *fw;
 	struct histb_hdcp_io *io = hdcp->io;
-	unsigned long timeout;
 	u32 value;
 	unsigned int i, retry;
-	int ret, cleanup_ret;
+	int ret;
 
 	ret = request_firmware(&fw, HDCP22_FIRMWARE, io->dev);
 	if (ret)
@@ -218,7 +248,7 @@ static int hdcp22_load_program(struct histb_hdcp22 *hdcp)
 	writel(value, io->avcttpt);
 	hdcp22_update(hdcp, HDCP22_SRST, HDCP22_LOGIC_RESET,
 		      HDCP22_LOGIC_RESET);
-	msleep(5);
+	usleep_range(5000, 5500);
 	hdcp22_update(hdcp, HDCP22_SRST, HDCP22_LOGIC_RESET, 0);
 	hdcp22_write(hdcp, HDCP22_INTR0, HDCP22_CCHK_DONE);
 	ret = regmap_update_bits(io->peri, PERI_HDMITX_CTRL,
@@ -226,9 +256,9 @@ static int hdcp22_load_program(struct histb_hdcp22 *hdcp)
 				 PERI_CUPD_START);
 	if (ret)
 		goto cleanup;
-	msleep(2);
+	usleep_range(2000, 2500);
 	writel(readl(io->avcttpt) | AVCTTPT_CUPD_HW, io->avcttpt);
-	msleep(2);
+	usleep_range(2000, 2500);
 
 	for (i = 0; i < fw->size; i++) {
 		for (retry = 0; retry < 5; retry++) {
@@ -250,60 +280,49 @@ static int hdcp22_load_program(struct histb_hdcp22 *hdcp)
 	}
 
 	writel(readl(io->avcttpt) & ~AVCTTPT_CUPD_HW, io->avcttpt);
-	msleep(2);
+	usleep_range(2000, 2500);
 	ret = regmap_update_bits(io->peri, PERI_HDMITX_CTRL,
 				 PERI_CUPD_DONE, PERI_CUPD_DONE);
 	if (ret)
 		goto cleanup;
-	msleep(2);
+	usleep_range(2000, 2500);
 
-	/* BSP allows 3000 polls at 5ms for the hardware code checker. */
-	timeout = jiffies + msecs_to_jiffies(15000);
-	for (;;) {
-		ret = regmap_read(io->peri, PERI_HDMITX_CTRL, &value);
-		if (ret)
-			break;
-		if (value & PERI_CCHK_DONE) {
-			u8 status = hdcp22_read(hdcp, HDCP22_AUTH_STAT);
-
-			if (!(hdcp22_read(hdcp, HDCP22_INTR0) &
-			      HDCP22_CCHK_DONE) || !(status & HDCP22_CCHK_DONE))
-				ret = -EIO;
-			else if (status & HDCP22_CCHK_FAIL)
-				ret = -EKEYREJECTED;
-			if (ret)
-				dev_err_ratelimited(io->dev,
-					"HDCP 2.2 code-check failed: peri=%08x intr=%02x auth=%02x\n",
-					value, hdcp22_read(hdcp, HDCP22_INTR0), status);
-			break;
-		}
-		if (time_after_eq(jiffies, timeout)) {
-			ret = -ETIMEDOUT;
-			dev_err_ratelimited(io->dev,
-				"HDCP 2.2 code-check timeout: peri=%08x\n", value);
-			break;
-		}
-		msleep(5);
-	}
+	/* Poll from delayed work so the 15s check never monopolizes DRM or DDC. */
+	hdcp->checking = true;
+	hdcp->deadline = jiffies + msecs_to_jiffies(15000);
+	ret = -EINPROGRESS;
+	goto release;
 
 cleanup:
-	writel(readl(io->avcttpt) & ~AVCTTPT_CUPD_HW, io->avcttpt);
-	cleanup_ret = regmap_update_bits(io->peri, PERI_HDMITX_CTRL,
-					PERI_CUPD_DONE, 0);
-	if (!ret)
-		ret = cleanup_ret;
-	msleep(2);
-	cleanup_ret = regmap_update_bits(io->peri, PERI_HDMITX_CTRL,
-					PERI_CUPD_START, 0);
-	if (!ret)
-		ret = cleanup_ret;
-	/* Close CPU PRAM access after the update, including all error paths. */
-	writel(readl(io->avcttpt) | AVCTTPT_PRAM_WR_LOCK |
-	       AVCTTPT_PRAM_RD_LOCK, io->avcttpt);
-	hdcp22_write(hdcp, HDCP22_INTR0, HDCP22_CCHK_DONE);
+	ret = hdcp22_finish_program(hdcp, ret);
 release:
 	release_firmware(fw);
 	return ret;
+}
+
+static int hdcp22_check_program(struct histb_hdcp22 *hdcp)
+{
+	struct histb_hdcp_io *io = hdcp->io;
+	u32 value;
+	u8 status;
+	int ret;
+
+	ret = regmap_read(io->peri, PERI_HDMITX_CTRL, &value);
+	if (ret)
+		return hdcp22_finish_program(hdcp, ret);
+	if (!(value & PERI_CCHK_DONE)) {
+		if (time_before(jiffies, hdcp->deadline))
+			return -EINPROGRESS;
+		return hdcp22_finish_program(hdcp, -ETIMEDOUT);
+	}
+
+	status = hdcp22_read(hdcp, HDCP22_AUTH_STAT);
+	if (!(hdcp22_read(hdcp, HDCP22_INTR0) & HDCP22_CCHK_DONE) ||
+	    !(status & HDCP22_CCHK_DONE))
+		ret = -EIO;
+	else if (status & HDCP22_CCHK_FAIL)
+		ret = -EKEYREJECTED;
+	return hdcp22_finish_program(hdcp, ret);
 }
 
 struct histb_hdcp22 *histb_hdcp22_create(struct histb_hdcp_io *io)
@@ -354,7 +373,7 @@ static int hdcp22_sink_capable(struct histb_hdcp22 *hdcp)
 	hdcp22_write(hdcp, DDC_DIN_CNT1, 1);
 	hdcp22_write(hdcp, DDC_CMD, 0x39);
 	hdcp22_write(hdcp, DDC_CMD, 0x32);
-	msleep(2);
+	usleep_range(2000, 2500);
 	for (;;) {
 		status = hdcp22_read(hdcp, DDC_STATUS);
 		if (status & (BIT(5) | BIT(6))) {
@@ -389,11 +408,16 @@ int histb_hdcp22_start(struct histb_hdcp22 *hdcp)
 	unsigned int i;
 	int ret;
 
-	histb_hdcp22_stop(hdcp);
-	ret = hdcp22_sink_capable(hdcp);
-	if (ret)
-		return hdcp22_fail(hdcp, ret);
-	ret = hdcp22_load_program(hdcp);
+	if (hdcp->checking) {
+		ret = hdcp22_check_program(hdcp);
+	} else {
+		histb_hdcp22_stop(hdcp);
+		ret = hdcp22_sink_capable(hdcp);
+		if (!ret)
+			ret = hdcp22_load_program(hdcp);
+	}
+	if (ret == -EINPROGRESS)
+		return ret;
 	if (ret)
 		return hdcp22_fail(hdcp, ret);
 
@@ -636,7 +660,8 @@ int histb_hdcp22_poll(struct histb_hdcp22 *hdcp, struct drm_connector *connector
 
 	if (hdcp->encrypted) {
 		if (status != 0x81 || state != 0x2b ||
-		    !(hdcp22_read(hdcp, HDCP22_CTL0) & HDCP22_ENCRYPT))
+		    !(hdcp22_read(hdcp, HDCP22_CTL0) & HDCP22_ENCRYPT) ||
+		    (hdcp22_read(hdcp, TPI_COPP_DATA2) & HDCP22_TPI_ENCRYPT_DISABLE))
 			return hdcp22_fail(hdcp, -EIO);
 		return 1;
 	}
@@ -648,8 +673,9 @@ int histb_hdcp22_poll(struct histb_hdcp22 *hdcp, struct drm_connector *connector
 			return hdcp22_fail(hdcp, -EIO);
 		hdcp22_update(hdcp, HDCP22_CTL0, HDCP22_ENCRYPT, HDCP22_ENCRYPT);
 		hdcp22_update(hdcp, TPI_COPP_DATA2, HDCP22_TPI_ENCRYPT_DISABLE, 0);
+		/* Confirm both encryption gates on a subsequent hardware poll. */
 		hdcp->encrypted = true;
-		return 1;
+		return 0;
 	}
 	if (time_after_eq(jiffies, hdcp->deadline))
 		return hdcp22_fail(hdcp, -ETIMEDOUT);

@@ -2,3 +2,5 @@
 
 obj-$(CONFIG_DRM_HISI_HISTB_HDMI) += histb-hdmi.o histb-hdmi-mv310.o
 histb-hdmi-y := histb-hdmi-drv.o histb-hdmi-hdcp14.o histb-hdmi-hdcp22.o
+histb-hdmi-mv310-y := histb-hdmi-mv310-drv.o histb-hdmi-mv310-phy.o \
+		      histb-hdmi-mv310-cec.o histb-hdmi-mv310-hdcp.o

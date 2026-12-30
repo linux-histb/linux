@@ -32,6 +32,7 @@
 #include <linux/usb/quirks.h>
 #include <linux/usb/hcd.h>
 
+#include "phy.h"
 #include "usb.h"
 
 
@@ -1638,6 +1639,9 @@ int usb_suspend(struct device *dev, pm_message_t msg)
 
 	if (udev->quirks & USB_QUIRK_DISCONNECT_SUSPEND)
 		usb_port_disable(udev);
+	else if (IS_REACHABLE(CONFIG_PHY_HI3798MV310_USB2) && udev->parent &&
+		 udev->do_remote_wakeup && udev->state == USB_STATE_SUSPENDED)
+		usb_phy_roothub_gk6323_wakeup(udev);
 
 	return 0;
 }

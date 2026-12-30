@@ -665,6 +665,9 @@ static int hub_ext_port_status(struct usb_hub *hub, int port1, int type,
 
 			connect_change = *change & USB_PORT_STAT_C_CONNECTION;
 			connect = *status & USB_PORT_STAT_CONNECTION;
+			if (port1 == 1)
+				usb_phy_roothub_gk6323_activity(hcd->phy_roothub,
+								hcd->rsrc_start, connect);
 			if (connect_change && connect)
 				usb_phy_roothub_notify_connect(hcd->phy_roothub, port1 - 1);
 			else if (connect_change)

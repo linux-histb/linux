@@ -20,6 +20,7 @@
 
 #include <linux/usb/hcd.h>
 #include <linux/usb/ch11.h>
+#include <linux/soc/hisilicon/gk6323-usb2-role.h>
 
 #include "core.h"
 #include "hcd.h"
@@ -112,6 +113,7 @@ static void dwc2_handle_otg_intr(struct dwc2_hsotg *hsotg)
 				udelay(5);
 			}
 			dwc2_hsotg_disconnect(hsotg);
+			gk6323_usb2_gadget_activity(hsotg->phy, false);
 		}
 
 		if (hsotg->op_state == OTG_STATE_B_HOST) {
@@ -310,11 +312,16 @@ static void dwc2_handle_session_req_intr(struct dwc2_hsotg *hsotg)
 						"exit power_down failed\n");
 			}
 
-			/* Exit gadget mode clock gating. */
+			/* Exit gadget mode clock gating (or L2 without clock gating). */
 			if (hsotg->params.power_down ==
-			    DWC2_POWER_DOWN_PARAM_NONE && hsotg->bus_suspended &&
-			    !hsotg->params.no_clock_gating)
-				dwc2_gadget_exit_clock_gating(hsotg, 0);
+			    DWC2_POWER_DOWN_PARAM_NONE) {
+				if (hsotg->bus_suspended &&
+				    !hsotg->params.no_clock_gating)
+					dwc2_gadget_exit_clock_gating(hsotg, 0);
+				else if (hsotg->params.no_clock_gating &&
+					 hsotg->lx_state == DWC2_L2)
+					hsotg->lx_state = DWC2_L0;
+			}
 		}
 
 		/*
@@ -422,11 +429,14 @@ static void dwc2_handle_wakeup_detected_intr(struct dwc2_hsotg *hsotg)
 	dev_dbg(hsotg->dev, "%s lxstate = %d\n", __func__, hsotg->lx_state);
 
 	if (hsotg->lx_state == DWC2_L1) {
+		if (dwc2_is_device_mode(hsotg))
+			gk6323_usb2_gadget_activity(hsotg->phy, true);
 		dwc2_wakeup_from_lpm_l1(hsotg, false);
 		return;
 	}
 
 	if (dwc2_is_device_mode(hsotg)) {
+		gk6323_usb2_gadget_activity(hsotg->phy, true);
 		dev_dbg(hsotg->dev, "DSTS=0x%0x\n",
 			dwc2_readl(hsotg, DSTS));
 		if (hsotg->lx_state == DWC2_L2) {
@@ -443,11 +453,17 @@ static void dwc2_handle_wakeup_detected_intr(struct dwc2_hsotg *hsotg)
 				call_gadget(hsotg, resume);
 			}
 
-			/* Exit gadget mode clock gating. */
+			/* Exit gadget mode clock gating (or L2 without clock gating). */
 			if (hsotg->params.power_down ==
-			    DWC2_POWER_DOWN_PARAM_NONE && hsotg->bus_suspended &&
-			    !hsotg->params.no_clock_gating)
-				dwc2_gadget_exit_clock_gating(hsotg, 0);
+			    DWC2_POWER_DOWN_PARAM_NONE) {
+				if (hsotg->bus_suspended &&
+				    !hsotg->params.no_clock_gating) {
+					dwc2_gadget_exit_clock_gating(hsotg, 0);
+				} else if (hsotg->params.no_clock_gating) {
+					hsotg->lx_state = DWC2_L0;
+					call_gadget(hsotg, resume);
+				}
+			}
 		} else {
 			/* Change to L0 state */
 			hsotg->lx_state = DWC2_L0;
@@ -463,9 +479,13 @@ static void dwc2_handle_wakeup_detected_intr(struct dwc2_hsotg *hsotg)
 			}
 
 			if (hsotg->params.power_down ==
-			    DWC2_POWER_DOWN_PARAM_NONE && hsotg->bus_suspended &&
-			    !hsotg->params.no_clock_gating)
-				dwc2_host_exit_clock_gating(hsotg, 1);
+			    DWC2_POWER_DOWN_PARAM_NONE) {
+				if (hsotg->bus_suspended &&
+				    !hsotg->params.no_clock_gating)
+					dwc2_host_exit_clock_gating(hsotg, 1);
+				else if (hsotg->params.no_clock_gating)
+					hsotg->lx_state = DWC2_L0;
+			}
 
 			/*
 			 * If we've got this quirk then the PHY is stuck upon

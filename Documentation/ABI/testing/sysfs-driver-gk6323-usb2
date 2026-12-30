@@ -1,0 +1,23 @@
+What:		/sys/bus/platform/devices/.../automatic_role
+Date:		December 2026
+Description:
+		Available on a GK6323 USB2 PHY with a data role switch.
+		Writing 1 requests the factory-style automatic owner
+		selection for the shared data pair. Writing 0 returns
+		control to the USB role switch without changing the role.
+		The default is 0. Manual role changes return EBUSY while
+		automatic selection is enabled.
+
+		Host and gadget inactivity are checked after 1500 ms
+		and 1000 ms respectively. Initial activation and system
+		resume start with a 3000 ms wait. The role switch routes
+		data only. It does not control connector VBUS.
+
+What:		/sys/bus/platform/devices/.../role_activity
+Date:		December 2026
+Description:
+		Read-only activity inputs for the GK6323 role policy. OHCI
+		and EHCI report root port zero connection state separately.
+		The gadget value is set on USB reset and cleared on early
+		suspend. Activity is reported in both manual and automatic
+		mode.

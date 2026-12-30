@@ -11,12 +11,17 @@
 #include <linux/list.h>
 #include <linux/phy/phy.h>
 #include <linux/of.h>
+#include <linux/soc/hisilicon/gk6323-usb2-role.h>
+#include <linux/usb.h>
+#include <linux/usb/hcd.h>
 
 #include "phy.h"
 
 struct usb_phy_roothub {
 	struct phy		*phy;
 	struct list_head	list;
+	bool			suspended;
+	bool			exited;
 };
 
 /* Allocate the roothub_entry by specific name of phy */
@@ -167,7 +172,7 @@ static int usb_phy_roothub_init_state(struct usb_phy_roothub *phy_roothub,
 	head = &phy_roothub->list;
 
 	list_for_each_entry(roothub_entry, head, list) {
-		if (resume && usb_phy_roothub_keep_init(roothub_entry))
+		if (resume && !roothub_entry->exited)
 			continue;
 		err = phy_init(roothub_entry->phy);
 		if (err)
@@ -178,7 +183,7 @@ static int usb_phy_roothub_init_state(struct usb_phy_roothub *phy_roothub,
 
 err_exit_phys:
 	list_for_each_entry_continue_reverse(roothub_entry, head, list) {
-		if (!resume || !usb_phy_roothub_keep_init(roothub_entry))
+		if (!resume || roothub_entry->exited)
 			phy_exit(roothub_entry->phy);
 	}
 
@@ -206,9 +211,15 @@ static int usb_phy_roothub_exit_state(struct usb_phy_roothub *phy_roothub,
 	list_for_each_entry(roothub_entry, head, list) {
 		if (suspend && usb_phy_roothub_keep_init(roothub_entry))
 			continue;
+		if (!suspend && roothub_entry->exited) {
+			roothub_entry->exited = false;
+			continue;
+		}
 		err = phy_exit(roothub_entry->phy);
 		if (err)
 			ret = err;
+		else if (suspend)
+			roothub_entry->exited = true;
 	}
 
 	return ret;
@@ -321,6 +332,32 @@ int usb_phy_roothub_notify_disconnect(struct usb_phy_roothub *phy_roothub, int p
 }
 EXPORT_SYMBOL_GPL(usb_phy_roothub_notify_disconnect);
 
+void usb_phy_roothub_gk6323_wakeup(struct usb_device *udev)
+{
+	struct usb_hcd *hcd = bus_to_hcd(udev->bus);
+	struct usb_phy_roothub *entry;
+
+	if (!hcd->phy_roothub)
+		return;
+
+	/* Devices behind a hub share the same physical wake input. */
+	while (udev->parent->parent)
+		udev = udev->parent;
+	list_for_each_entry(entry, &hcd->phy_roothub->list, list)
+		gk6323_usb2_wake_port(entry->phy, udev->portnum - 1);
+}
+
+void usb_phy_roothub_gk6323_activity(struct usb_phy_roothub *phy_roothub,
+				     resource_size_t controller, bool connected)
+{
+	struct usb_phy_roothub *entry;
+
+	if (!phy_roothub)
+		return;
+	list_for_each_entry(entry, &phy_roothub->list, list)
+		gk6323_usb2_host_activity(entry->phy, controller, connected);
+}
+
 int usb_phy_roothub_power_on(struct usb_phy_roothub *phy_roothub)
 {
 	struct usb_phy_roothub *roothub_entry;
@@ -348,22 +385,36 @@ err_out:
 }
 EXPORT_SYMBOL_GPL(usb_phy_roothub_power_on);
 
-void usb_phy_roothub_power_off(struct usb_phy_roothub *phy_roothub)
+static void __usb_phy_roothub_power_off(struct usb_phy_roothub *phy_roothub)
 {
 	struct usb_phy_roothub *roothub_entry;
-
-	if (!phy_roothub)
-		return;
 
 	list_for_each_entry_reverse(roothub_entry, &phy_roothub->list, list)
 		phy_power_off(roothub_entry->phy);
 }
+
+void usb_phy_roothub_power_off(struct usb_phy_roothub *phy_roothub)
+{
+	if (!phy_roothub || phy_roothub->suspended)
+		return;
+
+	__usb_phy_roothub_power_off(phy_roothub);
+}
 EXPORT_SYMBOL_GPL(usb_phy_roothub_power_off);
+
+bool usb_phy_roothub_is_suspended(struct usb_phy_roothub *phy_roothub)
+{
+	return phy_roothub && phy_roothub->suspended;
+}
 
 int usb_phy_roothub_suspend(struct device *controller_dev,
 			    struct usb_phy_roothub *phy_roothub)
 {
-	usb_phy_roothub_power_off(phy_roothub);
+	if (!phy_roothub || phy_roothub->suspended)
+		return 0;
+
+	__usb_phy_roothub_power_off(phy_roothub);
+	phy_roothub->suspended = true;
 
 	/* keep the PHYs initialized so the device can wake up the system */
 	if (device_may_wakeup(controller_dev))
@@ -376,21 +427,31 @@ EXPORT_SYMBOL_GPL(usb_phy_roothub_suspend);
 int usb_phy_roothub_resume(struct device *controller_dev,
 			   struct usb_phy_roothub *phy_roothub)
 {
+	struct usb_phy_roothub *roothub_entry;
 	int err;
 
+	if (!phy_roothub || !phy_roothub->suspended)
+		return 0;
+
 	/* Reacquire only the init references actually dropped during suspend. */
-	if (!device_may_wakeup(controller_dev)) {
-		err = usb_phy_roothub_init_state(phy_roothub, true);
-		if (err)
-			return err;
-	}
+	err = usb_phy_roothub_init_state(phy_roothub, true);
+	if (err)
+		return err;
 
 	err = usb_phy_roothub_power_on(phy_roothub);
 
-	/* Undo only newly acquired references; retained CV200 refs stay owned. */
-	if (err && !device_may_wakeup(controller_dev))
-		usb_phy_roothub_exit_state(phy_roothub, true);
+	/* Undo only newly acquired references; retained refs stay owned. */
+	if (err) {
+		list_for_each_entry_reverse(roothub_entry, &phy_roothub->list, list) {
+			if (roothub_entry->exited)
+				phy_exit(roothub_entry->phy);
+		}
+		return err;
+	}
 
-	return err;
+	list_for_each_entry(roothub_entry, &phy_roothub->list, list)
+		roothub_entry->exited = false;
+	phy_roothub->suspended = false;
+	return 0;
 }
 EXPORT_SYMBOL_GPL(usb_phy_roothub_resume);

@@ -22,6 +22,7 @@
 #include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/slab.h>
+#include <linux/soc/hisilicon/gk6323-usb2-role.h>
 
 #include <linux/usb/ch9.h>
 #include <linux/usb/gadget.h>
@@ -3740,27 +3741,36 @@ irq_retry:
 
 	gintsts &= gintmsk;
 
-	if (gintsts & GINTSTS_RESETDET) {
-		dev_dbg(hsotg->dev, "%s: USBRstDet\n", __func__);
-
-		dwc2_writel(hsotg, GINTSTS_RESETDET, GINTSTS);
-
-		/* This event must be used only if controller is suspended */
-		if (hsotg->in_ppd && hsotg->lx_state == DWC2_L2)
-			dwc2_exit_partial_power_down(hsotg, 0, true);
-
-		/* Exit gadget mode clock gating. */
-		if (hsotg->params.power_down ==
-		    DWC2_POWER_DOWN_PARAM_NONE && hsotg->bus_suspended &&
-		    !hsotg->params.no_clock_gating)
-			dwc2_gadget_exit_clock_gating(hsotg, 0);
-
-		hsotg->lx_state = DWC2_L0;
-	}
+	if (gintsts & (GINTSTS_USBRST | GINTSTS_RESETDET))
+		gk6323_usb2_gadget_activity(hsotg->phy, true);
+	else if (gintsts & GINTSTS_ERLYSUSP)
+		gk6323_usb2_gadget_activity(hsotg->phy, false);
 
 	if (gintsts & (GINTSTS_USBRST | GINTSTS_RESETDET)) {
-		u32 usb_status = dwc2_readl(hsotg, GOTGCTL);
-		u32 connected = hsotg->connected;
+		bool was_inactive = hsotg->lx_state != DWC2_L0;
+		u32 usb_status;
+		u32 connected;
+
+		if (gintsts & GINTSTS_RESETDET) {
+			dev_dbg(hsotg->dev, "%s: USBRstDet\n", __func__);
+
+			dwc2_writel(hsotg, GINTSTS_RESETDET, GINTSTS);
+
+			/* This event must be used only if controller is suspended */
+			if (hsotg->in_ppd && hsotg->lx_state == DWC2_L2)
+				dwc2_exit_partial_power_down(hsotg, 0, true);
+
+			/* Exit gadget mode clock gating. */
+			if (hsotg->params.power_down ==
+			    DWC2_POWER_DOWN_PARAM_NONE && hsotg->bus_suspended &&
+			    !hsotg->params.no_clock_gating)
+				dwc2_gadget_exit_clock_gating(hsotg, 0);
+
+			hsotg->lx_state = DWC2_L0;
+		}
+
+		usb_status = dwc2_readl(hsotg, GOTGCTL);
+		connected = hsotg->connected;
 
 		dev_dbg(hsotg->dev, "%s: USBRst\n", __func__);
 		dev_dbg(hsotg->dev, "GNPTXSTS=%08x\n",
@@ -3774,7 +3784,8 @@ irq_retry:
 		/* Reset device address to zero */
 		dwc2_clear_bit(hsotg, DCFG, DCFG_DEVADDR_MASK);
 
-		if (usb_status & GOTGCTL_BSESVLD && connected)
+		if ((usb_status & GOTGCTL_BSESVLD) &&
+		    (connected || was_inactive || hsotg->lx_state != DWC2_L0))
 			dwc2_hsotg_core_init_disconnected(hsotg, true);
 	}
 
@@ -4580,6 +4591,8 @@ static int dwc2_hsotg_udc_start(struct usb_gadget *gadget,
 		ret = dwc2_lowlevel_hw_enable(hsotg);
 		if (ret)
 			goto err;
+		if (!hsotg->role_sw)
+			dwc2_force_dr_mode(hsotg);
 	}
 
 	if (!IS_ERR_OR_NULL(hsotg->uphy))
@@ -4644,6 +4657,8 @@ static int dwc2_hsotg_udc_stop(struct usb_gadget *gadget)
 
 	spin_unlock_irqrestore(&hsotg->lock, flags);
 
+	gk6323_usb2_gadget_activity(hsotg->phy, false);
+
 	if (!IS_ERR_OR_NULL(hsotg->uphy))
 		otg_set_peripheral(hsotg->uphy->otg, NULL);
 
@@ -4703,10 +4718,15 @@ static int dwc2_hsotg_pullup(struct usb_gadget *gadget, int is_on)
 	/* Don't modify pullup state while in host mode */
 	if (hsotg->op_state != OTG_STATE_B_PERIPHERAL) {
 		hsotg->enabled = is_on;
+		if (!is_on)
+			gk6323_usb2_gadget_activity(hsotg->phy, false);
 		return 0;
 	}
 
 	spin_lock_irqsave(&hsotg->lock, flags);
+	if (hsotg->params.power_down == DWC2_POWER_DOWN_PARAM_NONE &&
+	    hsotg->bus_suspended && !hsotg->params.no_clock_gating)
+		dwc2_gadget_exit_clock_gating(hsotg, 0);
 	if (hsotg->in_ppd) {
 		ret = dwc2_exit_partial_power_down(hsotg, 0, true);
 		if (ret) {
@@ -4721,11 +4741,14 @@ static int dwc2_hsotg_pullup(struct usb_gadget *gadget, int is_on)
 		dwc2_enable_acg(hsotg);
 		dwc2_hsotg_core_connect(hsotg);
 	} else {
+		gk6323_usb2_gadget_disconnect(hsotg->phy, gadget->state == USB_STATE_CONFIGURED);
 		dwc2_hsotg_core_disconnect(hsotg);
 		dwc2_hsotg_disconnect(hsotg);
 		hsotg->enabled = 0;
 	}
 
+	hsotg->bus_suspended = false;
+	hsotg->lx_state = DWC2_L0;
 	hsotg->gadget.speed = USB_SPEED_UNKNOWN;
 exit:
 	spin_unlock_irqrestore(&hsotg->lock, flags);
@@ -4742,9 +4765,12 @@ static int dwc2_hsotg_vbus_session(struct usb_gadget *gadget, int is_active)
 	spin_lock_irqsave(&hsotg->lock, flags);
 
 	/*
-	 * If controller is in partial power down state, it must exit from
-	 * that state before being initialized / de-initialized
+	 * If controller is in partial power down or clock-gated state, exit
+	 * before being initialized / de-initialized.
 	 */
+	if (hsotg->params.power_down == DWC2_POWER_DOWN_PARAM_NONE &&
+	    hsotg->bus_suspended && !hsotg->params.no_clock_gating)
+		dwc2_gadget_exit_clock_gating(hsotg, 0);
 	if (hsotg->lx_state == DWC2_L2 && hsotg->in_ppd)
 		/*
 		 * No need to check the return value as
@@ -4762,9 +4788,12 @@ static int dwc2_hsotg_vbus_session(struct usb_gadget *gadget, int is_active)
 			dwc2_hsotg_core_connect(hsotg);
 		}
 	} else {
+		gk6323_usb2_gadget_activity(hsotg->phy, false);
 		dwc2_hsotg_core_disconnect(hsotg);
 		dwc2_hsotg_disconnect(hsotg);
 	}
+	hsotg->bus_suspended = false;
+	hsotg->lx_state = DWC2_L0;
 
 	spin_unlock_irqrestore(&hsotg->lock, flags);
 	return 0;
@@ -5126,7 +5155,7 @@ int dwc2_hsotg_suspend(struct dwc2_hsotg *hsotg)
 {
 	unsigned long flags;
 
-	if (hsotg->lx_state != DWC2_L0)
+	if (hsotg->lx_state != DWC2_L0 && hsotg->lx_state != DWC2_L1)
 		return 0;
 
 	if (hsotg->driver) {
@@ -5136,10 +5165,14 @@ int dwc2_hsotg_suspend(struct dwc2_hsotg *hsotg)
 			 hsotg->driver->driver.name);
 
 		spin_lock_irqsave(&hsotg->lock, flags);
+		if (hsotg->lx_state == DWC2_L1)
+			dwc2_clear_bit(hsotg, PCGCTL, PCGCTL_ENBL_SLEEP_GATING);
+		gk6323_usb2_gadget_activity(hsotg->phy, false);
 		if (hsotg->enabled)
 			dwc2_hsotg_core_disconnect(hsotg);
 		dwc2_hsotg_disconnect(hsotg);
 		hsotg->gadget.speed = USB_SPEED_UNKNOWN;
+		hsotg->lx_state = DWC2_L0;
 		spin_unlock_irqrestore(&hsotg->lock, flags);
 
 		for (ep = 1; ep < hsotg->num_of_eps; ep++) {
@@ -5151,6 +5184,35 @@ int dwc2_hsotg_suspend(struct dwc2_hsotg *hsotg)
 	}
 
 	return 0;
+}
+
+void dwc2_hsotg_power_loss_recover(struct dwc2_hsotg *hsotg)
+{
+	unsigned long flags;
+	int ep;
+
+	spin_lock_irqsave(&hsotg->lock, flags);
+	gk6323_usb2_gadget_activity(hsotg->phy, false);
+	if (hsotg->driver) {
+		dwc2_hsotg_disconnect(hsotg);
+		hsotg->gadget.speed = USB_SPEED_UNKNOWN;
+	}
+	hsotg->hibernated = 0;
+	hsotg->in_ppd = 0;
+	hsotg->bus_suspended = false;
+	hsotg->gr_backup.valid = false;
+	hsotg->dr_backup.valid = false;
+	hsotg->lx_state = DWC2_L0;
+	spin_unlock_irqrestore(&hsotg->lock, flags);
+
+	if (hsotg->driver) {
+		for (ep = 1; ep < hsotg->num_of_eps; ep++) {
+			if (hsotg->eps_in[ep])
+				dwc2_hsotg_ep_disable_lock(&hsotg->eps_in[ep]->ep);
+			if (hsotg->eps_out[ep])
+				dwc2_hsotg_ep_disable_lock(&hsotg->eps_out[ep]->ep);
+		}
+	}
 }
 
 int dwc2_hsotg_resume(struct dwc2_hsotg *hsotg)

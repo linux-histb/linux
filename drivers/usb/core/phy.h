@@ -8,7 +8,10 @@
 #ifndef __USB_CORE_PHY_H_
 #define __USB_CORE_PHY_H_
 
+enum phy_mode;
+
 struct device;
+struct usb_device;
 struct usb_phy_roothub;
 
 struct usb_phy_roothub *usb_phy_roothub_alloc(struct device *dev);
@@ -24,7 +27,11 @@ int usb_phy_roothub_notify_connect(struct usb_phy_roothub *phy_roothub, int port
 int usb_phy_roothub_notify_disconnect(struct usb_phy_roothub *phy_roothub, int port);
 int usb_phy_roothub_power_on(struct usb_phy_roothub *phy_roothub);
 void usb_phy_roothub_power_off(struct usb_phy_roothub *phy_roothub);
+void usb_phy_roothub_gk6323_wakeup(struct usb_device *udev);
+void usb_phy_roothub_gk6323_activity(struct usb_phy_roothub *phy_roothub,
+				     resource_size_t controller, bool connected);
 
+bool usb_phy_roothub_is_suspended(struct usb_phy_roothub *phy_roothub);
 int usb_phy_roothub_suspend(struct device *controller_dev,
 			    struct usb_phy_roothub *phy_roothub);
 int usb_phy_roothub_resume(struct device *controller_dev,

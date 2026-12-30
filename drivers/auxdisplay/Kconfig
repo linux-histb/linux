@@ -476,6 +476,17 @@ config LINEDISP
 	  This is the core support for single-line character displays, to be
 	  selected by drivers that use it.
 
+config GK6323_KEYLED
+	tristate "Goke GK6323V100C CT1642 front panel"
+	depends on (ARCH_GOKE || COMPILE_TEST) && OF && HAS_IOMEM && INPUT
+	select BITREVERSE
+	select LINEDISP
+	help
+	  Enable the four-digit seven-segment display and optional
+	  push buttons connected to the GK6323V100C KeyLED controller.
+	  The display uses the line display class. Buttons are reported
+	  through the input subsystem.
+
 config IMG_ASCII_LCD
 	tristate "Imagination Technologies ASCII LCD Display"
 	depends on HAS_IOMEM

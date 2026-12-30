@@ -86,6 +86,7 @@ enum hix5hd2_i2c_variant_flags {
 
 struct hix5hd2_i2c_variant {
 	unsigned long flags;
+	u32 extra_irqs;
 	int (*system_suspend)(struct device *dev);
 	int (*system_resume)(struct device *dev);
 };
@@ -141,6 +142,16 @@ static const struct hix5hd2_i2c_variant hix5hd2_i2c_cv200_variant = {
 	.system_resume = hix5hd2_i2c_system_resume_cv200,
 };
 
+static const struct hix5hd2_i2c_variant gk6323_i2c_variant = {
+	.flags = HIX5HD2_I2C_HAS_RESET |
+		 HIX5HD2_I2C_CLEAR_IRQ_ON_RUNTIME_SUSPEND |
+		 HIX5HD2_I2C_LOG_CLOCK_ERRORS |
+		 HIX5HD2_I2C_PROPAGATE_RESET_ERRORS,
+	.extra_irqs = I2C_UNMASK_ARBITRATE,
+	.system_suspend = hix5hd2_i2c_system_suspend_cv200,
+	.system_resume = hix5hd2_i2c_system_resume_cv200,
+};
+
 static const struct hix5hd2_i2c_variant hix5hd2_i2c_generic_variant = {
 	.system_suspend = hix5hd2_i2c_system_suspend_noop,
 	.system_resume = hix5hd2_i2c_system_resume_noop,
@@ -167,9 +178,11 @@ static void hix5hd2_i2c_disable_irq(struct hix5hd2_i2c_priv *priv)
 
 static void hix5hd2_i2c_enable_irq(struct hix5hd2_i2c_priv *priv)
 {
-	writel_relaxed(I2C_ENABLE | I2C_UNMASK_ALL |
-		       (priv->force_polling ? 0 : I2C_UNMASK_TOTAL),
-		       priv->regs + HIX5I2C_CTRL);
+	u32 ctrl = I2C_ENABLE | I2C_UNMASK_ALL | priv->variant->extra_irqs;
+
+	if (!priv->force_polling)
+		ctrl |= I2C_UNMASK_TOTAL;
+	writel_relaxed(ctrl, priv->regs + HIX5I2C_CTRL);
 }
 
 /* Keep the first failed peripheral transaction diagnosable on deployed boards. */
@@ -604,18 +617,25 @@ static int hix5hd2_i2c_probe(struct platform_device *pdev)
 	if (irq < 0)
 		return irq;
 
-	priv->clk = devm_clk_get_enabled(&pdev->dev, NULL);
+	priv->clk = devm_clk_get(&pdev->dev, NULL);
 	if (IS_ERR(priv->clk)) {
-		dev_err(&pdev->dev, "cannot enable clock\n");
+		dev_err(&pdev->dev, "cannot get clock\n");
 		return PTR_ERR(priv->clk);
+	}
+	ret = clk_prepare_enable(priv->clk);
+	if (ret) {
+		dev_err(&pdev->dev, "cannot enable clock\n");
+		return ret;
 	}
 
 	if (priv->variant->flags & HIX5HD2_I2C_HAS_RESET) {
 		priv->rst = devm_reset_control_get_optional_exclusive_deasserted(
 			&pdev->dev, NULL);
-		if (IS_ERR(priv->rst))
-			return dev_err_probe(&pdev->dev, PTR_ERR(priv->rst),
-					     "cannot deassert reset\n");
+		if (IS_ERR(priv->rst)) {
+			ret = dev_err_probe(&pdev->dev, PTR_ERR(priv->rst),
+					    "cannot deassert reset\n");
+			goto err_clk;
+		}
 	}
 
 	strscpy(priv->adap.name, "hix5hd2-i2c", sizeof(priv->adap.name));
@@ -637,7 +657,7 @@ static int hix5hd2_i2c_probe(struct platform_device *pdev)
 			       IRQF_NO_SUSPEND, dev_name(&pdev->dev), priv);
 	if (ret != 0) {
 		dev_err(&pdev->dev, "cannot request HS-I2C IRQ %d\n", irq);
-		return ret;
+		goto err_clk;
 	}
 
 	pm_runtime_set_autosuspend_delay(priv->dev, MSEC_PER_SEC);
@@ -652,9 +672,21 @@ static int hix5hd2_i2c_probe(struct platform_device *pdev)
 	return ret;
 
 err_runtime:
+	pm_runtime_dont_use_autosuspend(priv->dev);
 	pm_runtime_disable(priv->dev);
+	devm_free_irq(&pdev->dev, priv->irq, priv);
+	if (!pm_runtime_status_suspended(priv->dev)) {
+		if (priv->variant->flags & HIX5HD2_I2C_CLEAR_IRQ_ON_RUNTIME_SUSPEND) {
+			hix5hd2_i2c_disable_irq(priv);
+			hix5hd2_i2c_clr_all_irq(priv);
+		}
+		clk_disable_unprepare(priv->clk);
+	}
 	pm_runtime_set_suspended(priv->dev);
+	return ret;
 
+err_clk:
+	clk_disable_unprepare(priv->clk);
 	return ret;
 }
 
@@ -663,7 +695,16 @@ static void hix5hd2_i2c_remove(struct platform_device *pdev)
 	struct hix5hd2_i2c_priv *priv = platform_get_drvdata(pdev);
 
 	i2c_del_adapter(&priv->adap);
+	pm_runtime_dont_use_autosuspend(priv->dev);
 	pm_runtime_disable(priv->dev);
+	devm_free_irq(&pdev->dev, priv->irq, priv);
+	if (!pm_runtime_status_suspended(priv->dev)) {
+		if (priv->variant->flags & HIX5HD2_I2C_CLEAR_IRQ_ON_RUNTIME_SUSPEND) {
+			hix5hd2_i2c_disable_irq(priv);
+			hix5hd2_i2c_clr_all_irq(priv);
+		}
+		clk_disable_unprepare(priv->clk);
+	}
 	pm_runtime_set_suspended(priv->dev);
 }
 
@@ -719,6 +760,8 @@ static const struct dev_pm_ops hix5hd2_i2c_pm_ops = {
 };
 
 static const struct of_device_id hix5hd2_i2c_match[] = {
+	{ .compatible = "goke,gk6323v100c-i2c",
+	  .data = &gk6323_i2c_variant },
 	{ .compatible = "hisilicon,hi3798cv200-i2c",
 	  .data = &hix5hd2_i2c_cv200_variant },
 	{ .compatible = "hisilicon,hix5hd2-i2c",

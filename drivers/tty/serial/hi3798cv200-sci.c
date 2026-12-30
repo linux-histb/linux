@@ -8,6 +8,7 @@
 #include <linux/bitrev.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
+#include <linux/idr.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/math64.h>
@@ -194,11 +195,13 @@ struct histb_sci_port {
 	u32 last_irq_status;
 };
 
+static DEFINE_IDA(histb_sci_lines);
+
 static struct uart_driver histb_sci_uart_driver = {
 	.owner = THIS_MODULE,
 	.driver_name = "hi3798cv200-sci",
 	.dev_name = "ttySCI",
-	.nr = 1,
+	.nr = 2,
 };
 
 static inline struct histb_sci_port *to_histb_sci(struct uart_port *port)
@@ -1519,6 +1522,13 @@ static const struct uart_ops histb_sci_uart_ops = {
 	.config_port = histb_sci_config_port,
 };
 
+static void histb_sci_free_line(void *data)
+{
+	struct histb_sci_port *sci = data;
+
+	ida_free(&histb_sci_lines, sci->port.line);
+}
+
 static int histb_sci_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1569,15 +1579,21 @@ static int histb_sci_probe(struct platform_device *pdev)
 	sci->port.ops = &histb_sci_uart_ops;
 	sci->port.fifosize = HISTB_SCI_FIFO_SIZE;
 	sci->port.type = PORT_GENERIC;
-	sci->port.line = 0;
+	ret = ida_alloc_max(&histb_sci_lines, histb_sci_uart_driver.nr - 1, GFP_KERNEL);
+	if (ret < 0)
+		return ret;
+	sci->port.line = ret;
+	ret = devm_add_action_or_reset(dev, histb_sci_free_line, sci);
+	if (ret)
+		return ret;
 	sci->port.uartclk = clk_get_rate(sci->clk);
 	if (!sci->port.uartclk)
 		return dev_err_probe(dev, -EINVAL, "clock rate is zero\n");
 	sci->port.iso7816_config = histb_sci_config_iso7816;
 	spin_lock_init(&sci->port.lock);
-	sci->rx_workqueue = alloc_workqueue("ttySCI0-flip",
-					    WQ_UNBOUND | WQ_HIGHPRI |
-					    WQ_MEM_RECLAIM, 1);
+	sci->rx_workqueue = alloc_workqueue("ttySCI%u-flip",
+					    WQ_UNBOUND | WQ_HIGHPRI | WQ_MEM_RECLAIM,
+					    1, sci->port.line);
 	if (!sci->rx_workqueue)
 		return -ENOMEM;
 	sci->tty_port = &histb_sci_uart_driver.state[sci->port.line].port;

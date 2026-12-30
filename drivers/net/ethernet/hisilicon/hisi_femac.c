@@ -5,20 +5,26 @@
  * Copyright (c) 2016 HiSilicon Technologies Co., Ltd.
  */
 
+#include <linux/bitfield.h>
 #include <linux/circ_buf.h>
 #include <linux/clk.h>
 #include <linux/dma-mapping.h>
 #include <linux/etherdevice.h>
+#include <linux/ethtool.h>
 #include <linux/interrupt.h>
 #include <linux/iopoll.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
+#include <linux/nvmem-consumer.h>
 #include <linux/of_device.h>
 #include <linux/of_mdio.h>
+#include <linux/soc/hisilicon/gk6323-pmoc.h>
 #include <linux/of_net.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/reset.h>
+#include <linux/rtnetlink.h>
+#include <linux/unaligned.h>
 
 /* MAC control register list */
 #define MAC_PORTSEL			0x0200
@@ -126,6 +132,13 @@
 #define GK6323_PHY_CLK_ENABLE		BIT(0)
 #define GK6323_PHY_RESET		BIT(4)
 #define GK6323_PORTSEL_MII		0xfffffffd
+#define GK6323_PMT_CTRL			0x0500
+#define  GK6323_PMT_PWR_DOWN		BIT(0)
+#define  GK6323_PMT_MAGIC_EN		BIT(1)
+#define  GK6323_PMT_WKF_EN		BIT(2)
+#define  GK6323_PMT_ENTER		BIT(3)
+#define  GK6323_PMT_STATUS_CLR		GENMASK(6, 5)
+#define  GK6323_PMT_UCAST_EN		BIT(9)
 
 #define FESTA_EXP_DATA			0x1d
 #define FESTA_EXP_ADDR			0x1e
@@ -178,6 +191,7 @@ struct hisi_femac_priv {
 	struct mii_bus *mii_bus;
 	u32 phy_addr;
 	u32 trim;
+	u8 ld_offset;
 	spinlock_t irq_lock;
 	u32 link_status;
 
@@ -186,8 +200,11 @@ struct hisi_femac_priv {
 
 	struct hisi_femac_queue txq;
 	struct hisi_femac_queue rxq;
+	struct delayed_work rx_refill_work;
 	u32 tx_fifo_used_cnt;
 	struct napi_struct napi;
+	u32 wolopts;
+	bool mac_wol;
 };
 
 static void hisi_femac_port_init(struct hisi_femac_priv *priv);
@@ -229,6 +246,14 @@ static void hisi_femac_tx_dma_unmap(struct hisi_femac_priv *priv,
 	dma_unmap_single(priv->dev, dma_addr, skb->len, DMA_TO_DEVICE);
 }
 
+static bool hisi_femac_tx_ready(struct hisi_femac_priv *priv)
+{
+	struct hisi_femac_queue *txq = &priv->txq;
+
+	return CIRC_SPACE(txq->head, txq->tail, txq->num) &&
+	       (readl(priv->port_base + ADDRQ_STAT) & BIT_TX_READY);
+}
+
 static void hisi_femac_xmit_reclaim(struct net_device *dev)
 {
 	struct sk_buff *skb;
@@ -261,7 +286,7 @@ static void hisi_femac_xmit_reclaim(struct net_device *dev)
 
 	netdev_completed_queue(dev, pkts_compl, bytes_compl);
 
-	if (unlikely(netif_queue_stopped(dev)) && pkts_compl)
+	if (unlikely(netif_queue_stopped(dev)) && pkts_compl && hisi_femac_tx_ready(priv))
 		netif_wake_queue(dev);
 
 	netif_tx_unlock(dev);
@@ -321,6 +346,21 @@ static void hisi_femac_rx_refill(struct hisi_femac_priv *priv)
 		pos = (pos + 1) % rxq->num;
 	}
 	rxq->head = pos;
+
+	if (!CIRC_CNT(rxq->head, rxq->tail, rxq->num) &&
+	    netif_running(priv->ndev))
+		schedule_delayed_work(&priv->rx_refill_work,
+				      msecs_to_jiffies(10));
+}
+
+static void hisi_femac_rx_refill_work(struct work_struct *work)
+{
+	struct hisi_femac_priv *priv =
+		container_of(to_delayed_work(work),
+			     struct hisi_femac_priv, rx_refill_work);
+
+	if (netif_running(priv->ndev))
+		napi_schedule(&priv->napi);
 }
 
 static int hisi_femac_rx(struct net_device *dev, int limit)
@@ -395,6 +435,8 @@ static int hisi_femac_poll(struct napi_struct *napi, int budget)
 	}
 
 	do {
+		if (priv->soc)
+			writel(mask, priv->glb_base + GLB_IRQ_RAW);
 		hisi_femac_xmit_reclaim(dev);
 		num = hisi_femac_rx(dev, task);
 		work_done += num;
@@ -403,13 +445,30 @@ static int hisi_femac_poll(struct napi_struct *napi, int budget)
 			break;
 
 		ints = readl(priv->glb_base + GLB_IRQ_RAW);
-		writel(ints & mask,
-		       priv->glb_base + GLB_IRQ_RAW);
-	} while ((ints & mask) && !priv->soc);
+		if (!priv->soc)
+			writel(ints & mask, priv->glb_base + GLB_IRQ_RAW);
+	} while (ints & (priv->soc ? (IRQ_INT_RX_RDY | IRQ_INT_TX_FIFO_EMPTY) :
+				     mask));
 
 	if (work_done < budget) {
-		if (napi_complete_done(napi, work_done))
-			hisi_femac_irq_enable(priv, mask & (~IRQ_INT_TX_PER_PACKET));
+		if (napi_complete_done(napi, work_done)) {
+			u32 ena = mask & (~IRQ_INT_TX_PER_PACKET);
+			u32 recheck = priv->soc ?
+				(IRQ_INT_RX_RDY | IRQ_INT_TX_FIFO_EMPTY) :
+				IRQ_INT_RX_RDY;
+
+			if (netif_queue_stopped(dev)) {
+				hisi_femac_xmit_reclaim(dev);
+				if (!priv->soc && netif_queue_stopped(dev))
+					ena |= IRQ_INT_TX_PER_PACKET;
+			}
+			hisi_femac_irq_enable(priv, ena);
+			if ((readl(priv->glb_base + GLB_IRQ_RAW) & recheck) &&
+			    napi_schedule_prep(napi)) {
+				hisi_femac_irq_disable(priv, mask);
+				__napi_schedule(napi);
+			}
+		}
 	}
 
 	return work_done;
@@ -565,10 +624,17 @@ static int hisi_femac_net_open(struct net_device *dev)
 {
 	struct hisi_femac_priv *priv = netdev_priv(dev);
 
-	hisi_femac_port_reset(priv);
+	/*
+	 * On GK6323, FESTA may be in BMCR_PDOWN (MII TX/RX clocks stopped) on
+	 * open; match stock gketh_net_open and do not pulse GLB_SOFT_RESET here.
+	 */
+	if (!priv->soc || !priv->soc->gk6323)
+		hisi_femac_port_reset(priv);
 	if (priv->soc) {
 		hisi_femac_port_init(priv);
+		netif_addr_lock_bh(dev);
 		hisi_femac_net_set_rx_mode(dev);
+		netif_addr_unlock_bh(dev);
 	}
 	hisi_femac_set_hw_mac_addr(priv, dev->dev_addr);
 	hisi_femac_rx_refill(priv);
@@ -599,11 +665,34 @@ static int hisi_femac_net_close(struct net_device *dev)
 		synchronize_irq(dev->irq);
 	}
 
+	if (priv->soc && priv->soc->gk6323) {
+		if (dev->phydev)
+			phy_stop(dev->phydev);
+		napi_disable(&priv->napi);
+		netif_tx_disable(dev);
+		cancel_delayed_work_sync(&priv->rx_refill_work);
+		/*
+		 * phy_stop() stopped the state machine and suspended FESTA;
+		 * briefly wake FESTA so MII clocks run during GLB_SOFT_RESET.
+		 */
+		if (dev->phydev) {
+			phy_resume(dev->phydev);
+			usleep_range(1000, 2000);
+		}
+		hisi_femac_port_reset(priv);
+		if (dev->phydev)
+			phy_suspend(dev->phydev);
+		hisi_femac_free_skb_rings(priv);
+		netdev_reset_queue(dev);
+		return 0;
+	}
+
 	if (dev->phydev)
 		phy_stop(dev->phydev);
 
-	netif_stop_queue(dev);
 	napi_disable(&priv->napi);
+	netif_tx_disable(dev);
+	cancel_delayed_work_sync(&priv->rx_refill_work);
 	if (priv->soc)
 		hisi_femac_port_reset(priv);
 
@@ -615,6 +704,17 @@ static int hisi_femac_net_close(struct net_device *dev)
 	return 0;
 }
 
+static bool hisi_femac_tx_maybe_stop(struct hisi_femac_priv *priv)
+{
+	if (hisi_femac_tx_ready(priv))
+		return false;
+
+	if (!priv->soc)
+		hisi_femac_irq_enable(priv, IRQ_INT_TX_PER_PACKET);
+	netif_stop_queue(priv->ndev);
+	return true;
+}
+
 static netdev_tx_t hisi_femac_net_xmit(struct sk_buff *skb,
 				       struct net_device *dev)
 {
@@ -623,26 +723,8 @@ static netdev_tx_t hisi_femac_net_xmit(struct sk_buff *skb,
 	dma_addr_t addr;
 	u32 val;
 
-	val = readl(priv->port_base + ADDRQ_STAT);
-	val &= BIT_TX_READY;
-	if (!val) {
-		hisi_femac_irq_enable(priv, priv->soc ? IRQ_INT_TX_FIFO_EMPTY :
-				     IRQ_INT_TX_PER_PACKET);
-		dev->stats.tx_dropped++;
-		dev->stats.tx_fifo_errors++;
-		netif_stop_queue(dev);
+	if (unlikely(hisi_femac_tx_maybe_stop(priv)))
 		return NETDEV_TX_BUSY;
-	}
-
-	if (unlikely(!CIRC_SPACE(txq->head, txq->tail,
-				 txq->num))) {
-		hisi_femac_irq_enable(priv, priv->soc ? IRQ_INT_TX_FIFO_EMPTY :
-				     IRQ_INT_TX_PER_PACKET);
-		dev->stats.tx_dropped++;
-		dev->stats.tx_fifo_errors++;
-		netif_stop_queue(dev);
-		return NETDEV_TX_BUSY;
-	}
 
 	addr = dma_map_single(priv->dev, skb->data,
 			      skb->len, DMA_TO_DEVICE);
@@ -657,13 +739,25 @@ static netdev_tx_t hisi_femac_net_xmit(struct sk_buff *skb,
 	txq->head = (txq->head + 1) % txq->num;
 
 	writel(addr, priv->port_base + EQ_ADDR);
-	writel(skb->len + ETH_FCS_LEN, priv->port_base + EQFRM_LEN);
+	if (priv->soc && priv->soc->gk6323) {
+		/* Match stock gketh_net_hard_start_xmit: preserve EQFRM_LEN[31:11]. */
+		val = readl(priv->port_base + EQFRM_LEN);
+		val = (val & ~GENMASK(10, 0)) |
+		      ((skb->len + ETH_FCS_LEN) & GENMASK(10, 0));
+		writel(val, priv->port_base + EQFRM_LEN);
+	} else {
+		writel(skb->len + ETH_FCS_LEN, priv->port_base + EQFRM_LEN);
+	}
 
 	priv->tx_fifo_used_cnt++;
 
 	dev->stats.tx_packets++;
 	dev->stats.tx_bytes += skb->len;
 	netdev_sent_queue(dev, skb->len);
+
+	/* Unreclaimed packets bound FIFO use. Reclaim takes the TX lock. */
+	if (priv->tx_fifo_used_cnt >= HW_TX_FIFO_DEPTH)
+		hisi_femac_tx_maybe_stop(priv);
 
 	return NETDEV_TX_OK;
 }
@@ -680,6 +774,11 @@ static int hisi_femac_set_mac_address(struct net_device *dev, void *p)
 	dev->addr_assign_type &= ~NET_ADDR_RANDOM;
 
 	hisi_femac_set_hw_mac_addr(priv, dev->dev_addr);
+	if (priv->soc && priv->soc->gk6323 && priv->wolopts && dev->phydev) {
+		struct ethtool_wolinfo wol = { .wolopts = priv->wolopts };
+
+		phy_ethtool_set_wol(dev->phydev, &wol);
+	}
 
 	return 0;
 }
@@ -796,10 +895,108 @@ static void hisi_femac_net_set_rx_mode(struct net_device *dev)
 	}
 }
 
+static void hisi_femac_get_wol(struct net_device *dev,
+			       struct ethtool_wolinfo *wol)
+{
+	struct hisi_femac_priv *priv = netdev_priv(dev);
+
+	wol->supported = 0;
+	wol->wolopts = 0;
+
+	/*
+	 * On GK6323, FESTA's dedicated WoL SPIs (73/107) are not routed to the
+	 * 8051 standby MCU; S3 WoL wakes strictly through FEMAC MAC PMT (+0x500)
+	 * which supports WAKE_UCAST | WAKE_MAGIC.
+	 */
+	if (priv->soc && priv->soc->gk6323) {
+		wol->supported = WAKE_UCAST | WAKE_MAGIC;
+		wol->wolopts = priv->wolopts & wol->supported;
+		return;
+	}
+
+	if (dev->phydev)
+		phy_ethtool_get_wol(dev->phydev, wol);
+}
+
+static int hisi_femac_set_mac_wol(struct hisi_femac_priv *priv, u32 wolopts)
+{
+	u32 val = GK6323_PMT_STATUS_CLR;
+
+	if (wolopts & ~(WAKE_UCAST | WAKE_MAGIC))
+		return -EOPNOTSUPP;
+
+	if (wolopts & WAKE_UCAST)
+		val |= GK6323_PMT_UCAST_EN;
+	if (wolopts & WAKE_MAGIC)
+		val |= GK6323_PMT_MAGIC_EN;
+
+	writel(val, priv->port_base + GK6323_PMT_CTRL);
+	priv->mac_wol = !!wolopts;
+	priv->wolopts = wolopts;
+	return 0;
+}
+
+static int hisi_femac_set_wol(struct net_device *dev,
+			      struct ethtool_wolinfo *wol)
+{
+	struct hisi_femac_priv *priv = netdev_priv(dev);
+	int ret = -EOPNOTSUPP;
+
+	if (priv->soc && priv->soc->gk6323) {
+		if (wol->wolopts & ~(WAKE_UCAST | WAKE_MAGIC))
+			return -EOPNOTSUPP;
+		if (dev->phydev) {
+			ret = phy_ethtool_set_wol(dev->phydev, wol);
+			if (ret && ret != -EOPNOTSUPP)
+				return ret;
+		}
+		ret = hisi_femac_set_mac_wol(priv, wol->wolopts);
+		if (!ret) {
+			device_set_wakeup_enable(priv->dev, !!wol->wolopts);
+			if (dev->phydev && !netif_running(dev)) {
+				int phy_ret;
+
+				if (wol->wolopts) {
+					phy_ret = phy_resume(dev->phydev);
+					if (phy_ret)
+						netdev_warn(dev, "PHY resume for WoL failed: %d\n",
+							    phy_ret);
+				} else {
+					/*
+					 * Ethtool core updates dev->ethtool->wol_enabled only
+					 * after ->set_wol() returns; clear it first so
+					 * phy_suspend() does not bounce with -EBUSY.
+					 * phy_suspend() calls phy_ethtool_get_wol() which
+					 * takes phydev->lock internally, so call unlocked.
+					 */
+					if (dev->ethtool)
+						dev->ethtool->wol_enabled = false;
+					phy_ret = phy_suspend(dev->phydev);
+					if (phy_ret)
+						netdev_warn(dev, "PHY suspend after WoL disable failed: %d\n",
+							    phy_ret);
+				}
+			}
+		}
+		return ret;
+	}
+
+	if (dev->phydev)
+		ret = phy_ethtool_set_wol(dev->phydev, wol);
+	if (!ret) {
+		priv->mac_wol = false;
+		priv->wolopts = wol->wolopts;
+	}
+
+	return ret;
+}
+
 static const struct ethtool_ops hisi_femac_ethtools_ops = {
 	.get_link		= ethtool_op_get_link,
 	.get_link_ksettings	= phy_ethtool_get_link_ksettings,
 	.set_link_ksettings	= phy_ethtool_set_link_ksettings,
+	.get_wol		= hisi_femac_get_wol,
+	.set_wol		= hisi_femac_set_wol,
 };
 
 static const struct net_device_ops hisi_femac_netdev_ops = {
@@ -875,6 +1072,76 @@ static int hisi_femac_festa_exp_write(struct hisi_femac_priv *priv, u16 reg,
 					FESTA_EXP_DATA, value);
 }
 
+static int gk6323_ld_offset(struct device_node *phy)
+{
+	struct nvmem_cell *cell;
+	u32 code, year, month, day;
+	size_t len;
+	void *buf;
+
+	/* Older trees use a fixed offset for a supplied chiptrim0 word. */
+	if (!IS_ENABLED(CONFIG_NVMEM) ||
+	    of_property_match_string(phy, "nvmem-cell-names", "fephy-trim") < 0)
+		return 5;
+
+	cell = of_nvmem_cell_get(phy, "fephy-trim");
+	if (IS_ERR(cell))
+		return PTR_ERR(cell);
+
+	buf = nvmem_cell_read(cell, &len);
+	nvmem_cell_put(cell);
+	if (IS_ERR(buf))
+		return PTR_ERR(buf);
+	if (len != sizeof(code)) {
+		kfree(buf);
+		return -EINVAL;
+	}
+	code = get_unaligned_le32(buf);
+	kfree(buf);
+
+	/* Keep the factory comparisons even for unprogrammed date fields. */
+	year = FIELD_GET(GENMASK(21, 16), code);
+	month = FIELD_GET(GENMASK(25, 22), code);
+	day = FIELD_GET(GENMASK(30, 26), code);
+	if ((year == 21 && (month > 10 || (month == 10 && day >= 2))) ||
+	    (year == 22 && (month < 4 || (month == 4 && day <= 13))))
+		return 3;
+
+	return 5;
+}
+
+static int gk6323_fephy_otp_trim(struct device_node *phy, u32 *trim)
+{
+	struct nvmem_cell *cell;
+	size_t len;
+	void *buf;
+	u32 raw;
+
+	if (!IS_ENABLED(CONFIG_NVMEM) ||
+	    of_property_match_string(phy, "nvmem-cell-names", "fephy-otp") < 0)
+		return 0;
+
+	cell = of_nvmem_cell_get(phy, "fephy-otp");
+	if (IS_ERR(cell))
+		return PTR_ERR(cell);
+
+	buf = nvmem_cell_read(cell, &len);
+	nvmem_cell_put(cell);
+	if (IS_ERR(buf))
+		return PTR_ERR(buf);
+	if (len != sizeof(raw)) {
+		kfree(buf);
+		return -EINVAL;
+	}
+	raw = get_unaligned_le32(buf);
+	kfree(buf);
+
+	*trim = raw ? (((raw >> 11) & 0x1f) |
+		       (((raw >> 8) & 0x7) << 8) |
+		       ((raw & 0x3f) << 16)) : 0x16030e;
+	return 1;
+}
+
 static int hisi_femac_festa_trim(struct hisi_femac_priv *priv)
 {
 	static const u16 masks[] = { 0x1f, 0x7, 0x3f };
@@ -902,9 +1169,9 @@ static int hisi_femac_festa_trim(struct hisi_femac_priv *priv)
 		return -ETIMEDOUT;
 	}
 
-	/* GK6323 4.9 gketh_config_internal_phy_trim adds five to LD. */
+	/* Apply the correction to a copy on every reset, including resume. */
 	if (gk6323)
-		trim = (trim & ~0x1f) | ((trim + 5) & 0x1f);
+		trim = (trim & ~0x1f) | ((trim + priv->ld_offset) & 0x1f);
 
 	for (i = 0; i < ARRAY_SIZE(masks); i++) {
 		val = hisi_femac_festa_exp_read(priv, 0x3050 + i);
@@ -918,10 +1185,8 @@ static int hisi_femac_festa_trim(struct hisi_femac_priv *priv)
 	val = hisi_femac_festa_exp_read(priv, 0x3053);
 	if (val < 0)
 		return val;
-	if (gk6323 && (val & BIT(1))) {
+	if (gk6323 && (val & BIT(1)))
 		dev_warn(priv->dev, "FEPHY trim completion bit already set\n");
-		return 0;
-	}
 	ret = hisi_femac_festa_exp_write(priv, 0x3053, val | BIT(0));
 	if (ret)
 		return ret;
@@ -932,9 +1197,17 @@ static int hisi_femac_festa_trim(struct hisi_femac_priv *priv)
 			if (val < 0)
 				return val;
 			if (val & BIT(1))
-				return 0;
+				break;
 		}
-		dev_warn(priv->dev, "FEPHY OTP trim did not complete\n");
+		if (i == 3000)
+			dev_warn(priv->dev, "FEPHY OTP trim did not complete\n");
+		/* The factory driver reads back all three analog settings. */
+		for (i = 0; i < ARRAY_SIZE(masks); i++) {
+			val = hisi_femac_festa_exp_read(priv, 0x3050 + i);
+			if (val < 0)
+				return val;
+			dev_dbg(priv->dev, "FEPHY trim register %#x = %#x\n", 0x3050 + i, val);
+		}
 		return 0;
 	}
 	ret = read_poll_timeout(hisi_femac_festa_exp_read, val,
@@ -1076,12 +1349,13 @@ static int hisi_femac_sf_power_on(struct hisi_femac_priv *priv)
 		goto power_off;
 	msleep(20);
 
-	/* 4.9 PERI_CRG52_SF: prepare with reset asserted, then enable. */
+	/* 4.9 PERI_CRG52_SF: prepare with reset asserted, hold briefly, then enable. */
 	ret = regmap_update_bits(priv->crg, GK6323_MAC_CRG,
 				 GK6323_MAC_MODE_MASK | GK6323_MAC_RESET,
 				 GK6323_MAC_CLK_ENABLE | GK6323_MAC_RESET);
 	if (ret)
 		goto power_off;
+	usleep_range(10, 50);
 	ret = regmap_update_bits(priv->crg, GK6323_MAC_CRG, GK6323_MAC_RESET, 0);
 	if (ret)
 		goto power_off;
@@ -1155,6 +1429,23 @@ static int hisi_femac_sf_init(struct hisi_femac_priv *priv)
 					  (((raw >> 8) & 0x7) << 8) |
 					  ((raw & 0x3f) << 16)) : 0x16030e;
 	of_node_put(trim);
+	/* Resolve FEPHY OTP trim before MDIO scan so fw_devlink does not defer FESTA. */
+	if (priv->soc->gk6323) {
+		if (!priv->trim) {
+			ret = gk6323_fephy_otp_trim(phy, &priv->trim);
+			if (ret < 0) {
+				dev_err_probe(dev, ret, "failed to read FEPHY OTP trim\n");
+				goto put_nodes;
+			}
+		}
+		ret = gk6323_ld_offset(phy);
+		if (ret < 0) {
+			dev_err_probe(dev, ret, "failed to read FEPHY trim selector\n");
+			goto put_nodes;
+		}
+		priv->ld_offset = ret;
+	}
+
 	priv->mii_bus = devm_mdiobus_alloc(dev);
 	if (!priv->mii_bus) {
 		ret = -ENOMEM;
@@ -1289,6 +1580,7 @@ static int hisi_femac_drv_probe(struct platform_device *pdev)
 	priv->ndev = ndev;
 	priv->soc = of_device_get_match_data(dev);
 	spin_lock_init(&priv->irq_lock);
+	INIT_DELAYED_WORK(&priv->rx_refill_work, hisi_femac_rx_refill_work);
 
 	priv->port_base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(priv->port_base)) {
@@ -1382,6 +1674,12 @@ static int hisi_femac_drv_probe(struct platform_device *pdev)
 		goto out_disconnect_phy;
 	}
 
+	if (priv->soc && priv->soc->gk6323) {
+		device_set_wakeup_capable(dev, true);
+		phy->mac_managed_pm = true;
+		phy_suspend(phy);
+	}
+
 	ret = register_netdev(ndev);
 	if (ret) {
 		dev_err(dev, "register_netdev failed!\n");
@@ -1432,18 +1730,105 @@ static int hisi_femac_drv_suspend(struct platform_device *pdev,
 {
 	struct net_device *ndev = platform_get_drvdata(pdev);
 	struct hisi_femac_priv *priv = netdev_priv(ndev);
+	bool wol_armed;
+	u32 saved_link;
+
+	rtnl_lock();
+	wol_armed = priv->soc && priv->soc->gk6323 &&
+		    priv->wolopts && device_may_wakeup(priv->dev);
+	saved_link = priv->link_status;
+
+	netif_device_detach(ndev);
+	netif_tx_disable(ndev);
+	netif_addr_lock_bh(ndev);
+	netif_addr_unlock_bh(ndev);
 
 	disable_irq(ndev->irq);
-	if (netif_running(ndev)) {
+	if (netif_running(ndev))
 		hisi_femac_net_close(ndev);
-		netif_device_detach(ndev);
+
+	if (wol_armed) {
+		if (ndev->phydev) {
+			struct ethtool_wolinfo wol = {
+				.wolopts = priv->wolopts,
+			};
+
+			phy_resume(ndev->phydev);
+			/* Refresh MAC and clear stale PHY WoL latches before S3. */
+			phy_ethtool_set_wol(ndev->phydev, &wol);
+		}
+		/*
+		 * On GK6323, 8051 SFR 0xbc[4] is driven by FEMAC MAC PMT (+0x500)
+		 * and gated by GLB_IRQ_ENA[19] (IRQ_ENA_ALL). Restore MAC port,
+		 * link, and station address after hisi_femac_port_reset(), enter
+		 * PMT standby, and unmask only IRQ_ENA_ALL (keeping port RX/TX
+		 * masks clear) so Magic/Unicast frames wake S3 without spurious
+		 * RX interrupts.
+		 */
+		if (priv->wolopts & (WAKE_MAGIC | WAKE_UCAST)) {
+			u32 pmt = GK6323_PMT_PWR_DOWN | GK6323_PMT_ENTER |
+				  GK6323_PMT_STATUS_CLR;
+			u32 portset = saved_link;
+
+			if (ndev->phydev) {
+				hisi_femac_port_init(priv);
+				if (!(portset & MAC_PORTSET_LINKED)) {
+					bool link_ok = false;
+					unsigned int i;
+
+					/*
+					 * When !IFF_UP, FESTA may have just exited
+					 * BMCR_PDOWN; wait for auto-negotiation to
+					 * settle so 10M/Half links are not forced
+					 * to 100M/Full in MAC_PORTSET.
+					 */
+					for (i = 0; i < 60; i++) {
+						if (!phy_read_status(ndev->phydev) &&
+						    ndev->phydev->link) {
+							link_ok = true;
+							break;
+						}
+						msleep(50);
+					}
+					if (link_ok) {
+						portset = MAC_PORTSET_LINKED;
+						if (ndev->phydev->duplex == DUPLEX_FULL)
+							portset |= MAC_PORTSET_DUPLEX_FULL;
+						if (ndev->phydev->speed == SPEED_100)
+							portset |= MAC_PORTSET_SPEED_100M;
+						else if (ndev->phydev->speed != SPEED_10)
+							portset |= MAC_PORTSET_SPEED_100M |
+								   MAC_PORTSET_DUPLEX_FULL;
+					}
+				}
+			}
+			if (!(portset & MAC_PORTSET_LINKED))
+				portset = portset ? (portset | MAC_PORTSET_LINKED) :
+					  (MAC_PORTSET_LINKED | MAC_PORTSET_SPEED_100M |
+					   MAC_PORTSET_DUPLEX_FULL);
+			writel(portset, priv->port_base + MAC_PORTSET);
+			hisi_femac_set_hw_mac_addr(priv, ndev->dev_addr);
+			if (priv->wolopts & WAKE_MAGIC)
+				pmt |= GK6323_PMT_MAGIC_EN;
+			if (priv->wolopts & WAKE_UCAST)
+				pmt |= GK6323_PMT_UCAST_EN;
+			writel(pmt, priv->port_base + GK6323_PMT_CTRL);
+			hisi_femac_irq_enable(priv, IRQ_ENA_ALL);
+		}
+		gk6323_pmoc_set_wake_source(GK6323_PMOC_WAKE_ETH, true);
+		rtnl_unlock();
+		return 0;
 	}
+
+	if (priv->soc && priv->soc->gk6323)
+		gk6323_pmoc_set_wake_source(GK6323_PMOC_WAKE_ETH, false);
 
 	if (priv->soc)
 		hisi_femac_sf_power_off(priv);
 	else
 		clk_disable_unprepare(priv->clk);
 
+	rtnl_unlock();
 	return 0;
 }
 
@@ -1452,18 +1837,43 @@ static int hisi_femac_drv_resume(struct platform_device *pdev)
 	struct net_device *ndev = platform_get_drvdata(pdev);
 	struct hisi_femac_priv *priv = netdev_priv(ndev);
 
+	rtnl_lock();
+	if (priv->soc && priv->soc->gk6323)
+		gk6323_pmoc_set_wake_source(GK6323_PMOC_WAKE_ETH, false);
+
 	if (priv->soc) {
 		int ret;
 
 		ret = hisi_femac_sf_power_on(priv);
-		if (ret)
+		if (ret) {
+			enable_irq(ndev->irq);
+			rtnl_unlock();
 			return ret;
+		}
 		ret = hisi_femac_sf_mdio_reset(priv->mii_bus);
-		if (!ret)
+		if (!ret && ndev->phydev)
 			ret = phy_init_hw(ndev->phydev);
 		if (ret) {
 			hisi_femac_sf_power_off(priv);
+			enable_irq(ndev->irq);
+			rtnl_unlock();
 			return ret;
+		}
+		if (priv->soc->gk6323) {
+			u32 pmt = readl(priv->port_base + GK6323_PMT_CTRL);
+
+			pmt &= ~(GK6323_PMT_PWR_DOWN | GK6323_PMT_ENTER);
+			pmt |= GK6323_PMT_STATUS_CLR;
+			writel(pmt, priv->port_base + GK6323_PMT_CTRL);
+			if (priv->wolopts) {
+				struct ethtool_wolinfo wol = {
+					.wolopts = priv->wolopts,
+				};
+
+				if (ndev->phydev)
+					phy_ethtool_set_wol(ndev->phydev, &wol);
+				hisi_femac_set_mac_wol(priv, priv->wolopts);
+			}
 		}
 	} else {
 		clk_prepare_enable(priv->clk);
@@ -1475,13 +1885,37 @@ static int hisi_femac_drv_resume(struct platform_device *pdev)
 		if (!priv->soc)
 			hisi_femac_port_init(priv);
 		hisi_femac_net_open(ndev);
-		netif_device_attach(ndev);
+	} else if (priv->soc && priv->soc->gk6323 &&
+		   ndev->phydev && ndev->phydev->suspended && !priv->wolopts) {
+		phy_set_bits(ndev->phydev, MII_BMCR, BMCR_PDOWN);
 	}
+	netif_device_attach(ndev);
 	enable_irq(ndev->irq);
+	rtnl_unlock();
 
 	return 0;
 }
 #endif
+
+static void hisi_femac_drv_shutdown(struct platform_device *pdev)
+{
+	struct net_device *ndev = platform_get_drvdata(pdev);
+	struct hisi_femac_priv *priv;
+
+	if (!ndev)
+		return;
+	priv = netdev_priv(ndev);
+
+	rtnl_lock();
+	netif_device_detach(ndev);
+	if (netif_running(ndev)) {
+		dev_close(ndev);
+	} else {
+		hisi_femac_irq_disable(priv, IRQ_ENA_ALL | IRQ_ENA_PORT0_MASK);
+		synchronize_irq(ndev->irq);
+	}
+	rtnl_unlock();
+}
 
 static const struct of_device_id hisi_femac_match[] = {
 	{.compatible = "hisilicon,hisi-femac-v1",},
@@ -1503,6 +1937,7 @@ static struct platform_driver hisi_femac_driver = {
 	},
 	.probe = hisi_femac_drv_probe,
 	.remove = hisi_femac_drv_remove,
+	.shutdown = hisi_femac_drv_shutdown,
 #ifdef CONFIG_PM
 	.suspend = hisi_femac_drv_suspend,
 	.resume = hisi_femac_drv_resume,

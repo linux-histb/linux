@@ -7,7 +7,8 @@
 #include <linux/types.h>
 
 #define HISTB_MEDIA_SMMU_IOVA_SIZE		0xfff00000ULL
-#define HISTB_MEDIA_SMMU_DMA_SIZE		SZ_1G
+#define HISTB_MEDIA_SMMU_DMA_SIZE		SZ_2G
+#define HISTB_MEDIA_SMMU_PT_MAX_DMA		SZ_1G
 #define HISTB_MEDIA_SMMU_PAGE_SIZE		SZ_4K
 #define HISTB_MEDIA_SMMU_PGTABLE_ENTRIES	\
 	(HISTB_MEDIA_SMMU_IOVA_SIZE / HISTB_MEDIA_SMMU_PAGE_SIZE)
@@ -18,10 +19,12 @@
 #define HISTB_MEDIA_SMMU_ERROR_POOL		\
 	(2 * HISTB_MEDIA_SMMU_ERROR_SIZE + HISTB_MEDIA_SMMU_ERROR_ALIGN)
 
+struct histb_media_rmem;
 struct histb_media_smmu_state;
 
 struct histb_media_smmu {
 	struct histb_media_smmu_state *state;
+	u64 seen_tlb_gen;
 	bool identity_needs_reset;
 };
 
@@ -34,10 +37,15 @@ struct histb_media_smmu_mapping {
 	size_t size;
 };
 
+/* An absent memory-region returns NULL, accepted by put. Other errors use ERR_PTR. */
+struct histb_media_rmem *histb_media_rmem_get(struct device *dev);
+void histb_media_rmem_put(struct histb_media_rmem *rmem);
+
 int histb_media_smmu_prepare_identity(struct histb_media_smmu *smmu,
 				      struct device *dev);
 void histb_media_smmu_release_identity(void *data);
 bool histb_media_smmu_ready(const struct histb_media_smmu *smmu);
+bool histb_media_smmu_consume_tlb_sync(struct histb_media_smmu *smmu);
 dma_addr_t histb_media_smmu_pt_dma(const struct histb_media_smmu *smmu);
 dma_addr_t histb_media_smmu_err_rd_dma(const struct histb_media_smmu *smmu);
 dma_addr_t histb_media_smmu_err_wr_dma(const struct histb_media_smmu *smmu);

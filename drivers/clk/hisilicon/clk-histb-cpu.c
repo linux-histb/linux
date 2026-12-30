@@ -8,6 +8,8 @@
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/clk.h>
+#include <linux/delay.h>
 #include <linux/slab.h>
 #include <linux/of.h>
 #include "clk-histb-cpu.h"
@@ -17,6 +19,7 @@
 #define HISTB_CPU_CLK_CTRL		0x48
 #define HISTB_CPU_CLK_SEL_MASK	GENMASK(2, 0)
 #define GK6323_CPU_AXI_MASK	GENMASK(8, 6)
+#define GK6323_CPU_MUX_EN	BIT(9)
 #define GK6323_CPU_AXI_UPDATE	BIT(16)
 #define GK6323_CPU_AXI_STATUS	0x154
 #define GK6323_CPU_AXI_ACK	GENMASK(16, 14)
@@ -50,6 +53,7 @@ struct histb_cpu_clk {
 	bool rate_fault;
 	bool gk6323;
 	unsigned long max_rate;
+	unsigned long saved_rate;
 };
 
 static const unsigned long histb_cpu_rates[] = {
@@ -298,25 +302,109 @@ static long histb_cpu_clk_round_rate(struct clk_hw *hw,
 
 static u32 gk6323_cpu_axi_div(unsigned long rate)
 {
-	/* GK6323 CRG18/85: the vendor table supplies these ratios. */
+	/* GK6323 CRG18/85: vendor g_cpu_fcm_table ratios (5/5/4/2/1). */
 	return FIELD_PREP(GK6323_CPU_AXI_MASK,
-			  rate <= 600000000 ? 5 : rate <= 800000000 ? 4 : 2);
+			  rate <= 600000000 ? 5 :
+			  rate <= 800000000 ? 4 :
+			  rate <= 1200000000 ? 2 : 1);
 }
 
-static int gk6323_cpu_update_axi(struct histb_cpu_clk *cpu, u32 div)
+static int gk6323_cpu_update_axi(struct histb_cpu_clk *cpu, u32 div, bool atomic)
 {
-	u32 status, ack;
+	u32 status, ack, reg;
+	unsigned int i;
+
+	ack = FIELD_PREP(GK6323_CPU_AXI_ACK, FIELD_GET(GK6323_CPU_AXI_MASK, div));
+	for (i = 0; i < 10000; i++) {
+		reg = readl_relaxed(cpu->base + HISTB_CPU_CLK_CTRL);
+		reg = (reg & ~(GK6323_CPU_AXI_MASK | GK6323_CPU_AXI_UPDATE)) |
+		      div | GK6323_CPU_AXI_UPDATE;
+		writel(reg, cpu->base + HISTB_CPU_CLK_CTRL);
+		status = readl(cpu->base + GK6323_CPU_AXI_STATUS);
+		if ((status & GK6323_CPU_AXI_ACK) == ack)
+			return 0;
+		if (atomic)
+			udelay(2);
+		else
+			usleep_range(2, 5);
+	}
+	return -ETIMEDOUT;
+}
+
+void hisi_histb_cpu_clk_suspend(struct clk *clk)
+{
+	struct clk_hw *hw;
+	struct histb_cpu_clk *cpu;
+	unsigned long rate = 0;
+	u32 fbdiv = 0;
+
+	if (IS_ERR_OR_NULL(clk))
+		return;
+	hw = __clk_get_hw(clk);
+	if (!hw)
+		return;
+	cpu = to_histb_cpu_clk(hw);
+	if (!cpu->gk6323)
+		return;
+	cpu->saved_rate = 0;
+	if (readl(cpu->base + HISTB_CPU_CLK_CTRL) & HISTB_CPU_CLK_SEL_MASK)
+		return;
+	if (!histb_cpu_apll_snapshot(cpu, &fbdiv, &rate) &&
+	    histb_cpu_clk_round_rate(hw, rate, NULL) == rate)
+		cpu->saved_rate = rate;
+}
+EXPORT_SYMBOL_GPL(hisi_histb_cpu_clk_suspend);
+
+void hisi_histb_cpu_clk_resume(struct clk *clk)
+{
+	struct histb_cpu_clk *cpu;
+	struct clk_hw *hw;
+	unsigned long rate, saved_rate;
+	u32 reg, div;
 	int ret;
 
-	ret = histb_cpu_apll_update_bits(cpu, HISTB_CPU_CLK_CTRL,
-					 GK6323_CPU_AXI_MASK | GK6323_CPU_AXI_UPDATE,
-					 div | GK6323_CPU_AXI_UPDATE, NULL);
-	if (ret)
-		return ret;
-	ack = FIELD_PREP(GK6323_CPU_AXI_ACK, FIELD_GET(GK6323_CPU_AXI_MASK, div));
-	return readl_poll_timeout(cpu->base + GK6323_CPU_AXI_STATUS, status,
-				  (status & GK6323_CPU_AXI_ACK) == ack, 10, 1000);
+	if (IS_ERR_OR_NULL(clk))
+		return;
+	hw = __clk_get_hw(clk);
+	if (!hw)
+		return;
+	cpu = to_histb_cpu_clk(hw);
+	if (!cpu->gk6323)
+		return;
+
+	saved_rate = cpu->saved_rate;
+	cpu->saved_rate = 0;
+	if (!saved_rate || cpu->rate_fault)
+		return;
+
+	/*
+	 * BootROM selects the 800 MHz APLL. Refresh CCF's cached rate before
+	 * clk_set_rate() so PWM1 can veto a ramp in PRE_RATE_CHANGE and the
+	 * normal rate path sequences the AXI divider before touching APLL.
+	 */
+	rate = clk_get_rate(clk);
+	reg = readl(cpu->base + HISTB_CPU_CLK_CTRL);
+	if (!rate || (reg & HISTB_CPU_CLK_SEL_MASK) || !(reg & GK6323_CPU_MUX_EN)) {
+		dev_err(cpu->dev, "unexpected CPU clock on resume (%#x)\n", reg);
+		return;
+	}
+	if (rate != saved_rate) {
+		ret = clk_set_rate(clk, saved_rate);
+		rate = clk_get_rate(clk);
+		if (ret || rate != saved_rate)
+			dev_err(cpu->dev, "could not restore %lu Hz, CPU at %lu Hz (error %d)\n",
+				saved_rate, rate, ret ?: -EIO);
+		return;
+	}
+
+	/* CCF skips set_rate() when the boot and saved rates already match. */
+	div = gk6323_cpu_axi_div(rate);
+	if ((reg & GK6323_CPU_AXI_MASK) != div && gk6323_cpu_update_axi(cpu, div, true)) {
+		dev_err(cpu->dev, "AXI divider restore timed out\n");
+		WRITE_ONCE(cpu->rate_fault, true);
+	}
 }
+EXPORT_SYMBOL_GPL(hisi_histb_cpu_clk_resume);
 
 static int histb_cpu_clk_set_rate(struct clk_hw *hw,
 					unsigned long rate,
@@ -364,6 +452,13 @@ static int histb_cpu_clk_set_rate(struct clk_hw *hw,
 
 	if (old_rate == rate) {
 		ret = 0;
+		if (cpu->gk6323) {
+			u32 div = gk6323_cpu_axi_div(rate);
+
+			if ((readl_relaxed(cpu->base + HISTB_CPU_CLK_CTRL) &
+			     GK6323_CPU_AXI_MASK) != div)
+				ret = gk6323_cpu_update_axi(cpu, div, false);
+		}
 		goto unlock;
 	}
 
@@ -372,15 +467,31 @@ static int histb_cpu_clk_set_rate(struct clk_hw *hw,
 		goto unlock;
 	}
 
-	if (cpu->gk6323)
+	if (cpu->gk6323) {
+		u32 new_axi = gk6323_cpu_axi_div(rate);
+
 		old_axi = readl(cpu->base + HISTB_CPU_CLK_CTRL) & GK6323_CPU_AXI_MASK;
+		/* Lower FCM/DSU ratio before ramping APLL up so FCM <= 533 MHz. */
+		if (new_axi < old_axi) {
+			ret = gk6323_cpu_update_axi(cpu, new_axi, false);
+			if (ret) {
+				WRITE_ONCE(cpu->rate_fault, true);
+				goto unlock;
+			}
+		}
+	}
 
 	ret = histb_cpu_apll_tune(cpu, fbdiv, &status);
 	if (!ret) {
 		ret = histb_cpu_apll_snapshot(cpu, &fbdiv, &actual);
 		if (!ret && actual == rate) {
-			if (cpu->gk6323)
-				ret = gk6323_cpu_update_axi(cpu, gk6323_cpu_axi_div(rate));
+			if (cpu->gk6323) {
+				u32 new_axi = gk6323_cpu_axi_div(rate);
+
+				if ((readl_relaxed(cpu->base + HISTB_CPU_CLK_CTRL) &
+				     GK6323_CPU_AXI_MASK) != new_axi)
+					ret = gk6323_cpu_update_axi(cpu, new_axi, false);
+			}
 			if (!ret)
 				goto unlock;
 		}
@@ -388,14 +499,31 @@ static int histb_cpu_clk_set_rate(struct clk_hw *hw,
 			ret = -EIO;
 	}
 
-	rollback_ret = histb_cpu_apll_tune(cpu, old_fbdiv, &status);
+	rollback_ret = 0;
+	if (cpu->gk6323) {
+		u32 cur_axi = readl_relaxed(cpu->base + HISTB_CPU_CLK_CTRL) &
+			      GK6323_CPU_AXI_MASK;
+
+		/*
+		 * Lower FCM/DSU ratio before ramping APLL back up (e.g. if a
+		 * down-ramp's post-APLL AXI increase timed out with the faster
+		 * ratio already written to CRG+0x48[8:6]); abort APLL ramp-up
+		 * if lowering fails so FCM/DSU never exceeds 533 MHz.
+		 */
+		if (old_axi < cur_axi)
+			rollback_ret = gk6323_cpu_update_axi(cpu, old_axi, false);
+	}
+	if (!rollback_ret)
+		rollback_ret = histb_cpu_apll_tune(cpu, old_fbdiv, &status);
 	if (!rollback_ret) {
 		rollback_ret = histb_cpu_apll_snapshot(cpu, &old_fbdiv,
-							     &rollback_rate);
+						       &rollback_rate);
 		if (!rollback_ret && rollback_rate != old_rate)
 			rollback_ret = -EIO;
-		if (!rollback_ret && cpu->gk6323)
-			rollback_ret = gk6323_cpu_update_axi(cpu, old_axi);
+		if (!rollback_ret && cpu->gk6323 &&
+		    (readl_relaxed(cpu->base + HISTB_CPU_CLK_CTRL) &
+		     GK6323_CPU_AXI_MASK) != old_axi)
+			rollback_ret = gk6323_cpu_update_axi(cpu, old_axi, false);
 	}
 
 	WRITE_ONCE(cpu->rate_fault, true);

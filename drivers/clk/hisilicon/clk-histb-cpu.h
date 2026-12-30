@@ -6,4 +6,6 @@ struct clk;
 struct device;
 struct clk *hisi_histb_cpu_clk_register(struct device *dev, void __iomem *base,
 				      const char *name, unsigned long max_rate);
+void hisi_histb_cpu_clk_suspend(struct clk *clk);
+void hisi_histb_cpu_clk_resume(struct clk *clk);
 #endif

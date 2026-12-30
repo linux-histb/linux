@@ -167,17 +167,23 @@ are checked before committing. Atomic video-only updates use the same
 vblank/event boundary as graphics updates, and scaler coefficient images
 are double-buffered until the preceding commit retires.
 
-GK6323 uses its own video fetch and VP0 registers. It exposes fixed layer
-order V0, V1, G0, G1 from bottom to top. At CTA 1280x720p60 both video
-planes accept linear NV12 or NV21 in BT.709 limited range. V0 is opaque
-and fullscreen. V1 accepts an unscaled, aligned rectangle with global
-alpha; it uses its own fetch engine, chroma filter and CSC. Source crop,
-clipping, scaling and interlace are not supported. Both plane starts and
-pitches must be aligned to 256 bytes; the pitch is the framebuffer width
-rounded up to that alignment.
-The minimum display-mode dimensions do not constrain framebuffer creation
-on GK6323; V1 can scan out, for example, a 128x128 linear NV21 buffer with
-256-byte pitch. Plane geometry and DMA span checks still apply.
+GK6323 uses its own video fetch and VP0 registers. Fixed bottom-to-top
+layer order is V0, V1, G0, G1. At CTA 1280x720p60 both video planes accept
+linear NV12 or NV21 in BT.709 limited range. V1 accepts an unscaled aligned
+rectangle with global alpha and has its own fetch engine, chroma filter
+and CSC. The minimum display-mode dimensions do not constrain framebuffer
+creation. A 128x128 NV21 buffer with 256-byte pitch can be used on V1.
+
+On V0, HDR10 input (BT.2020 with ``HDR_TRANSFER`` set to PQ) and SDR output
+use the static PQ-to-SDR curve at the default ``acc_level`` of zero. A
+nonzero CRTC ``acc_level`` also enables histogram feedback. On a V0 frame
+update, the driver uses the preceding frame's 64 cumulative ACC bins to
+adjust highlight roll-off and smooths the gains against the last submitted
+curve. It skips empty and nonmonotonic samples. The inactive coefficient
+bank is latched with the new framebuffer. Changing the level or conversion
+mode restarts from the corresponding static tables. No extra periodic
+updates are scheduled for a still picture. SDR and HLG retain their
+existing contrast processing.
 
 The video planes use local DMA GEM buffers or PRIME attachments that map
 the entire fetched span to the original RAM, not IOMMU, bounce or shadow
@@ -189,9 +195,8 @@ scanned-out buffer. Video scanout is independent of hardware decoding.
 
 An NV21 surface exported by GK6323 JPGD can use this PRIME path when its
 geometry and pitch satisfy the video plane requirements. JPEG captures
-report full-range JPEG colorimetry; the video planes currently expose
-only limited-range BT.709. Sharing the buffer does not convert its
-colorimetry, and the independent JPGD path is not a VDH video decoder.
+report full-range JPEG colorimetry. Set the plane color encoding and
+range to match the producer. Sharing a buffer preserves its sample values.
 
 Kernel, DTB and the complete module tree must come from the same build,
 including when rolling back. An identical kernel release string does not

@@ -384,22 +384,102 @@ static void histb_zme_pack(u8 *dst, const s16 *coef, unsigned int records)
 	}
 }
 
-void histb_vdp_cv200_build_zme(void *buffer, u32 src_width, u32 src_height,
-			     u32 dst_width, u32 dst_height)
+/*
+ * V0 must fetch a band of source lines within one display line period.
+ * DHD0 underruns above 1.3 Gpixels/s on wide reductions. Keep headroom
+ * for concurrent clients and use the smallest FDR step that fits.
+ */
+unsigned int histb_vdp_gk6323_vskip(u32 width, u32 height, u32 dst_height,
+				    u32 clock_khz, u32 htotal)
+{
+	u64 budget = 1152000ULL * htotal * dst_height;
+	u64 demand = (u64)width * clock_khz;
+	unsigned int skip = 0;
+
+	while (skip < 3 && height >= 2 * dst_height && demand * height > budget) {
+		height >>= 1;
+		skip++;
+	}
+
+	return skip;
+}
+
+/*
+ * GK6323 consumes slots 1..5 at offsets -2..2. The second half of
+ * the phase cycle mirrors them around slot 3. A half-line offset
+ * places integer samples at phase 16.
+ */
+static void gk6323_zme_pack_vl(u8 *dst, const s16 *src, bool enlarge)
+{
+	s16 taps[18 * 6] = {};
+	int phase;
+
+	for (phase = 0; phase <= 16; phase++, src += 6) {
+		s16 *p = taps + (16 - phase) * 6;
+
+		if (enlarge) {
+			int q = 32 - phase;
+
+			/*
+			 * Catmull-Rom outer taps. Split Q9 unity between the
+			 * central three taps at phase zero: +512 cannot be
+			 * represented by a signed ten-bit field.
+			 */
+			p[1] = -(phase * phase * q / 128);
+			p[4] = phase ? -(phase * q * q / 128) : 1;
+		} else {
+			int delta, shift;
+
+			/* Fold the six-tap low-pass response into five taps. */
+			delta = phase * 16 - 2 * (src[4] - src[0]) - src[3] + src[1];
+			shift = delta / 3;
+			p[1] = src[4] + shift;
+			p[4] = src[1] + shift;
+			p[5] = src[0] - shift;
+		}
+
+		/* Enforce a centroid of -phase / 32 lines and Q9 unity. */
+		p[2] = phase * 16 - 2 * p[1] + p[4] + 2 * p[5];
+		p[3] = 512 - p[1] - p[2] - p[4] - p[5];
+	}
+	histb_zme_pack(dst, taps, 9);
+}
+
+static void histb_vdp_build_zme(void *buffer, u32 src_width, u32 src_height,
+				u32 dst_width, u32 dst_height, bool is_420,
+				bool gk6323)
 {
 	u64 h_percent = div_u64((u64)dst_width * 100, src_width);
 	u64 v_percent = div_u64((u64)dst_height * 100, src_height);
 	enum histb_zme_ratio h = histb_zme_ratio(h_percent);
 	enum histb_zme_ratio v = histb_zme_ratio(v_percent);
 	/* Match the BSP: double the truncated luma percentage for 420 -> 422. */
-	enum histb_zme_ratio cv = histb_zme_ratio(v_percent * 2);
+	enum histb_zme_ratio cv = histb_zme_ratio(is_420 ? v_percent * 2 : v_percent);
 	u8 *dst = buffer;
 
 	memset(buffer, 0, HISTB_VDP_CV200_ZME_SIZE);
 	histb_zme_pack(dst, cv200_coefficients[h].lh8, 12);
 	histb_zme_pack(dst + 256, cv200_coefficients[h].c4, 6);
-	histb_zme_pack(dst + 512, cv200_coefficients[v].lv6, 9);
+	if (gk6323)
+		gk6323_zme_pack_vl(dst + 512, cv200_coefficients[v].lv6,
+				   dst_height > src_height);
+	else
+		histb_zme_pack(dst + 512, cv200_coefficients[v].lv6, 9);
 	histb_zme_pack(dst + 768, cv200_coefficients[cv].c4, 6);
+}
+
+void histb_vdp_gk6323_build_zme(void *buffer, u32 src_width, u32 src_height,
+				u32 dst_width, u32 dst_height, bool is_420)
+{
+	histb_vdp_build_zme(buffer, src_width, src_height, dst_width, dst_height,
+			    is_420, true);
+}
+
+void histb_vdp_cv200_build_zme(void *buffer, u32 src_width, u32 src_height,
+			     u32 dst_width, u32 dst_height)
+{
+	histb_vdp_build_zme(buffer, src_width, src_height, dst_width, dst_height,
+			    true, false);
 }
 
 /* GP0 graphics ZME filter weights generated via linear interpolation.
@@ -431,4 +511,193 @@ void histb_vdp_cv200_build_gp0_bilinear(void *buffer)
 			put_unaligned_le16(right, row + 2 * 2);
 		}
 	}
+}
+
+/* Exact retail stock GP0 ZME tables (g_pq_gfx_zme_reduce_coef, Q6). */
+static const s16 gk6323_gp0_h_6m[64] = {
+	  0,   0,  -4,   6,  58,   6,  -4,   2,
+	  0,   0,  -2,   0,  56,  14,  -6,   2,
+	  0,   0,   0,  -5,  52,  22,  -8,   3,
+	  0,   0,   1,  -7,  46,  30,  -9,   3,
+	  0,   0,   2,  -9,  40,  38,  -9,   2,
+	  0,   0,   3,  -9,  30,  46,  -7,   1,
+	  0,   0,   3,  -8,  22,  52,  -5,   0,
+	  0,   0,   2,  -6,  14,  56,   0,  -2,
+};
+static const s16 gk6323_gp0_h_cubic[64] = {
+	  0,   0,   0,   0,  63,   0,   0,   0,
+	  0,   0,   1,   2,  50,   8,   3,   0,
+	  0,   0,   1,   1,  46,  14,   2,   0,
+	  0,   0,   3,   0,  42,  16,   1,   2,
+	  0,   0,   2,   0,  30,  30,   0,   2,
+	  0,   0,   2,   1,  16,  42,   0,   3,
+	  0,   0,   0,   2,  14,  46,   1,   1,
+	  0,   0,   0,   3,   8,  50,   2,   1,
+};
+static const s16 gk6323_gp0_h_36m[64] = {
+	  0,   0,   2,  15,  31,  15,   1,   0,
+	  0,   0,   2,  13,  28,  19,   2,   0,
+	  0,   0,   1,  11,  26,  22,   4,   0,
+	  0,   0,   1,   9,  25,  23,   6,   0,
+	  0,   0,   1,   7,  24,  24,   7,   1,
+	  0,   0,   0,   6,  23,  25,   9,   1,
+	  0,   0,   0,   4,  22,  26,  11,   1,
+	  0,   0,   0,   2,  19,  28,  13,   2,
+};
+static const s16 gk6323_gp0_h_2m[64] = {
+	  0,   0,   5,  16,  22,  16,   5,   0,
+	  0,   0,   4,  14,  22,  17,   6,   1,
+	  0,   0,   3,  13,  22,  18,   7,   1,
+	  0,   0,   3,  11,  21,  19,   9,   1,
+	  0,   0,   2,  10,  20,  20,  10,   2,
+	  0,   0,   1,   9,  19,  21,  11,   3,
+	  0,   0,   1,   7,  18,  22,  13,   3,
+	  0,   0,   1,   6,  17,  22,  14,   4,
+};
+static const s16 gk6323_gp0_v_6m[128] = {
+	  0,   0,   0,   0,  10,  48,  10,  -4,
+	  0,   0,   0,   0,   7,  48,  13,  -4,
+	  0,   0,   0,   0,   5,  48,  16,  -5,
+	  0,   0,   0,   0,   3,  47,  19,  -5,
+	  0,   0,   0,   0,   1,  45,  23,  -5,
+	  0,   0,   0,   0,  -1,  44,  26,  -5,
+	  0,   0,   0,   0,  -2,  41,  30,  -5,
+	  0,   0,   0,   0,  -3,  39,  33,  -5,
+	  0,   0,   0,   0,  -4,  36,  36,  -4,
+	  0,   0,   0,   0,  -5,  33,  39,  -3,
+	  0,   0,   0,   0,  -5,  30,  41,  -2,
+	  0,   0,   0,   0,  -5,  26,  44,  -1,
+	  0,   0,   0,   0,  -5,  23,  45,   1,
+	  0,   0,   0,   0,  -5,  19,  47,   3,
+	  0,   0,   0,   0,  -5,  16,  48,   5,
+	  0,   0,   0,   0,  -4,  13,  48,   7,
+};
+static const s16 gk6323_gp0_v_cubic[128] = {
+	  0,   0,   0,   0,   0,  63,   0,   0,
+	  0,   0,   0,   0,   2,  51,   7,   4,
+	  0,   0,   0,   0,   1,  49,  11,   3,
+	  0,   0,   0,   0,   1,  46,  14,   3,
+	  0,   0,   0,   0,   0,  43,  18,   3,
+	  0,   0,   0,   0,   0,  39,  23,   2,
+	  0,   0,   0,   0,   0,  36,  26,   2,
+	  0,   0,   0,   0,   0,  33,  29,   2,
+	  0,   0,   0,   0,   1,  31,  31,   1,
+	  0,   0,   0,   0,   2,  29,  33,   0,
+	  0,   0,   0,   0,   2,  26,  36,   0,
+	  0,   0,   0,   0,   2,  23,  39,   0,
+	  0,   0,   0,   0,   3,  18,  43,   0,
+	  0,   0,   0,   0,   3,  14,  46,   1,
+	  0,   0,   0,   0,   3,  11,  49,   1,
+	  0,   0,   0,   0,   4,   7,  51,   2,
+};
+static const s16 gk6323_gp0_v_48m[128] = {
+	  0,   0,   0,   0,  10,  44,  10,   0,
+	  0,   0,   0,   0,   8,  44,  12,   0,
+	  0,   0,   0,   0,   7,  42,  15,   0,
+	  0,   0,   0,   0,   5,  42,  17,   0,
+	  0,   0,   0,   0,   4,  41,  18,   1,
+	  0,   0,   0,   0,   3,  38,  22,   1,
+	  0,   0,   0,   0,   3,  36,  24,   1,
+	  0,   0,   0,   0,   2,  33,  27,   2,
+	  0,   0,   0,   0,   2,  30,  30,   2,
+	  0,   0,   0,   0,   2,  27,  33,   2,
+	  0,   0,   0,   0,   1,  25,  36,   2,
+	  0,   0,   0,   0,   1,  22,  38,   3,
+	  0,   0,   0,   0,   1,  18,  41,   4,
+	  0,   0,   0,   0,   0,  17,  42,   5,
+	  0,   0,   0,   0,   0,  15,  43,   6,
+	  0,   0,   0,   0,   0,  12,  44,   8,
+};
+static const s16 gk6323_gp0_v_45m[128] = {
+	  0,   0,   0,   0,  14,  39,  14,  -3,
+	  0,   0,   0,   0,  12,  39,  16,  -3,
+	  0,   0,   0,   0,  10,  39,  18,  -3,
+	  0,   0,   0,   0,   8,  38,  21,  -3,
+	  0,   0,   0,   0,   6,  38,  23,  -3,
+	  0,   0,   0,   0,   4,  37,  25,  -2,
+	  0,   0,   0,   0,   3,  34,  28,  -1,
+	  0,   0,   0,   0,   1,  34,  30,  -1,
+	  0,   0,   0,   0,   0,  32,  32,   0,
+	  0,   0,   0,   0,  -1,  30,  34,   1,
+	  0,   0,   0,   0,  -1,  28,  34,   3,
+	  0,   0,   0,   0,  -2,  25,  37,   4,
+	  0,   0,   0,   0,  -3,  23,  38,   6,
+	  0,   0,   0,   0,  -3,  21,  38,   8,
+	  0,   0,   0,   0,  -3,  18,  39,  10,
+	  0,   0,   0,   0,  -3,  16,  39,  12,
+};
+static const s16 gk6323_gp0_v_4m[128] = {
+	  0,   0,   0,   0,  15,  36,  15,  -2,
+	  0,   0,   0,   0,  13,  36,  17,  -2,
+	  0,   0,   0,   0,  11,  36,  19,  -2,
+	  0,   0,   0,   0,   9,  35,  21,  -1,
+	  0,   0,   0,   0,   8,  35,  22,  -1,
+	  0,   0,   0,   0,   6,  34,  24,   0,
+	  0,   0,   0,   0,   5,  32,  26,   1,
+	  0,   0,   0,   0,   4,  31,  28,   1,
+	  0,   0,   0,   0,   2,  30,  30,   2,
+	  0,   0,   0,   0,   1,  28,  31,   4,
+	  0,   0,   0,   0,   1,  26,  32,   5,
+	  0,   0,   0,   0,   0,  24,  34,   6,
+	  0,   0,   0,   0,  -1,  22,  35,   8,
+	  0,   0,   0,   0,  -1,  21,  35,   9,
+	  0,   0,   0,   0,  -2,  19,  36,  11,
+	  0,   0,   0,   0,  -2,  17,  36,  13,
+};
+
+static const struct {
+	const s16 *h;
+	const s16 *v;
+} gk6323_gp0_zme_slots[HISTB_VDP_GK6323_GP0_COEF_SLOTS] = {
+	{ gk6323_gp0_h_6m, gk6323_gp0_v_6m },
+	{ gk6323_gp0_h_cubic, gk6323_gp0_v_cubic },
+	{ gk6323_gp0_h_cubic, gk6323_gp0_v_cubic },
+	{ gk6323_gp0_h_36m, gk6323_gp0_v_48m },
+	{ gk6323_gp0_h_2m, gk6323_gp0_v_45m },
+	{ gk6323_gp0_h_2m, gk6323_gp0_v_4m },
+	{ gk6323_gp0_h_2m, gk6323_gp0_v_4m },
+};
+
+static void gk6323_gp0_pack_reversed(u8 *dst, const s16 *src, unsigned int count)
+{
+	unsigned int i;
+
+	/* Match stock pq_mng_gzme_load_coef_h/v: reverse each 8-tap row (i ^ 7). */
+	for (i = 0; i < count; i++)
+		put_unaligned_le16((u16)src[i ^ 7], dst + i * 2);
+}
+
+void histb_vdp_gk6323_build_gp0_zme(void *buffer)
+{
+	u8 *dst = buffer;
+	unsigned int slot;
+
+	memset(buffer, 0, HISTB_VDP_GK6323_GP0_COEF_SIZE);
+	for (slot = 0; slot < HISTB_VDP_GK6323_GP0_COEF_SLOTS; slot++) {
+		u8 *base = dst + slot * HISTB_VDP_GK6323_GP0_SLOT_SIZE;
+
+		gk6323_gp0_pack_reversed(base, gk6323_gp0_zme_slots[slot].h, 64);
+		gk6323_gp0_pack_reversed(base + 128, gk6323_gp0_zme_slots[slot].v, 128);
+	}
+}
+
+unsigned int histb_vdp_gk6323_gp0_zme_slot(u32 hratio)
+{
+	u32 r = hratio >> 8;
+	u32 q = r ? 16777216U / r : 0;
+
+	/* Exact stock pq_mng_get_gfx_hlfir_coef threshold ladder. */
+	if (q > 4096)
+		return 0;
+	if (q > 0xd99)
+		return 1;
+	if (q >= 3072)
+		return 2;
+	if (q >= 2048)
+		return 3;
+	if (q > 0x554)
+		return 4;
+	if (q >= 1024)
+		return 5;
+	return 6;
 }

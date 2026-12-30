@@ -58,4 +58,54 @@
  */
 #define DRM_FORMAT_MOD_HISTB_VDH_10BIT fourcc_mod_code(HISTB, 1)
 
+/*
+ * Uncompressed GK6323 VDH HT10 reconstruction for V0. Use the same
+ * DRM_FORMAT_YUV420_10BIT fourcc, single object, coded geometry, plane
+ * offsets and crop rules as above. The whole buffer must be directly
+ * addressable below 2 GiB. The pitch differs from CV200. A width exactly
+ * divisible by 256 keeps its width in bytes. Otherwise round upwards
+ * to an odd multiple of 256 (e.g. 1920 -> 2304, 3840 -> 3840).
+ *
+ * In each high-eight region, tiles run left to right with 64 samples
+ * per row and R rows (16 luma, 8 interleaved CrCb). In tile column t,
+ * logical row r within the tile maps to r XOR ((4 * t) % R).
+ * Each low region uses 64-sample by 2-row tiles, 16 bytes per row,
+ * four samples per byte in increasing order from the least significant
+ * pair of bits. Tile columns include pitch padding in all four regions.
+ */
+#define DRM_FORMAT_MOD_HISTB_GK6323_10BIT fourcc_mod_code(HISTB, 2)
+
+/*
+ * GK6323 G0/G1 read sub-byte indices from the low bits first.
+ * C1, C2 and C4 use this explicit modifier. C8 uses LINEAR.
+ */
+#define DRM_FORMAT_MOD_HISTB_GK6323_CLUT_LSB fourcc_mod_code(HISTB, 3)
+
+/*
+ * GK6323 per-pixel alpha followed by the palette index in the low bits.
+ * C4 uses one byte per pixel (A4:C4), C8 one little-endian word (A8:C8).
+ */
+#define DRM_FORMAT_MOD_HISTB_GK6323_CLUT_ALPHA fourcc_mod_code(HISTB, 4)
+
+/*
+ * The CRTC GK6323_CLUT blob holds 256 native-endian 0xAARRGGBB entries
+ * shared by G0 and G1. Indexed scanout requires a palette.
+ */
+#define DRM_HISTB_CLUT_ENTRIES 256
+
+/*
+ * GK6323_COLORKEY takes a drm_histb_colorkey blob. ID zero disables keying.
+ * Each field ending in _rgb is 0x00RRGGBB. The key makes a pixel transparent
+ * when all masked components lie in their inclusive intervals. OUTSIDE keys
+ * pixels where each component is <= its minimum or >= its maximum.
+ */
+#define DRM_HISTB_COLORKEY_OUTSIDE (1U << 0)
+
+struct drm_histb_colorkey {
+	__u32 min_rgb;
+	__u32 max_rgb;
+	__u32 mask_rgb;
+	__u32 flags;
+};
+
 #endif /* _UAPI_HISTB_DRM_H_ */

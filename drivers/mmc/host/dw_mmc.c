@@ -231,7 +231,7 @@ static void dw_mci_wait_while_busy(struct dw_mci *host, u32 cmd_flags)
 	}
 }
 
-static void mci_send_cmd(struct dw_mci_slot *slot, u32 cmd, u32 arg)
+static int mci_send_cmd(struct dw_mci_slot *slot, u32 cmd, u32 arg)
 {
 	struct dw_mci *host = slot->host;
 	unsigned int cmd_status = 0;
@@ -248,7 +248,10 @@ static void mci_send_cmd(struct dw_mci_slot *slot, u32 cmd, u32 arg)
 		dev_err(&slot->mmc->class_dev,
 			"Timeout sending command (cmd %#x arg %#x status %#x)\n",
 			cmd, arg, cmd_status);
+		return -ETIMEDOUT;
 	}
+
+	return 0;
 }
 
 static u32 dw_mci_prepare_command(struct mmc_host *mmc, struct mmc_command *cmd)
@@ -419,6 +422,9 @@ static inline void send_stop_abort(struct dw_mci *host, struct mmc_data *data)
 {
 	struct mmc_command *stop = &host->stop_abort;
 
+	if (!host->stop_cmdr)
+		return;
+
 	dw_mci_start_command(host, stop, host->stop_cmdr);
 }
 
@@ -453,6 +459,9 @@ static void dw_mci_idmac_reset(struct dw_mci *host)
 	/* Software reset of DMA */
 	bmod |= SDMMC_IDMAC_SWRESET;
 	mci_writel(host, BMOD, bmod);
+	if (readl_poll_timeout_atomic(host->regs + SDMMC_BMOD, bmod,
+				      !(bmod & SDMMC_IDMAC_SWRESET), 1, 1000))
+		dev_warn(host->dev, "IDMAC software reset timeout\n");
 }
 
 static void dw_mci_idmac_stop_dma(struct dw_mci *host)
@@ -752,6 +761,8 @@ static int dw_mci_idmac_start_dma(struct dw_mci *host, unsigned int sg_len)
 
 	/* Enable the IDMAC */
 	temp = mci_readl(host, BMOD);
+	temp &= ~GENMASK(10, 8);
+	temp |= ((mci_readl(host, FIFOTH) >> 28) & 0x7) << 8;
 	temp |= SDMMC_IDMAC_ENABLE | SDMMC_IDMAC_FB;
 	mci_writel(host, BMOD, temp);
 
@@ -1039,6 +1050,9 @@ static void dw_mci_ctrl_thld(struct dw_mci *host, struct mmc_data *data)
 	 * CDTHRCTL doesn't exist prior to 240A (in fact that register offset is
 	 * in the FIFO region, so we really shouldn't access it).
 	 */
+	if (host->drv_data && host->drv_data->fixed_threshold)
+		return;
+
 	if (host->verid < DW_MMC_240A ||
 		(host->verid < DW_MMC_280A && data->flags & MMC_DATA_WRITE))
 		return;
@@ -1319,6 +1333,7 @@ static void __dw_mci_start_request(struct dw_mci *host,
 				   struct dw_mci_slot *slot,
 				   struct mmc_command *cmd)
 {
+	const struct dw_mci_drv_data *drv_data = host->drv_data;
 	struct mmc_request *mrq;
 	struct mmc_data	*data;
 	u32 cmdflags;
@@ -1332,6 +1347,9 @@ static void __dw_mci_start_request(struct dw_mci *host,
 	host->cmd_status = 0;
 	host->data_status = 0;
 	host->dir_status = 0;
+
+	if (drv_data && drv_data->prepare_command)
+		drv_data->prepare_command(host, cmd);
 
 	data = cmd->data;
 	if (data) {
@@ -1459,12 +1477,36 @@ static void dw_mci_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 		slot->ctype = SDMMC_CTYPE_1BIT;
 	}
 
+	/* Timing may change without a new card frequency. Latch a fresh
+	 * divider after updating the source, including at the same rate.
+	 */
+	if (drv_data && drv_data->set_clock && ios->clock &&
+	    ios->power_mode == MMC_POWER_ON) {
+		struct dw_mci *host = slot->host;
+
+		host->current_speed = 0;
+		mmc->actual_clock = 0;
+		mci_writel(host, CLKENA, 0);
+		ret = mci_send_cmd(slot, SDMMC_CMD_UPD_CLK | SDMMC_CMD_PRV_DAT_WAIT, 0);
+		if (!ret)
+			ret = drv_data->set_clock(host, ios);
+		if (ret) {
+			unsigned long rate = clk_get_rate(host->ciu_clk);
+
+			dev_err(host->dev, "clock setup failed: %d, restoring card clock\n", ret);
+			if (rate)
+				host->bus_hz = rate;
+			/* Force a fresh divider and CLKENA update below. */
+		}
+	}
+
 	regs = mci_readl(slot->host, UHS_REG);
 
 	/* DDR mode set */
 	if (ios->timing == MMC_TIMING_MMC_DDR52 ||
 	    ios->timing == MMC_TIMING_UHS_DDR50 ||
-	    ios->timing == MMC_TIMING_MMC_HS400)
+	    (ios->timing == MMC_TIMING_MMC_HS400 &&
+	     !(drv_data && drv_data->hs400_no_ddr)))
 		regs |= ((0x1 << slot->id) << 16);
 	else
 		regs &= ~((0x1 << slot->id) << 16);
@@ -1911,10 +1953,14 @@ static void dw_mci_request_end(struct dw_mci *host, struct mmc_request *mrq)
 	__releases(&host->lock)
 	__acquires(&host->lock)
 {
+	const struct dw_mci_drv_data *drv_data = host->drv_data;
 	struct dw_mci_slot *slot;
 	struct mmc_host	*prev_mmc = host->slot->mmc;
 
 	WARN_ON(host->cmd || host->data);
+
+	if (drv_data && drv_data->complete_request)
+		drv_data->complete_request(host, mrq);
 
 	host->slot->mrq = NULL;
 	host->mrq = NULL;
@@ -2161,6 +2207,14 @@ static void dw_mci_work_func(struct work_struct *t)
 					continue;
 				}
 
+				if (!host->stop_cmdr) {
+					dw_mci_stop_dma(host);
+					host->data = NULL;
+					dw_mci_reset(host);
+					dw_mci_request_end(host, mrq);
+					goto unlock;
+				}
+
 				send_stop_abort(host, data);
 				dw_mci_stop_dma(host);
 				state = STATE_SENDING_STOP;
@@ -2252,7 +2306,7 @@ static void dw_mci_work_func(struct work_struct *t)
 			err = dw_mci_data_complete(host, data);
 
 			if (!err) {
-				if (!data->stop || mrq->sbc) {
+				if (!data->stop || mrq->sbc || !host->stop_cmdr) {
 					if (mrq->sbc && data->stop)
 						data->stop->error = 0;
 					dw_mci_request_end(host, mrq);
@@ -3710,10 +3764,12 @@ int dw_mci_runtime_resume(struct device *dev)
 		dw_mci_set_ios(host->slot->mmc, &host->slot->mmc->ios);
 
 	/* Force setup bus to guarantee available clock output */
-	dw_mci_setup_bus(host->slot, true);
+	if (host->slot && host->slot->clock &&
+	    host->slot->mmc->ios.power_mode == MMC_POWER_ON)
+		dw_mci_setup_bus(host->slot, true);
 
 	/* Re-enable SDIO interrupts. */
-	if (sdio_irq_claimed(host->slot->mmc))
+	if (host->slot && sdio_irq_claimed(host->slot->mmc))
 		__dw_mci_enable_sdio_irq(host->slot, 1);
 
 	/* Now that slots are all setup, we can enable card detect */

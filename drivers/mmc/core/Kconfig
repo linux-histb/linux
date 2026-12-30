@@ -13,6 +13,16 @@ config PWRSEQ_EMMC
 	  This driver can also be built as a module. If so, the module
 	  will be called pwrseq_emmc.
 
+config PWRSEQ_GK6323
+	tristate "Goke GK6323V100C SDIO wireless module power sequence"
+	depends on OF && GPIOLIB && (ARCH_GOKE || COMPILE_TEST)
+	select MFD_SYSCON
+	help
+	  Enable the SDIO1 card-present signal on Goke GK6323V100C
+	  boards with a soldered wireless module. The signal follows
+	  the wireless module reset sequence.
+	  Say Y if your board uses this internal SDIO1 detection line.
+
 config PWRSEQ_SD8787
 	tristate "HW reset support for SD8787 BT + Wifi module"
 	depends on OF && (MWIFIEX != n || BT_MRVL_SDIO != n || LIBERTAS_SDIO != n || WILC1000_SDIO != n)

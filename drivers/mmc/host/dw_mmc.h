@@ -592,6 +592,9 @@ struct dw_mci_slot {
  *	the controllers
  * @init: early implementation specific initialization.
  * @set_ios: handle bus specific extensions.
+ * @set_clock: program the source and pads with the card clock stopped.
+ * @fixed_threshold: let the platform own CDTHRCTL across requests.
+ * @hs400_no_ddr: use only DDR_REG for HS400.
  * @parse_dt: parse implementation specific device tree properties.
  * @execute_tuning: implementation specific tuning procedure.
  * @prepare_hs400_tuning: prepare implementation specific HS400 parameters.
@@ -599,6 +602,8 @@ struct dw_mci_slot {
  * @set_data_timeout: implementation specific timeout.
  * @get_drto_clks: implementation specific cycle count for data read timeout.
  * @hw_reset: implementation specific HW reset.
+ * @prepare_command: implementation specific pre-command hook under host->lock.
+ * @complete_request: implementation specific post-request hook under host->lock.
  * @strict_reset: fail probe when the controller reset sequence fails.
  *
  * Provide controller implementation specific extensions. The usage of this
@@ -610,6 +615,9 @@ struct dw_mci_drv_data {
 	u32		num_caps;
 	u32		common_caps;
 	int		(*init)(struct dw_mci *host);
+	int		(*set_clock)(struct dw_mci *host, struct mmc_ios *ios);
+	bool		fixed_threshold;
+	bool		hs400_no_ddr;
 	void		(*set_ios)(struct dw_mci *host, struct mmc_ios *ios);
 	int		(*parse_dt)(struct dw_mci *host);
 	int		(*execute_tuning)(struct dw_mci_slot *slot, u32 opcode);
@@ -623,6 +631,10 @@ struct dw_mci_drv_data {
 					  unsigned int timeout_ns);
 	u32		(*get_drto_clks)(struct dw_mci *host);
 	void		(*hw_reset)(struct dw_mci *host);
+	void		(*prepare_command)(struct dw_mci *host,
+					   struct mmc_command *cmd);
+	void		(*complete_request)(struct dw_mci *host,
+					    struct mmc_request *mrq);
 	bool		strict_reset;
 };
 #endif /* _DW_MMC_H_ */

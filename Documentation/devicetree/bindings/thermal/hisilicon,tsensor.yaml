@@ -55,6 +55,17 @@ allOf:
         reg-names: false
         nvmem-cells: false
         nvmem-cell-names: false
+  - if:
+      not:
+        properties:
+          compatible:
+            const: goke,gk6323v100c-tsensor
+    then:
+      properties:
+        hisilicon,sysctrl: false
+        goke,crg: false
+        goke,dmc0: false
+        goke,dmc1: false
 
 properties:
   compatible:
@@ -77,6 +88,22 @@ properties:
   nvmem-cell-names:
     items:
       - const: temperature
+
+  hisilicon,sysctrl:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Optional GK6323V100C system controller syscon for SC_GENM13 thermal band state.
+
+  goke,crg:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Optional GK6323V100C CRG syscon for DDRPLL frequency inspection.
+
+  goke,dmc0:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Optional GK6323V100C DMC0 syscon for LPDDR4 >95 C refresh-rate doubling.
+
+  goke,dmc1:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Optional GK6323V100C DMC1 syscon for LPDDR4 >95 C refresh-rate doubling.
 
   clocks:
     maxItems: 1

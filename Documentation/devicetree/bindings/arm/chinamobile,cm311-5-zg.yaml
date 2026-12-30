@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/arm/chinamobile,cm311-5-zg.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: China Mobile CM311-5 ZG
+
+maintainers:
+  - Gkxie <27680715+Gkxie@users.noreply.github.com>
+
+description:
+  The MV033V02 board uses a Goke GK6323V100C with eMMC, an internal
+  Ethernet PHY and a UART Bluetooth controller.
+
+properties:
+  $nodename:
+    const: '/'
+
+  compatible:
+    items:
+      - const: chinamobile,cm311-5-zg
+      - pattern: ^goke,gk6323v100c$
+
+additionalProperties: true

@@ -12,12 +12,36 @@ maintainers:
 
 description: |
   Read-only access to the temperature calibration word at OTP address 0x258
-  and CPU voltage trim bytes at 0x44c and 0x44e. The provider serializes read
-  transactions and restores controller state. OTP programming, device
-  identifiers and key material are not exposed.
+  and CPU voltage trim bytes at 0x44c and 0x44e. On GK6323V100C, additional
+  read-only cells expose the core (0x44d) and GPU (0x44f) voltage trim bytes
+  and chip trim word (0x4fc). The provider serializes read transactions and
+  restores controller state. On GK6323V100C an optional second register range
+  supplies the read-only production code used to select the internal Ethernet
+  PHY calibration adjustment. Only bits 30 through 16 of this shadow word are
+  relevant. OTP programming, device identifiers and key material are not
+  exposed.
 
 allOf:
   - $ref: nvmem.yaml#
+  - if:
+      properties:
+        compatible:
+          const: hisilicon,hi3798mv310-otp
+    then:
+      properties:
+        reg:
+          maxItems: 1
+        phy-trim@178: false
+        core@44d: false
+        gpu@44f: false
+        trim@4fc: false
+  - if:
+      required:
+        - phy-trim@178
+    then:
+      properties:
+        reg:
+          minItems: 2
 
 properties:
   compatible:
@@ -25,11 +49,27 @@ properties:
       - goke,gk6323v100c-otp
       - hisilicon,hi3798mv310-otp
   reg:
-    maxItems: 1
+    minItems: 1
+    items:
+      - description: OTPv200 transaction registers
+      - description: GK6323V100C Ethernet PHY trim selector shadow word
   '#address-cells':
     const: 1
   '#size-cells':
     const: 1
+
+  phy-trim@178:
+    type: object
+    description: |
+      Four-byte little-endian selector at offset 0x178 in the calibration
+      address space. This word is read directly from the second register
+      range, independently of the OTP transaction interface.
+    properties:
+      reg:
+        maxItems: 1
+    required:
+      - reg
+    additionalProperties: false
 
   temperature@258:
     type: object
@@ -50,6 +90,15 @@ properties:
       - reg
     additionalProperties: false
 
+  core@44d:
+    type: object
+    properties:
+      reg:
+        maxItems: 1
+    required:
+      - reg
+    additionalProperties: false
+
   cpu-800m@44e:
     type: object
     properties:
@@ -60,6 +109,15 @@ properties:
     additionalProperties: false
 
   gpu@44f:
+    type: object
+    properties:
+      reg:
+        maxItems: 1
+    required:
+      - reg
+    additionalProperties: false
+
+  trim@4fc:
     type: object
     properties:
       reg:

@@ -28,10 +28,14 @@ description: |
   maximum of the CPU vote, GPU vote, and voltage floor for the current CPU
   clock.
 
-  GK6323 uses a different PWM encoding, caps the output at 1.185 V and
-  validates CPU HPM and both GPU HPM bands before changing the rail. Its
-  GPU trim byte is additional to the two CPU trim bytes. Both products
-  apply the highest effective voltage requirement to the single supply.
+  GK6323 uses a different PWM encoding, caps the output at 1.185 V, anchors
+  core_floor_uv at boot_uv, applies +60/+30 mV open-loop headroom and dynamic
+  SC_GENM13 low-temperature compensation (using DMC0 DDR-type detection), and
+  validates CPU HPM and both GPU HPM bands before changing the rail. Its GPU
+  and optional core OTP trim bytes supplement the two CPU trim bytes, and
+  optional CPU/GPU clock notifiers keep rail arbitration synchronized across
+  frequency transitions. Both products apply the highest effective voltage
+  requirement to the single supply.
 
 properties:
   compatible:
@@ -41,17 +45,24 @@ properties:
   reg:
     maxItems: 1
   clocks:
-    maxItems: 1
+    minItems: 1
+    maxItems: 2
   clock-names:
-    const: cpu
+    minItems: 1
+    items:
+      - const: cpu
+      - const: gpu
   hisilicon,sysctrl:
     $ref: /schemas/types.yaml#/definitions/phandle
-    description: System controller containing the MV310 HPM voltage coefficients.
+    description: System controller containing the HPM voltage coefficients and SC_GENM13 thermal band register.
+  goke,dmc0:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Optional GK6323V100C DMC0 syscon used to detect LPDDR4 cold-temperature boost policy.
 
   nvmem-cells:
     minItems: 2
-    maxItems: 3
-    description: CPU voltage trim cells and, on GK6323, the GPU voltage trim cell.
+    maxItems: 4
+    description: CPU voltage trim cells and, on GK6323, GPU and optional core voltage trim cells.
 
   nvmem-cell-names:
     minItems: 2
@@ -59,6 +70,7 @@ properties:
       - const: cpu-800m
       - const: cpu-1200m
       - const: gpu
+      - const: core
 
   regulators:
     type: object
@@ -91,12 +103,25 @@ allOf:
           const: goke,gk6323v100c-pwm-regulator
     then:
       properties:
+        clocks:
+          minItems: 1
+          maxItems: 2
+        clock-names:
+          minItems: 1
+          maxItems: 2
         nvmem-cells:
           minItems: 3
+          maxItems: 4
         nvmem-cell-names:
           minItems: 3
+          maxItems: 4
     else:
       properties:
+        clocks:
+          maxItems: 1
+        clock-names:
+          maxItems: 1
+        goke,dmc0: false
         nvmem-cells:
           maxItems: 2
         nvmem-cell-names:

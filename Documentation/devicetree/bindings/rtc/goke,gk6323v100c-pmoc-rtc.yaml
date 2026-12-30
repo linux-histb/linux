@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/rtc/goke,gk6323v100c-pmoc-rtc.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Goke GK6323V100C PMOC 8051 Standby Mailbox and Virtual RTC
+
+maintainers:
+  - hiper25 <whydonit@gmail.com>
+
+description: |
+  The GK6323V100C always-on 8051 PMOC microcontroller uses a shared SRAM
+  mailbox window at 0xf8407000 to exchange wakealarm duration, wake source
+  configuration (CEC, KeyLED, GPIO5 mask/polarity/level, Ethernet WoL, USB,
+  IR), and post-resume wake reason / standby duration seconds with Linux.
+  Because SYS_CNT resets across S3 power-off, the driver injects elapsed
+  8051 standby seconds into Linux timekeeping on resume and provides a
+  virtual RTC wakealarm backed by 8051 Timer0.
+
+allOf:
+  - $ref: rtc.yaml#
+
+properties:
+  compatible:
+    const: goke,gk6323v100c-pmoc-rtc
+
+  reg:
+    maxItems: 1
+    description: PMOC 8051 SRAM parameter/result mailbox window (0xf8407000).
+
+  goke,cec-wake-default:
+    type: boolean
+    description: Enable HDMI CEC standby wake by default at probe.
+
+  goke,keyled-wake-default:
+    type: boolean
+    description: Enable CT1642 KeyLED standby wake by default at probe.
+
+  goke,gpio-wake-mask:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 0xff
+    description: Default 8-bit GPIO5 standby wake bitmask.
+
+  goke,gpio-wake-polarity:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 0xff
+    description: Default 8-bit GPIO5 standby wake edge/level polarity mask.
+
+  goke,gpio-wake-level:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 0xff
+    description: Default 8-bit GPIO5 standby wake trigger-type (level vs edge) mask.
+
+required:
+  - compatible
+  - reg
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    rtc@f8407000 {
+        compatible = "goke,gk6323v100c-pmoc-rtc";
+        reg = <0xf8407000 0x1000>;
+        goke,cec-wake-default;
+    };

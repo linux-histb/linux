@@ -17,7 +17,6 @@ description: |+
 allOf:
   - $ref: /schemas/arm/primecell.yaml#
   - $ref: /schemas/watchdog/watchdog.yaml#
-  - $ref: /schemas/arm/primecell.yaml#
 
 # Need a custom select here or 'arm,primecell' will match on lots of nodes
 select:
@@ -40,6 +39,10 @@ properties:
           - const: arm,primecell
       - items:
           - const: hisilicon,hi3798cv200-sp805
+          - const: arm,sp805
+          - const: arm,primecell
+      - items:
+          - const: goke,gk6323v100c-sp805
           - const: arm,sp805
           - const: arm,primecell
 

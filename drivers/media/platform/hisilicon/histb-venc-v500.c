@@ -6,8 +6,11 @@
  * DMA addresses remain 32-bit; CPU pointers are native-width on ARM64.
  */
 #include <linux/build_bug.h>
+#include <linux/minmax.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <uapi/linux/histb-venc.h>
+
 #include "histb-venc-v500.h"
 
 static_assert(sizeof(struct histb_v500_config) == 0x2a4);
@@ -364,7 +367,7 @@ static const u32 g_h265LambdaSad[50] = {
 #define V500_TUNE(words, byte_offset) ((words)[(byte_offset) / sizeof(u32)])
 
 static inline u32 v500_tuning_bits(const u32 *tune, unsigned int offset,
-                                  u32 mask, unsigned int shift)
+				   u32 mask, unsigned int shift)
 {
 	return (V500_TUNE(tune, offset) & mask) << shift;
 }
@@ -383,39 +386,54 @@ static u32 v500_div(u32 numerator, u32 denominator)
 	return numerator / denominator;
 }
 
-void histb_v500_configure(void __iomem *regs, struct histb_v500_config *config,
-			 u32 *image, u32 *tune)
+static void v500_init_tuning(struct histb_v500_config *config, u32 *tune,
+			     bool gk6323)
 {
-	u32 value, mode, tuning_flag2, tuning_flag3, tuning_flag4, search_depth, packed_value;
-	u32 block_size, blocks_x, blocks_y, index, search_range = 0;
-	bool is_planar;
+	u32 search_depth, packed_value;
 
 	memcpy(tune, v500_defaults, sizeof(v500_defaults));
 	memcpy(tune, config, sizeof(*config));
+	if (gk6323) {
+		/* Match GK6323V100C 802 drv_venc_hal_init tuning defaults. */
+		tune[0x263] = 1;
+		tune[0x3c9] = 0;
+	}
 	memcpy(tune + 0xd5, config->control.protocol ? g_h265LambdaSsd :
 		g_h264LambdaSsd, 40 * sizeof(u32));
 	memcpy(tune + 0xfd, config->control.protocol ? g_h265LambdaSad :
 		g_h264LambdaSad, 40 * sizeof(u32));
 	/* Protocol-specific search/transform defaults from CfgReg. */
 	if (!config->control.protocol) {
-		tune[0xc3] = 4; tune[0xca] = 7; tune[0xcb] = 7;
-		tune[0xcc] = 7; tune[0x12c] = 0x20;
-		tune[0xcd] = 9; tune[0xce] = 11; tune[0xcf] = 14;
-		tune[0xd0] = 18; tune[0xd1] = 25;
+		tune[0xc3] = 4;
+		tune[0xca] = 7;
+		tune[0xcb] = 7;
+		tune[0xcc] = 7;
+		tune[0x12c] = 0x20;
+		tune[0xcd] = 9;
+		tune[0xce] = 11;
+		tune[0xcf] = 14;
+		tune[0xd0] = 18;
+		tune[0xd1] = 25;
 	} else {
-		tune[0xc3] = 2; tune[0xc9] = 3; tune[0xca] = 3;
-		tune[0xcb] = 5; tune[0xcc] = 5; tune[0x12c] = 0x60;
-		tune[0xcd] = 10; tune[0xce] = 15; tune[0xcf] = 20;
-		tune[0xd0] = 255; tune[0xd1] = 255;
+		tune[0xc3] = 2;
+		tune[0xc9] = gk6323 ? 0 : 3;
+		tune[0xca] = 3;
+		tune[0xcb] = gk6323 ? 4 : 5;
+		tune[0xcc] = 5;
+		tune[0x12c] = 0x60;
+		tune[0xcd] = gk6323 ? 45 : 10;
+		tune[0xce] = gk6323 ? 255 : 15;
+		tune[0xcf] = gk6323 ? 255 : 20;
+		tune[0xd0] = 255;
+		tune[0xd1] = 255;
 	}
-	tune[0xd2] = 255; tune[0xd3] = 255; tune[0xd4] = 255;
-	if (config->control.low_delay != 0) {
+	tune[0xd2] = 255;
+	tune[0xd3] = 255;
+	tune[0xd4] = 255;
+	/* Queued V4L2 frames have no producer tunnel, even with slice interrupts. */
+	if (config->buffer.tunnel) {
 		if (config->control.width < 0x780) {
-			if (config->control.width < 0x2d0) {
-				search_depth = 1;
-			} else {
-				search_depth = 2;
-			}
+			search_depth = config->control.width < 0x2d0 ? 1 : 2;
 			V500_TUNE(tune, 0x4b4) = search_depth;
 		} else {
 			V500_TUNE(tune, 0x4b4) = 3;
@@ -425,12 +443,7 @@ void histb_v500_configure(void __iomem *regs, struct histb_v500_config *config,
 	if (config->control.protocol == 0) {
 		V500_TUNE(tune, 0x4c0) = (u32)(packed_value == 0);
 		V500_TUNE(tune, 0x4bc) = (u32)(packed_value != 3);
-		if (packed_value != 3) {
-			search_depth = 5;
-		} else {
-			search_depth = 7;
-		}
-		V500_TUNE(tune, 0x4b8) = search_depth;
+		V500_TUNE(tune, 0x4b8) = packed_value != 3 ? 5 : 7;
 	} else {
 		V500_TUNE(tune, 0x4c0) = 0;
 		V500_TUNE(tune, 0x4bc) = 0;
@@ -450,8 +463,19 @@ void histb_v500_configure(void __iomem *regs, struct histb_v500_config *config,
 		V500_TUNE(tune, 0x99c) = 0;
 		V500_TUNE(tune, 0x10ac) = 0;
 	}
+	if (config->rc.avbr && config->rc.qp <= 27)
+		V500_TUNE(tune, 0x2fc) = 4;
+}
+
+static void v500_cfg_pic_and_mode(void __iomem *regs,
+				  const struct histb_v500_config *config,
+				  u32 *image, const u32 *tune, bool gk6323)
+{
+	u32 value, mode, tuning_flag2, tuning_flag3, tuning_flag4, packed_value;
+	u32 block_size, blocks_x, blocks_y, search_range = 0;
+
 	writel(config->image_dma, regs + 4 * (0x46));
-	writel(0xcf, regs);
+	writel(0xcd | ((config->control.low_delay & 1) << 1), regs);
 	writel(V500_TUNE(tune, 0xdb4), regs + 4 * (4));
 	writel(V500_TUNE(tune, 0xd8c) << 0x1f | v500_tuning_bits(tune, 0xd90, 1, 0x1e) |
 		(((V500_TUNE(tune, 0xdbc) - 1U) & 0x1ff)) << 0x10 |
@@ -468,15 +492,17 @@ void histb_v500_configure(void __iomem *regs, struct histb_v500_config *config,
 	blocks_y = v500_div(config->control.height - 1U + block_size, block_size);
 	value = v500_div(config->rc.target_bits, blocks_x * blocks_y);
 
-	writel((value & 0xfffff), regs + 4 * (0x93));
+	writel(min(value, 0xfffffU), regs + 4 * (0x93));
 	writel((V500_TUNE(tune, 0xf58) & 0xf), regs + 4 * (0x94));
 	packed_value = config->control.protocol;
 	value = V500_TUNE(tune, 0xf84) << 0x1f;
-	if (packed_value == 2) {
-		value = value | 0x4000000;
-	} else if (packed_value != 0) {
-		value = value | 0xc000000;
-	}
+	if (gk6323)
+		/* GK6323 802 cfg_vcpi_mode sets VEDU_VCPI_MODE[29:28] = 3. */
+		value |= 0x30000000;
+	if (packed_value == 2)
+		value |= 0x4000000;
+	else if (packed_value != 0)
+		value |= 0xc000000;
 	writel(value | v500_tuning_bits(tune, 0xe5c, 1, 0x1e) |
 		v500_tuning_bits(tune, 0x4bc, 3, 0x12) | v500_tuning_bits(tune, 0xe4c, 1, 0x15) |
 		v500_tuning_bits(tune, 0xe50, 1, 0x11) | (config->rc.intra & 1) << 0x10 |
@@ -496,12 +522,7 @@ void histb_v500_configure(void __iomem *regs, struct histb_v500_config *config,
 		(V500_TUNE(tune, 0xe6c) & 0xf);
 	image[1] = (((config->control.height - 1U) & 0x1fff)) << 0x10 |
 		((config->control.width - 1U) & 0x1fff);
-	if (V500_TUNE(tune, 0xff0) == 1) {
-		value = 3;
-	} else {
-		value = (V500_TUNE(tune, 0xe78) & 3);
-	}
-	image[5] = value;
+	image[5] = V500_TUNE(tune, 0xff0) == 1 ? 3 : (V500_TUNE(tune, 0xe78) & 3);
 	image[6] = (V500_TUNE(tune, 0xe80) & 1);
 	image[7] = v500_tuning_bits(tune, 0xe20, 0xf, 0xc) | v500_tuning_bits(tune, 0xe24, 0xf, 8) |
 		v500_tuning_bits(tune, 0xe30, 1, 4) | (V500_TUNE(tune, 0x4b8) & 7) |
@@ -521,8 +542,8 @@ void histb_v500_configure(void __iomem *regs, struct histb_v500_config *config,
 	tuning_flag3 = V500_TUNE(tune, 0xf48);
 	tuning_flag4 = V500_TUNE(tune, 0xf4c);
 	image[0xe] = 2;
-	image[0xd] = ((value & 1)) << 2 | ((mode & 1)) << 1 | (tuning_flag2 & 1) | ((tuning_flag3 & 1)) << 3 |
-		((tuning_flag4 & 1)) << 4;
+	image[0xd] = ((value & 1)) << 2 | ((mode & 1)) << 1 | (tuning_flag2 & 1) |
+		((tuning_flag3 & 1)) << 3 | ((tuning_flag4 & 1)) << 4;
 	image[0xf] = (V500_TUNE(tune, 0x97c) & 1) | v500_tuning_bits(tune, 0x980, 1, 1) |
 		v500_tuning_bits(tune, 0x304, 1, 2) | v500_tuning_bits(tune, 0x998, 1, 4) |
 		v500_tuning_bits(tune, 0x978, 1, 9) | v500_tuning_bits(tune, 0x300, 1, 8) |
@@ -544,17 +565,24 @@ void histb_v500_configure(void __iomem *regs, struct histb_v500_config *config,
 		v500_tuning_bits(tune, 0x112c, 1, 6) | v500_tuning_bits(tune, 0x1128, 1, 7) |
 		v500_tuning_bits(tune, 0x111c, 1, 8) | v500_tuning_bits(tune, 0x1124, 1, 9) |
 		v500_tuning_bits(tune, 0x1120, 1, 10);
-	if (config->control.protocol == 2) {
+	if (config->control.protocol == 2)
 		search_range = 0x13001b;
-	} else if (config->control.protocol == 0) {
+	else if (config->control.protocol == 0)
 		search_range = 0xf001f;
-	}
-	if (config->control.ddr_mode == 0) {
+	if (config->control.ddr_mode == 0)
 		writel(search_range, regs + 4 * (0x1f));
-	} else {
+	else
 		image[0x14] = search_range;
-	}
 	writel(0x10001, regs + 4 * (0x20));
+}
+
+static void v500_cfg_buffers(void __iomem *regs,
+			     const struct histb_v500_config *config,
+			     u32 *image, const u32 *tune)
+{
+	u32 value, mode;
+	bool is_planar;
+
 	image[0x16] = config->buffer.pme_info[config->buffer.pme_index];
 	value = (config->buffer.pme_index + 2) % 3;
 	image[0x17] = config->buffer.pme_info[value];
@@ -564,14 +592,16 @@ void histb_v500_configure(void __iomem *regs, struct histb_v500_config *config,
 	image[0x1a] = config->buffer.source_y;
 	image[0x1b] = config->buffer.source_c;
 	image[0x1c] = config->buffer.source_v;
-	image[0x1f] = config->buffer.source_stride_y << 0x10 | (config->buffer.source_stride_c & 0xffff);
+	image[0x1f] = config->buffer.source_stride_y << 0x10 |
+		      (config->buffer.source_stride_c & 0xffff);
 	image[0x20] = config->buffer.recon_y[config->buffer.recon_index];
 	image[0x21] = config->buffer.recon_c[config->buffer.recon_index];
-	image[0x22] = (config->buffer.recon_stride_y & 0xffff) | config->buffer.recon_stride_c << 0x10;
+	image[0x22] = (config->buffer.recon_stride_y & 0xffff) |
+		      config->buffer.recon_stride_c << 0x10;
 	image[0x26] = config->buffer.recon_y[!config->buffer.recon_index];
 	image[0x27] = config->buffer.recon_c[!config->buffer.recon_index];
 	image[0x28] = (config->buffer.recon_stride_y << 16) |
-		(config->buffer.recon_stride_c & 0xffff);
+		      (config->buffer.recon_stride_c & 0xffff);
 	image[0x2c] = config->buffer.pme[!config->buffer.recon_index];
 	image[0x34] = config->buffer.pme[config->buffer.recon_index];
 	image[0x36] = config->buffer.tmv[config->buffer.recon_index];
@@ -582,28 +612,45 @@ void histb_v500_configure(void __iomem *regs, struct histb_v500_config *config,
 	mode = config->buffer.store;
 	value = v500_tuning_bits(tune, 0x1008, 1, 0xe);
 	if (mode == 0) {
-		value = value | (u32)(config->buffer.package == 0) << 0x10;
+		value |= (u32)(config->buffer.package == 0) << 0x10;
 	} else {
 		is_planar = mode == 2;
-		if (is_planar) {
+		if (is_planar)
 			mode = 3;
-		}
-		value = value | (config->buffer.package & 0xff) << 0x10;
-		if (!is_planar) {
-			if (mode == 1) {
-				mode = 6;
-			} else {
-				mode = 0;
-			}
-		}
+		value |= (config->buffer.package & 0xff) << 0x10;
+		if (!is_planar)
+			mode = mode == 1 ? 6 : 0;
 	}
-	value = value | ((mode & 0xf)) << 6;
-	if (config->control.ddr_mode == 0) {
+	value |= (mode & 0xf) << 6;
+	if (config->control.ddr_mode == 0)
 		writel(value, regs + 4 * (0x47));
-	} else {
+	else
 		image[0x3b] = value;
+}
+
+/* GK6323 list images use 16-pixel units for both codecs, including HEVC. */
+void histb_v500_set_roi(u32 *image, const struct histb_venc_roi_region *regions)
+{
+	u32 mask = 0;
+	unsigned int i;
+
+	for (i = 0; i < HISTB_VENC_ROI_COUNT; i++) {
+		const struct histb_venc_roi_region *r = &regions[i];
+
+		if (!r->width)
+			continue;
+		mask |= BIT(i);
+		/* Four byte lanes per word, signed seven-bit relative QP in each. */
+		image[0x41 + i / 4] |= (r->qp_delta & 0x7f) << (8 * (i % 4));
+		image[0x43 + i] = r->width | r->height << 16;
+		image[0x4b + i] = r->x | r->y << 16;
 	}
-	image[0x40] = 0;
+	image[0x40] = mask ? BIT(24) | mask : 0;
+}
+
+static void v500_cfg_me_rdo(const struct histb_v500_config *config,
+			    u32 *image, const u32 *tune)
+{
 	image[0x53] =
 		v500_tuning_bits(tune, 0x2b0, 0x1f, 0x10) | (V500_TUNE(tune, 0x534) & 0xff) |
 		v500_tuning_bits(tune, 0x6ac, 0xf, 0x18);
@@ -727,7 +774,8 @@ void histb_v500_configure(void __iomem *regs, struct histb_v500_config *config,
 		v500_tuning_bits(tune, 0x858, 0xff, 0x10);
 	image[0x78] =
 		v500_tuning_bits(tune, 0x1034, 1, 0xe) | v500_tuning_bits(tune, 0x1038, 1, 0xf) |
-		(config->control.low_delay & 1) << 0x1c | v500_tuning_bits(tune, 0x4b4, 0xff, 0x14);
+		(config->buffer.tunnel ? BIT(28) : 0) |
+		v500_tuning_bits(tune, 0x4b4, 0xff, 0x14);
 	image[0x79] =
 		(V500_TUNE(tune, 0x1048) & 0xff) | v500_tuning_bits(tune, 0x1044, 0xff, 8) |
 		v500_tuning_bits(tune, 0x1040, 0xff, 0x10) | V500_TUNE(tune, 0x103c) << 0x18;
@@ -793,16 +841,42 @@ void histb_v500_configure(void __iomem *regs, struct histb_v500_config *config,
 	image[0x99] =
 		V500_TUNE(tune, 0xa98) << 0x1c | v500_tuning_bits(tune, 0xa9c, 0x1f, 0x17) |
 		v500_tuning_bits(tune, 0xaa0, 0x1ff, 0xe) | (V500_TUNE(tune, 0xaa4) & 0x3fff);
+}
+
+/* The P picture index starts at one after IDR and stays fixed across retries. */
+void histb_v500_set_refresh(u32 *image, const struct histb_v500_refresh *refresh, u32 p_index)
+{
+	u32 units = refresh->units;
+	u32 period = refresh->period;
+	u32 start, count, phase;
+
+	if (!p_index || (!period && !refresh->mb))
+		return;
+	if (period) {
+		phase = (p_index - 1) % period;
+		start = phase * units / period;
+		count = (phase + 1) * units / period - start;
+	} else {
+		phase = (p_index - 1) % DIV_ROUND_UP(units, refresh->mb);
+		start = phase * refresh->mb;
+		count = min(refresh->mb, units - start);
+	}
+	image[0x91] = start;
+	image[0x92] = count;
+}
+
+static void v500_cfg_rc_qpg_lambda(const struct histb_v500_config *config,
+				   u32 *image, const u32 *tune)
+{
+	u32 value, index;
+
 	image[0x9c] =
 		(config->rc.max_qp & 0x3f) << 8 | v500_tuning_bits(tune, 0xdcc, 1, 0x10) |
 		(config->rc.min_qp & 0x3f);
-	if (config->control.protocol == 0) {
-		value = config->control.height >> 4;
-	} else {
-		value = config->control.height >> 5;
-	}
-	value = v500_div(config->rc.target_bits,value);
-	image[0x9d] = ((value & 0x1ffffff)) << 6 | 2;
+	value = config->control.protocol == 0 ?
+		(config->control.height >> 4) : (config->control.height >> 5);
+	value = v500_div(config->rc.target_bits, value);
+	image[0x9d] = min(value, 0x1ffffffU) << 6 | 2;
 	image[0x9e] = (V500_TUNE(tune, 0x900) & 0xffff);
 	image[0x9f] =
 		v500_tuning_bits(tune, 0x8e4, 0x3f, 8) | v500_tuning_bits(tune, 0x8cc, 0xf, 0x10) |
@@ -849,16 +923,31 @@ void histb_v500_configure(void __iomem *regs, struct histb_v500_config *config,
 	image[0xab] = (V500_TUNE(tune, 0x8b4) & 0x1f);
 	image[0xac] = (V500_TUNE(tune, 0x8f8) & 0xf) | v500_tuning_bits(tune, 0x8fc, 0xf, 4);
 	if (config->control.protocol == 2 && config->rc.avbr &&
-	!config->rc.intra) {
+	    !config->rc.intra) {
+		unsigned int off;
+
+		if (config->rc.min_qp <= 23) {
+			if (config->rc.qp <= config->rc.min_qp)
+				off = 3;
+			else if (config->rc.qp <= config->rc.min_qp + 3)
+				off = 2;
+			else
+				off = 1;
+		} else {
+			if (config->rc.qp <= 26)
+				off = 3;
+			else if (config->rc.qp <= 30)
+				off = 2;
+			else
+				off = 1;
+		}
 		for (index = 0; index < 40; index++)
-		writel(g_h265LambdaSsd[index + 3] & 0xfffff,
-			regs + 4 * (index + 0x251));
+			image[0xad + index] = g_h265LambdaSsd[index + off] & 0xfffff;
 		for (index = 0; index < 40; index++)
-		writel(g_h265LambdaSad[index + 3] & 0xfffff,
-			regs + 4 * (index + 0x279));
+			image[0xd5 + index] = g_h265LambdaSad[index + off] & 0xfffff;
 	} else {
 		for (index = 0; index < 80; index++)
-		image[0xad + index] = tune[0xd5 + index] & 0xfffff;
+			image[0xad + index] = tune[0xd5 + index] & 0xfffff;
 	}
 	image[0xfd] =
 		v500_tuning_bits(tune, 0x9d0, 3, 8) | v500_tuning_bits(tune, 0x9d4, 1, 0xc) |
@@ -879,18 +968,16 @@ void histb_v500_configure(void __iomem *regs, struct histb_v500_config *config,
 	image[0x106] = v500_tuning_bits(tune, 0x10dc, 0x3f, 6) | (V500_TUNE(tune, 0x10e0) & 0x3f);
 	image[0x107] = V500_TUNE(tune, 0xf88) << 0x1f | (V500_TUNE(tune, 0xf8c) & 0x1ffff);
 	image[0x108] = v500_tuning_bits(tune, 0xf90, 0x7ff, 0x10) | (V500_TUNE(tune, 0xf94) & 0x3ff);
-	if ((config->rc.avbr == 0) || (config->rc.intra != 0)) {
+	if ((config->rc.avbr == 0) || (config->rc.intra != 0))
 		value = v500_tuning_bits(tune, 0xff8, 1, 3) | v500_tuning_bits(tune, 0xffc, 1, 2) |
 			v500_tuning_bits(tune, 0x1000, 1, 1) | (V500_TUNE(tune, 0xff4) & 1);
-	} else {
-		value = 0xf;
-	}
+	else
+		value = (config->rc.qp < config->rc.min_qp + 3) ? 0xf : 0;
 	image[0x109] = value;
-	if ((config->rc.avbr == 0) || (config->rc.intra != 0)) {
+	if ((config->rc.avbr == 0) || (config->rc.intra != 0))
 		value = v500_tuning_bits(tune, 0x1004, 1, 4);
-	} else {
+	else
 		value = 0x10;
-	}
 	image[0x10a] = value;
 	image[0x10b] = (V500_TUNE(tune, 0xea0) & 1);
 	image[0x10c] =
@@ -922,36 +1009,40 @@ void histb_v500_configure(void __iomem *regs, struct histb_v500_config *config,
 	image[0x11d] = (V500_TUNE(tune, 0x10f8) & 0xff) | v500_tuning_bits(tune, 0x10fc, 0xff, 8);
 	image[0x11e] = (V500_TUNE(tune, 0x85c) & 0xffff) | V500_TUNE(tune, 0x860) << 0x10;
 	image[0x11f] = V500_TUNE(tune, 0x86c) << 0x10;
-	packed_value = 0x2601;
 	image[0x120] = (V500_TUNE(tune, 0x864) & 0xffff) | V500_TUNE(tune, 0x868) << 0x10;
 	image[0x121] = (V500_TUNE(tune, 0x870) & 7);
-	if (config->rc.intra == 0) {
-		packed_value = 0x201;
-	}
+}
+
+static void v500_cfg_slice_and_stream(const struct histb_v500_config *config,
+				      u32 *image, const u32 *tune)
+{
+	u32 value, mode, packed_value, index;
+
+	packed_value = config->rc.intra == 0 ? 0x201 : 0x2601;
 	image[0x125] = v500_tuning_bits(tune, 0xfd0, 7, 8) | packed_value << 0x10;
 	image[0x126] = (config->slice.bits[0] & 0x1f) | config->slice.bits[1] << 0x10;
 	image[0x127] =
 		v500_lsl(config->slice.part1, (0x10U - config->slice.bits[0]) & 0xff) & 0xffff;
 	image[0x130] = (V500_TUNE(tune, 0x51c) & 0x1f) | V500_TUNE(tune, 0x520) << 0x10;
-	image[0x131] = v500_lsl(V500_TUNE(tune, 0x518), (0x10U - V500_TUNE(tune, 0x51c)) & 0xff) & 0xffff;
+	image[0x131] =
+		v500_lsl(V500_TUNE(tune, 0x518), (0x10U - V500_TUNE(tune, 0x51c)) & 0xff) & 0xffff;
 	packed_value = config->control.protocol;
 	if (packed_value == 2) {
-		if (config->slice.bits[1] < 0x20) {
-			packed_value = v500_lsl(config->slice.cabac[0], (0x20 - config->slice.bits[1]) & 0xff);
-		} else {
+		if (config->slice.bits[1] < 0x20)
+			packed_value = v500_lsl(config->slice.cabac[0],
+						(0x20 - config->slice.bits[1]) & 0xff);
+		else
 			packed_value = config->slice.cabac[0];
-		}
 		image[0x128] = packed_value;
-		if (config->slice.bits[1] < 0x40) {
-			packed_value = v500_lsl(config->slice.cabac[1], (0x40 - config->slice.bits[1]) & 0xff);
-		} else {
+		if (config->slice.bits[1] < 0x40)
+			packed_value = v500_lsl(config->slice.cabac[1],
+						(0x40 - config->slice.bits[1]) & 0xff);
+		else
 			packed_value = config->slice.cabac[1];
-		}
 		image[0x129] = packed_value;
-		if (0x40 < config->slice.bits[1]) {
-			image[0x12a] =
-				v500_lsl(config->slice.cabac[2], (0x60 - config->slice.bits[1]) & 0xff);
-		}
+		if (config->slice.bits[1] > 0x40)
+			image[0x12a] = v500_lsl(config->slice.cabac[2],
+						(0x60 - config->slice.bits[1]) & 0xff);
 		image[0x12b] = config->slice.cabac[3];
 		image[0x12c] = config->slice.cabac[4];
 		image[0x12d] = config->slice.cabac[5];
@@ -961,8 +1052,8 @@ void histb_v500_configure(void __iomem *regs, struct histb_v500_config *config,
 	}
 	if (packed_value == 0) {
 		value = config->slice.bits[0];
-		image[0x142] =
-			(((value - 1) & 0x7f)) << 0x10 | ((((value >> 8) - 1) & 0x3f)) << 8 | (((value >> 0x10) - 1) & 0x3f);
+		image[0x142] = (((value - 1) & 0x7f)) << 0x10 |
+			((((value >> 8) - 1) & 0x3f)) << 8 | (((value >> 0x10) - 1) & 0x3f);
 		image[0x13a] = config->slice.header[0];
 		image[0x13b] = config->slice.header[1];
 		image[0x13c] = config->slice.header[2];
@@ -975,22 +1066,21 @@ void histb_v500_configure(void __iomem *regs, struct histb_v500_config *config,
 	image[0x143] = v500_tuning_bits(tune, 0xfec, 0xffffff, 1);
 	packed_value = config->control.protocol;
 	if (packed_value == 2) {
-		if (V500_TUNE(tune, 0x520) < 0x20) {
-			packed_value = v500_lsl(V500_TUNE(tune, 0x4f8), (0x20 - V500_TUNE(tune, 0x520)) & 0xff);
-		} else {
+		if (V500_TUNE(tune, 0x520) < 0x20)
+			packed_value = v500_lsl(V500_TUNE(tune, 0x4f8),
+						(0x20 - V500_TUNE(tune, 0x520)) & 0xff);
+		else
 			packed_value = V500_TUNE(tune, 0x4f8);
-		}
 		image[0x132] = packed_value;
-		if (V500_TUNE(tune, 0x520) < 0x40) {
-			packed_value = v500_lsl(V500_TUNE(tune, 0x4fc), (0x40 - V500_TUNE(tune, 0x520)) & 0xff);
-		} else {
+		if (V500_TUNE(tune, 0x520) < 0x40)
+			packed_value = v500_lsl(V500_TUNE(tune, 0x4fc),
+						(0x40 - V500_TUNE(tune, 0x520)) & 0xff);
+		else
 			packed_value = V500_TUNE(tune, 0x4fc);
-		}
 		image[0x133] = packed_value;
-		if (0x40 < V500_TUNE(tune, 0x520)) {
-			image[0x134] =
-				v500_lsl(V500_TUNE(tune, 0x500), (0x60 - V500_TUNE(tune, 0x520)) & 0xff);
-		}
+		if (V500_TUNE(tune, 0x520) > 0x40)
+			image[0x134] = v500_lsl(V500_TUNE(tune, 0x500),
+						(0x60 - V500_TUNE(tune, 0x520)) & 0xff);
 		image[0x135] = V500_TUNE(tune, 0x504);
 		image[0x136] = V500_TUNE(tune, 0x508);
 		image[0x137] = V500_TUNE(tune, 0x50c);
@@ -1000,8 +1090,8 @@ void histb_v500_configure(void __iomem *regs, struct histb_v500_config *config,
 	}
 	if (packed_value == 0) {
 		value = V500_TUNE(tune, 0x4d4);
-		image[0x14c] =
-			(((value - 1) & 0x7f)) << 0x10 | ((((value >> 8) - 1) & 0x3f)) << 8 | (((value >> 0x10) - 1) & 0x3f);
+		image[0x14c] = (((value - 1) & 0x7f)) << 0x10 |
+			((((value >> 8) - 1) & 0x3f)) << 8 | (((value >> 0x10) - 1) & 0x3f);
 		image[0x144] = V500_TUNE(tune, 0x4d8);
 		image[0x145] = V500_TUNE(tune, 0x4dc);
 		image[0x146] = V500_TUNE(tune, 0x4e0);
@@ -1018,7 +1108,7 @@ void histb_v500_configure(void __iomem *regs, struct histb_v500_config *config,
 	if (value) {
 		mode |= (config->buffer.parameter_size & 0xff);
 		for (index = 0; index < 48; index++)
-		image[0x171 + index] = config->buffer.parameter_words[index];
+			image[0x171 + index] = config->buffer.parameter_words[index];
 	}
 	image[0x170] = mode;
 	for (index = 0; index < 16; index++) {
@@ -1026,13 +1116,29 @@ void histb_v500_configure(void __iomem *regs, struct histb_v500_config *config,
 		image[0x14f + index] = config->buffer.stream_size[index];
 	}
 	image[0x16f] = config->buffer.parameter_set;
+}
 
-	writel((V500_TUNE(tune, 0x1108) & 1) | v500_tuning_bits(tune, 0x110c, 1, 3) | 0x30000, regs + 4 * (0x3c00));
-	writel(0, regs + 4 * (0x3c02));
-	writel(0, regs + 4 * (0x3c04));
-	writel(0, regs + 4 * (0x3c07));
-	writel(0, regs + 4 * (0x3c08));
-	writel(0, regs + 4 * (0x3c0b));
+static void v500_cfg_smmu(void __iomem *regs,
+			  const struct histb_v500_config *config,
+			  const u32 *tune)
+{
+	if (config->smmu.ns_table) {
+		writel((V500_TUNE(tune, 0x1108) & 1) |
+		       v500_tuning_bits(tune, 0x110c, 1, 3) | 0x30000,
+		       regs + 4 * (0x3c00));
+		writel(0, regs + 4 * (0x3c02));
+		writel(0, regs + 4 * (0x3c04));
+		writel(0, regs + 4 * (0x3c07));
+		writel(0, regs + 4 * (0x3c08));
+		writel(0, regs + 4 * (0x3c0b));
+	} else {
+		writel(0x30001, regs + 4 * (0x3c00));
+		writel(0, regs + 4 * (0x3c02));
+		writel(0xf, regs + 4 * (0x3c04));
+		writel(0xf, regs + 4 * (0x3c07));
+		writel(0xf, regs + 4 * (0x3c08));
+		writel(0xf, regs + 4 * (0x3c0b));
+	}
 	writel(0x9070001, regs + 4 * (0x3d4c));
 	writel(0, regs + 4 * (1));
 	writel(config->smmu.ns_table, regs + 4 * (0x3c82));
@@ -1043,17 +1149,33 @@ void histb_v500_configure(void __iomem *regs, struct histb_v500_config *config,
 	writel(config->smmu.ns_error_write, regs + 4 * (0x3cc2));
 }
 
+void histb_v500_configure(void __iomem *regs, struct histb_v500_config *config,
+			  u32 *image, u32 *tune, bool gk6323)
+{
+	v500_init_tuning(config, tune, gk6323);
+	v500_cfg_pic_and_mode(regs, config, image, tune, gk6323);
+	v500_cfg_buffers(regs, config, image, tune);
+	v500_cfg_me_rdo(config, image, tune);
+	v500_cfg_rc_qpg_lambda(config, image, tune);
+	v500_cfg_slice_and_stream(config, image, tune);
+	v500_cfg_smmu(regs, config, tune);
+}
+
 /* V500 HAL selects the HiSTB SMMU global control at engine + 0xf000.
  * Bit 0 is the SMMU global bypass; no CV200 channel/TTBR offsets are used.
  * All source, reference, motion, stream and image addresses are physical DMA.
  */
 void histb_v500_bypass(void __iomem *regs)
 {
+	writel(0xf, regs + 0xf010);
+	writel(0xf, regs + 0xf01c);
+	writel(0xf, regs + 0xf020);
+	writel(0xf, regs + 0xf02c);
 	writel(0x30001, regs + 0xf000);
 }
 
 int histb_v500_alloc(struct device *dev, struct histb_v500_memory *memory,
-		     unsigned int width, unsigned int height, bool hevc)
+		     unsigned int width, unsigned int height, bool hevc, bool reorder)
 {
 	u32 mv = DIV_ROUND_UP(1920, 32) * DIV_ROUND_UP(1920, 32) * 32;
 	u32 pme = mv * 4;
@@ -1067,13 +1189,13 @@ int histb_v500_alloc(struct device *dev, struct histb_v500_memory *memory,
 
 	if (memory->cpu && memory->stride == ALIGN(width, 16) &&
 	    memory->luma_size == ALIGN(width, 16) * ALIGN(height, 32) &&
-	    memory->hevc == hevc)
+	    memory->hevc == hevc && !!memory->tiles == reorder)
 		return 0;
 	histb_v500_free(dev, memory);
 	memory->stride = ALIGN(width, 16);
 	memory->luma_size = memory->stride * ALIGN(height, 32);
 	memory->hevc = hevc;
-	offset = memory->luma_size * 3;
+	offset = reorder ? 0 : memory->luma_size * 3;
 	/* BSP capacity-1080P motion buffers are sized to 1920 square. */
 	for (i = 0; i < 2; i++) {
 		memory->tmv[i] = offset;
@@ -1102,6 +1224,22 @@ int histb_v500_alloc(struct device *dev, struct histb_v500_memory *memory,
 		histb_v500_free(dev, memory);
 		return -ERANGE;
 	}
+	if (reorder) {
+		size_t bytes = memory->luma_size * 9 / 2;
+
+		/* Two anchor surfaces and the predictor share one tiled layout. */
+		memory->tiles = dma_alloc_noncoherent(dev, bytes, &memory->tile_dma,
+						      DMA_BIDIRECTIONAL, GFP_KERNEL);
+		if (!memory->tiles) {
+			histb_v500_free(dev, memory);
+			return -ENOMEM;
+		}
+		if (!memory->tile_dma || (u64)memory->tile_dma + bytes > SZ_2G) {
+			histb_v500_free(dev, memory);
+			return -ERANGE;
+		}
+		dma_sync_single_for_device(dev, memory->tile_dma, bytes, DMA_BIDIRECTIONAL);
+	}
 	memset(memory->cpu, 0, memory->size);
 	base = lower_32_bits(memory->dma);
 	for (i = 0; i < 2; i++) {
@@ -1115,6 +1253,9 @@ int histb_v500_alloc(struct device *dev, struct histb_v500_memory *memory,
 
 void histb_v500_free(struct device *dev, struct histb_v500_memory *memory)
 {
+	if (memory->tiles)
+		dma_free_noncoherent(dev, memory->luma_size * 9 / 2, memory->tiles,
+				     memory->tile_dma, DMA_BIDIRECTIONAL);
 	if (memory->cpu)
 		dma_free_coherent(dev, memory->size, memory->cpu, memory->dma);
 	memset(memory, 0, sizeof(*memory));

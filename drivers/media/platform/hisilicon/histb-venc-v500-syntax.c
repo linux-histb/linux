@@ -104,7 +104,7 @@ static int v500_nal(struct v500_annexb *out, u8 type,
 	return out->overflow ? -ENOSPC : 0;
 }
 
-static void v500_profile_tier_level(struct v500_bits *bits, bool progressive)
+static void v500_profile_tier_level(struct v500_bits *bits, bool progressive, u8 level_idc)
 {
 	v500_put(bits, 0, 2); /* general_profile_space */
 	v500_put(bits, 0, 1); /* general_tier_flag: Main tier */
@@ -116,11 +116,10 @@ static void v500_profile_tier_level(struct v500_bits *bits, bool progressive)
 	v500_put(bits, 0, 1); /* general_frame_only_constraint_flag */
 	v500_put(bits, 0, 32); /* reserved constraint bits */
 	v500_put(bits, 0, 12);
-	/* BSP writes zero here, which is not a defined HEVC level. */
-	v500_put(bits, 153, 8); /* Main level 5.1 */
+	v500_put(bits, level_idc, 8);
 }
 
-static void v500_vps(struct v500_bits *bits)
+static void v500_vps(struct v500_bits *bits, u8 level_idc, bool reorder)
 {
 	v500_put(bits, 0, 4); /* vps_video_parameter_set_id */
 	v500_put(bits, 3, 2); /* vps_base_layer_internal/available_flag */
@@ -128,10 +127,10 @@ static void v500_vps(struct v500_bits *bits)
 	v500_put(bits, 0, 3); /* vps_max_sub_layers_minus1 */
 	v500_put(bits, 1, 1); /* vps_temporal_id_nesting_flag */
 	v500_put(bits, 0xffff, 16);
-	v500_profile_tier_level(bits, true);
+	v500_profile_tier_level(bits, true, level_idc);
 	v500_put(bits, 1, 1); /* vps_sub_layer_ordering_info_present_flag */
-	v500_ue(bits, 1); /* vps_max_dec_pic_buffering_minus1 */
-	v500_ue(bits, 0); /* vps_max_num_reorder_pics */
+	v500_ue(bits, reorder ? 2 : 1); /* vps_max_dec_pic_buffering_minus1 */
+	v500_ue(bits, reorder); /* vps_max_num_reorder_pics */
 	v500_ue(bits, 0); /* vps_max_latency_increase_plus1 */
 	v500_put(bits, 0, 6); /* vps_max_layer_id */
 	v500_ue(bits, 0); /* vps_num_layer_sets_minus1 */
@@ -140,7 +139,22 @@ static void v500_vps(struct v500_bits *bits)
 	v500_trailing(bits);
 }
 
-static void v500_sps(struct v500_bits *bits, u32 width, u32 height)
+static void v500_rps(struct v500_bits *bits, enum histb_v500_rps set)
+{
+	if (set != HISTB_V500_PREVIOUS)
+		v500_put(bits, 0, 1); /* inter_ref_pic_set_prediction_flag */
+	v500_ue(bits, 1); /* num_negative_pics */
+	v500_ue(bits, set == HISTB_V500_BOTH); /* num_positive_pics */
+	v500_ue(bits, set == HISTB_V500_ANCHOR); /* P skips the intervening B */
+	v500_put(bits, 1, 1); /* used_by_curr_pic_s0_flag */
+	if (set == HISTB_V500_BOTH) {
+		v500_ue(bits, 0); /* delta_poc_s1_minus1 */
+		v500_put(bits, 1, 1); /* used_by_curr_pic_s1_flag */
+	}
+}
+
+static void v500_sps(struct v500_bits *bits, u32 width, u32 height, u8 level_idc,
+		     bool reorder)
 {
 	u32 coded_width = ALIGN(width, 8);
 	u32 coded_height = ALIGN(height, 8);
@@ -149,7 +163,7 @@ static void v500_sps(struct v500_bits *bits, u32 width, u32 height)
 	v500_put(bits, 0, 4); /* sps_video_parameter_set_id */
 	v500_put(bits, 0, 3); /* sps_max_sub_layers_minus1 */
 	v500_put(bits, 1, 1); /* sps_temporal_id_nesting_flag */
-	v500_profile_tier_level(bits, false);
+	v500_profile_tier_level(bits, false, level_idc);
 	v500_ue(bits, 0); /* sps_seq_parameter_set_id */
 	v500_ue(bits, 1); /* chroma_format_idc: 4:2:0 */
 	v500_ue(bits, coded_width);
@@ -165,8 +179,8 @@ static void v500_sps(struct v500_bits *bits, u32 width, u32 height)
 	v500_ue(bits, 0); /* bit_depth_chroma_minus8 */
 	v500_ue(bits, 12); /* log2_max_pic_order_cnt_lsb_minus4: 16-bit POC */
 	v500_put(bits, 1, 1); /* sps_sub_layer_ordering_info_present_flag */
-	v500_ue(bits, 1); /* sps_max_dec_pic_buffering_minus1 */
-	v500_ue(bits, 0); /* sps_max_num_reorder_pics */
+	v500_ue(bits, reorder ? 2 : 1); /* sps_max_dec_pic_buffering_minus1 */
+	v500_ue(bits, reorder); /* sps_max_num_reorder_pics */
 	v500_ue(bits, 0); /* sps_max_latency_increase_plus1 */
 	v500_ue(bits, 0); /* log2_min_luma_coding_block_size_minus3: CU8 */
 	v500_ue(bits, 2); /* V500: log2_diff_max_min_luma_coding_block_size */
@@ -184,11 +198,12 @@ static void v500_sps(struct v500_bits *bits, u32 width, u32 height)
 	v500_ue(bits, 0); /* log2_min_pcm_luma_coding_block_size_minus3 */
 	v500_ue(bits, 0); /* log2_diff_max_min_pcm_luma_coding_block_size */
 	v500_put(bits, 0, 1); /* pcm_loop_filter_disabled_flag */
-	v500_ue(bits, 1); /* num_short_term_ref_pic_sets */
-	v500_ue(bits, 1); /* num_negative_pics */
-	v500_ue(bits, 0); /* num_positive_pics */
-	v500_ue(bits, 0); /* delta_poc_s0_minus1: immediately previous picture */
-	v500_put(bits, 1, 1); /* used_by_curr_pic_s0_flag */
+	v500_ue(bits, reorder ? 3 : 1); /* num_short_term_ref_pic_sets */
+	v500_rps(bits, HISTB_V500_PREVIOUS);
+	if (reorder) {
+		v500_rps(bits, HISTB_V500_ANCHOR);
+		v500_rps(bits, HISTB_V500_BOTH);
+	}
 	v500_put(bits, 0, 1); /* long_term_ref_pics_present_flag */
 	v500_put(bits, 1, 1); /* sps_temporal_mvp_enabled_flag */
 	v500_put(bits, 0, 1); /* strong_intra_smoothing_enabled_flag */
@@ -234,25 +249,27 @@ static void v500_pps(struct v500_bits *bits)
 	v500_trailing(bits);
 }
 
-int histb_venc_v500_hevc_parameter_sets(u32 width, u32 height, u8 *dst,
-				       size_t capacity, size_t *bytes)
+int histb_venc_v500_hevc_parameter_sets(u32 width, u32 height, u32 bitrate, bool reorder,
+					u8 *dst, size_t capacity, size_t *bytes)
 {
 	struct v500_annexb out = { .data = dst, .capacity = capacity };
 	struct v500_bits bits = {};
+	/* Main tier levels 5.1 and 5.2 allow 40 and 60 Mbit/s, respectively. */
+	u8 level_idc = bitrate > 40000000 ? 156 : 153;
 	int ret;
 
 	if (!bytes)
 		return -EINVAL;
 	*bytes = 0;
-	if (!dst || !v500_dimensions_valid(width, height))
+	if (!dst || !v500_dimensions_valid(width, height) || bitrate > 60000000)
 		return -EINVAL;
 
-	v500_vps(&bits);
+	v500_vps(&bits, level_idc, reorder);
 	ret = v500_nal(&out, 32, &bits);
 	if (ret)
 		return ret;
 	memset(&bits, 0, sizeof(bits));
-	v500_sps(&bits, width, height);
+	v500_sps(&bits, width, height, level_idc, reorder);
 	ret = v500_nal(&out, 33, &bits);
 	if (ret)
 		return ret;
@@ -282,10 +299,12 @@ int histb_venc_v500_hevc_slice(const struct histb_venc_v500_picture *picture,
 			     struct histb_venc_v500_slice *slice)
 {
 	struct v500_bits bits = {};
+	bool bidir;
 	int ret;
 
 	if (!slice || !picture)
 		return -EINVAL;
+	bidir = picture->rps == HISTB_V500_BOTH;
 	memset(slice, 0, sizeof(*slice));
 	if (!v500_dimensions_valid(picture->width, picture->height) ||
 	    picture->qp > 51)
@@ -302,19 +321,24 @@ int histb_venc_v500_hevc_slice(const struct histb_venc_v500_picture *picture,
 	slice->slc_hdr_bits[0] = bits.count;
 
 	memset(&bits, 0, sizeof(bits));
-	v500_ue(&bits, picture->intra ? 2 : 1); /* slice_type: I or P */
+	v500_ue(&bits, picture->intra ? 2 : bidir ? 0 : 1); /* slice_type */
 	if (!picture->intra) {
 		v500_put(&bits, picture->poc & 0xffff, 16);
 		v500_put(&bits, 1, 1); /* short_term_ref_pic_set_sps_flag */
-		v500_put(&bits, 1, 1); /* slice_temporal_mvp_enabled_flag */
+		if (picture->reorder)
+			v500_put(&bits, picture->rps, 2);
+		v500_put(&bits, !picture->reorder, 1); /* slice_temporal_mvp_enabled_flag */
 	}
 	v500_put(&bits, 1, 1); /* slice_sao_luma_flag */
 	v500_put(&bits, 1, 1); /* slice_sao_chroma_flag */
 	if (!picture->intra) {
 		v500_put(&bits, 1, 1); /* num_ref_idx_active_override_flag */
 		v500_ue(&bits, 0); /* num_ref_idx_l0_active_minus1 */
+		if (bidir) {
+			v500_ue(&bits, 0); /* num_ref_idx_l1_active_minus1 */
+			v500_put(&bits, 0, 1); /* mvd_l1_zero_flag */
+		}
 		v500_put(&bits, 0, 1); /* cabac_init_flag */
-		/* P infers collocated_from_l0_flag=1; just one reference. */
 		v500_ue(&bits, 3); /* five_minus_max_num_merge_cand: two candidates */
 	}
 	v500_se(&bits, (s32)picture->qp - 26); /* slice_qp_delta */

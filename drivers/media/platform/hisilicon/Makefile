@@ -16,8 +16,9 @@ obj-$(CONFIG_VIDEO_GK6323_VDEC) += gk-vdec/
 obj-$(CONFIG_VIDEO_GK6323_TDE) += gk-tde.o
 gk-tde-y := gk-tde-core.o gk-tde-2d.o gk-tde-clut.o gk-tde-hwc.o gk-tde-v4l2.o
 obj-$(CONFIG_VIDEO_HISTB_VENC) += histb-venc.o
-histb-venc-y := histb-venc-core.o histb-venc-rc.o histb-venc-v500.o \
-		histb-venc-v500-syntax.o
+histb-venc-y := histb-venc-core.o histb-venc-cv200.o histb-venc-v4l2.o \
+		histb-venc-rc.o histb-venc-stream.o histb-venc-v500.o \
+		histb-venc-v500-syntax.o histb-venc-avbr-policy.o histb-venc-bframe.o
 obj-$(CONFIG_VIDEO_HISTB_JPGD) += histb-jpgd.o
 obj-$(CONFIG_VIDEO_HISTB_JPGE) += histb-jpge.o
 obj-$(CONFIG_VIDEO_HISTB_PNG) += histb-png.o

@@ -426,7 +426,6 @@ int histb_venc_rc_prepare(struct histb_venc_rc *rc, bool force_intra,
 	if (!next.token)
 		next.token = ++rc->next_token;
 
-	rc->pending_decision = next;
 	rc->pending = true;
 	*decision = next;
 
@@ -483,16 +482,18 @@ int histb_venc_rc_feedback_from_v500(
 	return 0;
 }
 
-int histb_venc_rc_commit(struct histb_venc_rc *rc, u32 token,
+/* AVBR and overflow retries can change the programmed QP and bit target. */
+int histb_venc_rc_commit(struct histb_venc_rc *rc,
+			 const struct histb_venc_rc_decision *decision,
 			 const struct histb_venc_rc_feedback *feedback)
 {
-	const struct histb_venc_rc_decision *decision;
 	u32 intra_mbs;
 
-	if (!rc || !feedback || !rc->pending ||
-	    rc->pending_decision.token != token)
+	if (!rc || !decision || !feedback || !rc->pending ||
+	    rc->next_token != decision->token)
 		return -EINVAL;
-	if (!feedback->picture_bits ||
+	if (!decision->target_bits || decision->start_qp > HISTB_VENC_RC_MAX_QP ||
+	    !feedback->picture_bits ||
 	    feedback->mean_qp > HISTB_VENC_RC_MAX_QP ||
 	    feedback->ipcm_mbs > HISTB_VENC_RC_MB_COUNT_MASK ||
 	    feedback->intra16_mbs > HISTB_VENC_RC_MB_COUNT_MASK ||
@@ -505,7 +506,6 @@ int histb_venc_rc_commit(struct histb_venc_rc *rc, u32 token,
 	if (intra_mbs > rc->mb_count)
 		return -ERANGE;
 
-	decision = &rc->pending_decision;
 	if (decision->intra) {
 		rc->gop_bits_left = rc->gop_bits;
 		rc->frame_in_gop = 0;
@@ -538,7 +538,7 @@ int histb_venc_rc_commit(struct histb_venc_rc *rc, u32 token,
 
 int histb_venc_rc_abort(struct histb_venc_rc *rc, u32 token)
 {
-	if (!rc || !rc->pending || rc->pending_decision.token != token)
+	if (!rc || !rc->pending || rc->next_token != token)
 		return -EINVAL;
 
 	rc->pending = false;
@@ -547,7 +547,7 @@ int histb_venc_rc_abort(struct histb_venc_rc *rc, u32 token)
 
 int histb_venc_rc_drop(struct histb_venc_rc *rc, u32 token)
 {
-	if (!rc || !rc->pending || rc->pending_decision.token != token)
+	if (!rc || !rc->pending || rc->next_token != token)
 		return -EINVAL;
 
 	/* BufferFull/PTBITS failures consume a zero-bit FIFO slot after RcStart. */

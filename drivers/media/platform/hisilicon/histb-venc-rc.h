@@ -92,7 +92,7 @@ struct histb_venc_rc_feedback {
 /**
  * struct histb_venc_rc_v500_readback - actual V500 HAL ReadReg RC outputs
  * @picture_bits: PicBits (hardware byte count converted to bits by the HAL)
- * @intra_units: NumIMBCurFrm, including the HAL's division by four
+ * @intra_units: codec and SoC specific intra counters divided by four
  * @mhb_bits: MhbBits, read from register 0x37c8
  * @texture_bits: TxtBits, read from register 0x37cc
  * @madi: MadiVal, register 0x31c0 bits 24:0
@@ -120,7 +120,7 @@ struct histb_venc_rc_v500_readback {
  * @mb_count: policy picture size, ceil(width / 16) * ceil(height / 16)
  * @configured_qp: actual configured picture QP, not a measured mean
  *
- * V500 HAL NumIMBCurFrm is already divided by four. For the recovered MV310
+ * Intra units have already been divided by four. For the recovered MV310
  * path use @feedback_units = @mb_count for either codec, preserving that
  * decoded count; there is no evidence here for replacing it with CTU count.
  * The explicit normalization supports a separately established unit domain,
@@ -177,7 +177,6 @@ int histb_venc_rc_feedback_from_v500(
  * @have_p: an inter-picture history sample is available
  * @pending: one prepared hardware job has not been committed or aborted
  * @next_token: monotonically increasing transaction identifier
- * @pending_decision: immutable parameters for the outstanding job
  *
  * Callers must serialize initialization and all transaction operations.
  */
@@ -219,7 +218,6 @@ struct histb_venc_rc {
 	bool have_p;
 	bool pending;
 	u32 next_token;
-	struct histb_venc_rc_decision pending_decision;
 };
 
 int histb_venc_rc_init(struct histb_venc_rc *rc,
@@ -231,7 +229,8 @@ void histb_venc_rc_feedback_from_raw(struct histb_venc_rc_feedback *feedback,
 				     u32 timer, u32 idle_timer,
 				     u32 picinfo1, u32 picinfo6,
 				     u32 picinfo7, u32 picinfo8);
-int histb_venc_rc_commit(struct histb_venc_rc *rc, u32 token,
+int histb_venc_rc_commit(struct histb_venc_rc *rc,
+			 const struct histb_venc_rc_decision *decision,
 			 const struct histb_venc_rc_feedback *feedback);
 int histb_venc_rc_abort(struct histb_venc_rc *rc, u32 token);
 int histb_venc_rc_drop(struct histb_venc_rc *rc, u32 token);

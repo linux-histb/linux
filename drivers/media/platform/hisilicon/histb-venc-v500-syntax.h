@@ -7,12 +7,21 @@
 /* Fits the V500 parameter-set register image's 48 words. */
 #define HISTB_VENC_V500_HEVC_PS_MAX_BYTES 192
 
-/* Progressive Main, 8-bit 4:2:0, one previous-picture reference, I/IDR or P. */
+/* Index in the SPS short-term reference picture sets. */
+enum histb_v500_rps {
+	HISTB_V500_PREVIOUS,
+	HISTB_V500_ANCHOR,
+	HISTB_V500_BOTH,
+};
+
+/* Progressive Main, 8-bit 4:2:0. */
 struct histb_venc_v500_picture {
 	u32 width;
 	u32 height;
 	/* POC since the last IDR; the hardware/header use the low 16 bits. */
 	u32 poc;
+	enum histb_v500_rps rps;
+	bool reorder;
 	bool intra;
 	u8 qp;
 };
@@ -40,13 +49,13 @@ struct histb_venc_v500_slice {
  * Concatenated VPS/SPS/PPS with four-byte Annex B start codes and escaped EBSP.
  * Width/height must be even, 8..1920 and 8..1088, respectively; coded dimensions
  * are rounded to eight and the conformance window preserves the visible size.
- * Main level 5.1 is signalled (rather than the BSP's invalid level zero).
+ * Main tier level 5.1 is signalled through 40 Mbit/s and 5.2 through 60 Mbit/s.
  * CUQP is enabled, base QP is 26; TMVP, SAO and 8x8 IPCM match V500 defaults.
  * Returns zero or -EINVAL/-ENOSPC. *bytes is zero on error; dst may be partial
- * after -ENOSPC. No Main10, B, tiles, WPP or weighted prediction are supported.
+ * after -ENOSPC. No Main10, tiles, WPP or weighted prediction are supported.
  */
-int histb_venc_v500_hevc_parameter_sets(u32 width, u32 height, u8 *dst,
-				       size_t capacity, size_t *bytes);
+int histb_venc_v500_hevc_parameter_sets(u32 width, u32 height, u32 bitrate, bool reorder,
+					u8 *dst, size_t capacity, size_t *bytes);
 int histb_venc_v500_hevc_slice(const struct histb_venc_v500_picture *picture,
 			     struct histb_venc_v500_slice *slice);
 

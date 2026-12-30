@@ -99,11 +99,12 @@ config VIDEO_HISTB_VENC
 	select VIDEO_HISTB_MEDIA_SMMU
 	help
 	  Support the first-generation CV200 VEDU H.264 encoder and the
-	  MV310/GK6323 V500 H.264/HEVC encoder through V4L2 memory-to-memory queues.
+	  MV310/GK6323V100C V500 H.264/HEVC encoder through V4L2 M2M queues.
 	  Both support H.264 Baseline/Main/High, I/P frames, QP, bitrate,
-	  frame-rate and GOP controls. MV310 additionally supports HEVC Main
-	  with NV12M/NV21M input, single-slice frames and physical DMA32.
-	  MV310 does not expose ROI, OSD, intra-refresh or multislice controls.
+	  frame-rate and GOP controls. MV310/GK6323 additionally support HEVC Main
+	  and physical DMA32; GK6323 adds packed/planar 4:2:2/4:2:0 input, 4-slot
+	  MAX_MB row splitting, and active AVBR with same-frame overflow recode.
+	  MV310/GK6323 do not expose ROI, OSD or intra-refresh controls.
 	  Main10 encoding, B frames and AVS encoding are not supported.
 
 	  To compile this driver as a module, choose M here. The module will be

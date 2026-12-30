@@ -6,6 +6,9 @@
 #include <linux/v4l2-controls.h>
 
 #define V4L2_CID_HISTB_VENC_ROI_REGIONS (V4L2_CID_USER_HISTB_VENC_BASE + 0)
+/* Return each MAX_MB row slice in a separate CAPTURE buffer on GK6323. */
+#define V4L2_CID_HISTB_VENC_SLICE_OUTPUT (V4L2_CID_USER_HISTB_VENC_BASE + 1)
+
 #define HISTB_VENC_ROI_COUNT 8
 #define HISTB_VENC_ROI_WORDS 5
 
@@ -13,7 +16,7 @@
  * Positions and extents are counted in 16x16 macroblocks of the encoded
  * picture, relative to its crop origin. Regions must not overlap.
  * qp_delta is a signed delta in [-30, 30]; unused records are all zero.
- * Set the control before starting either queue.
+ * Set the control while the CAPTURE queue is stopped.
  */
 struct histb_venc_roi_region {
 	__u32 x;

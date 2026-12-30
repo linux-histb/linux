@@ -34,6 +34,7 @@ For more details see the file COPYING in the source distribution of Linux.
 	histb-jpgd
 	histb-png
 	histb-tde
+	histb-venc
 	histb-vpss
 	imx-uapi
 	max2175

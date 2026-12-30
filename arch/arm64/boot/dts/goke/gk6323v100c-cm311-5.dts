@@ -1,0 +1,297 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+/dts-v1/;
+
+#include <dt-bindings/display/sdtv-standards.h>
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/leds/common.h>
+#include "gk6323v100c.dtsi"
+
+/ {
+	model = "China Mobile CM311-5-ZG";
+	compatible = "chinamobile,cm311-5-zg", "goke,gk6323v100c";
+
+	aliases {
+		ethernet0 = &ethernet;
+		mmc0 = &emmc;
+		serial0 = &uart0;
+		serial1 = &uart2;
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+	};
+
+	cvbs-connector {
+		compatible = "composite-video-connector";
+		sdtv-standards = <(SDTV_STD_PAL | SDTV_STD_NTSC_M)>;
+
+		port {
+			cvbs_in: endpoint {
+				remote-endpoint = <&cvbs_out>;
+			};
+		};
+	};
+
+	leds {
+		compatible = "gpio-leds";
+
+		led-0 {
+			gpios = <&gpio5 4 GPIO_ACTIVE_HIGH>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_POWER;
+			default-state = "on";
+		};
+
+		led-1 {
+			gpios = <&gpio5 0 GPIO_ACTIVE_HIGH>;
+			color = <LED_COLOR_ID_RED>;
+			function = LED_FUNCTION_STATUS;
+			default-state = "off";
+		};
+	};
+
+	/* Full 2 GiB single-rank LPDDR4 (keep media CMA strictly below 1 GiB). */
+	memory@0 {
+		device_type = "memory";
+		reg = <0 0 0 0x80000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/*
+		 * Reserve all of [0x0, 0x00100000) (low 1 MiB) to protect the
+		 * BL31 handoff pages (0x0..0x1ffff), cover the trampoline FDT
+		 * window at [0x20000, 0x30000) (already partially reserved by
+		 * setup_machine_fdt(), so kept mapped without no-map), and
+		 * exclude [0x30000, 0x100000) to match the 1:1 Media/VDEC SMMU
+		 * [0, SZ_1M) unmapped NULL-IOVA guard hole.
+		 */
+		handoff@0 {
+			reg = <0 0 0 0x00020000>;
+			no-map;
+		};
+
+		dtb-guard@20000 {
+			reg = <0 0x00020000 0 0x00010000>;
+		};
+
+		smmu-guard@30000 {
+			reg = <0 0x00030000 0 0x000d0000>;
+			no-map;
+		};
+
+		/* Keep the complete stock BL31 load window out of Linux RAM. */
+		bl31@8020000 {
+			reg = <0 0x08020000 0 0x00200000>;
+			no-map;
+		};
+
+		/* Pin 384 MiB shared CMA pool in [0x28000000, 0x40000000) (<1 GiB TTBR & <2 GiB bypass). */
+		media_smmu_mem: media-smmu@28000000 {
+			compatible = "shared-dma-pool";
+			reg = <0 0x28000000 0 0x18000000>;
+			reusable;
+			linux,cma-default;
+		};
+	};
+
+	sound {
+		compatible = "simple-audio-card";
+		simple-audio-card,name = "CM311-5";
+
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/* Preserve HDMI as PCM 0 on the internal S/PDIF transmitter. */
+		simple-audio-card,dai-link@0 {
+			reg = <0>;
+
+			cpu {
+				sound-dai = <&aiao 2>;
+			};
+
+			codec {
+				sound-dai = <&hdmi>;
+			};
+		};
+
+		simple-audio-card,dai-link@1 {
+			reg = <1>;
+			format = "i2s";
+			bitclock-master = <&analog_cpu>;
+			frame-master = <&analog_cpu>;
+
+			analog_cpu: cpu {
+				sound-dai = <&aiao 0>;
+			};
+
+			codec {
+				sound-dai = <&tianlai>;
+			};
+		};
+	};
+};
+
+&uart0 {
+	status = "okay";
+};
+
+&uart2 {
+	/* The RTL8761B drops CTS in idle and needs TX to wake up. */
+	cts-override;
+	status = "okay";
+
+	bluetooth {
+		compatible = "realtek,rtl8761b-bt";
+		enable-gpios = <&gpio4 2 GPIO_ACTIVE_HIGH>;
+	};
+};
+
+&emmc {
+	reg = <0 0xf9830000 0 0x1000>, <0 0xf8a21000 0 0x40>;
+	clocks = <&goke_crg GK6323_CLK_EMMC_CIU>,
+		 <&goke_crg GK6323_CLK_EMMC_BIU>,
+		 <&goke_crg GK6323_CLK_EMMC_SAMPLE>,
+		 <&goke_crg GK6323_CLK_EMMC_DRIVE>;
+	clock-names = "ciu", "biu", "ciu-sample", "ciu-drive";
+	hisilicon,sap-dll-reg = <&goke_crg 0x39c>;
+	hisilicon,io-voltage-reg = <&goke_sys 0xf4>;
+	cap-mmc-highspeed;
+	cap-mmc-hw-reset;
+	no-sd;
+	no-sdio;
+	max-frequency = <100000000>;
+	mmc-hs400-1_8v;
+	bus-width = <8>;
+	non-removable;
+	status = "okay";
+};
+
+&usb2_phy {
+	/* Both Type-A sockets source VBUS. Isolate VBUS for device tests. */
+	usb-role-switch;
+	role-switch-default-mode = "host";
+	status = "okay";
+};
+
+&udc {
+	status = "okay";
+};
+
+&ohci {
+	status = "okay";
+};
+
+&ehci {
+	status = "okay";
+};
+
+&gpio4 {
+	gpio-line-names = "", "", "bluetooth-enable", "", "", "", "", "";
+	status = "okay";
+};
+
+&gpio5 {
+	gpio-line-names = "red-status", "", "", "", "green-power", "", "", "";
+	status = "okay";
+};
+
+&ir {
+	linux,rc-map-name = "rc-cm311";
+	status = "okay";
+};
+
+&rng {
+	status = "okay";
+};
+
+&watchdog {
+	status = "okay";
+};
+
+&pmoc_rtc {
+	goke,cec-wake-default;
+	status = "okay";
+};
+
+&gpu {
+	status = "okay";
+};
+
+&vdec {
+	memory-region = <&media_smmu_mem>;
+	status = "okay";
+};
+
+&jpgd {
+	status = "okay";
+};
+
+&png {
+	status = "okay";
+};
+
+&tde {
+	status = "okay";
+};
+
+&multicipher {
+	status = "okay";
+};
+
+&venc {
+	memory-region = <&media_smmu_mem>;
+	status = "okay";
+};
+
+&vpss {
+	memory-region = <&media_smmu_mem>;
+	status = "okay";
+};
+
+&vdp {
+	status = "okay";
+};
+
+&cvbs_out {
+	remote-endpoint = <&cvbs_in>;
+};
+
+&tianlai {
+	status = "okay";
+};
+
+&aiao {
+	hisilicon,tx-channel = <1>;
+	hisilicon,spdif-tx-channel = <0>;
+	hisilicon,spdif-tx-pad = <0>;
+	status = "okay";
+};
+
+&hdmi {
+	status = "okay";
+};
+
+&dmx {
+	status = "okay";
+};
+
+&ethernet {
+	phy-handle = <&internal_phy>;
+	phy-mode = "mii";
+	status = "okay";
+
+	mdio {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		internal_phy: ethernet-phy@2 {
+			reg = <2>;
+			nvmem-cells = <&fephy_trim>, <&chip_trim0>;
+			nvmem-cell-names = "fephy-trim", "fephy-otp";
+		};
+	};
+};

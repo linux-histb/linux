@@ -100,6 +100,12 @@ struct hdmi_codec_ops {
 			   bool enable, int direction);
 
 	/*
+	 * Notify HDMI-encoder of PCM trigger state transitions (atomic context).
+	 * Optional
+	 */
+	int (*trigger)(struct device *dev, void *data, int cmd);
+
+	/*
 	 * Provides EDID-Like-Data from connected HDMI device.
 	 * Optional
 	 */
@@ -138,10 +144,14 @@ struct hdmi_codec_pdata {
 	/* Expose IEC61937 codec/content controls; encoder validates its SADs. */
 	bool iec61937;
 	void *data;
+	/* Zero preserves the default S/PDIF playback format mask. */
+	u64 spdif_playback_formats;
 };
 
 struct snd_soc_component;
 struct snd_soc_jack;
+
+int hdmi_codec_get_iec958(struct snd_soc_dai *dai, struct snd_aes_iec958 *iec);
 
 #define HDMI_CODEC_DRV_NAME "hdmi-audio-codec"
 

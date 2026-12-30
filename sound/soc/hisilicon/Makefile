@@ -1,3 +1,4 @@
 # SPDX-License-Identifier: GPL-2.0-only
 obj-$(CONFIG_SND_I2S_HI6210_I2S) += hi6210-i2s.o
 obj-$(CONFIG_SND_SOC_HI3798CV200_AIAO) += hi3798cv200-aiao.o
+hi3798cv200-aiao-y := hi3798cv200-aiao-core.o hi3798cv200-aiao-hw.o

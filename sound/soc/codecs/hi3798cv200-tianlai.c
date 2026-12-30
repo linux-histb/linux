@@ -59,7 +59,14 @@
 		       SNDRV_PCM_RATE_96000 | SNDRV_PCM_RATE_176400 | \
 		       SNDRV_PCM_RATE_192000)
 
+enum tianlai_power_state {
+	TIANLAI_OFF,
+	TIANLAI_ON,
+	TIANLAI_SHUTDOWN,
+};
+
 struct hi3798cv200_tianlai {
+	struct device *dev;
 	struct regmap *regmap;
 	struct clk *clk;
 	struct reset_control *reset;
@@ -67,8 +74,9 @@ struct hi3798cv200_tianlai {
 	/* Protects power sequencing and the requested mute state. */
 	struct mutex lock;
 	unsigned int rate;
-	bool powered;
+	enum tianlai_power_state power;
 	bool muted;
+	bool user_mute;
 	bool is_v730;
 };
 
@@ -100,6 +108,7 @@ static int tianlai_apply_mute(struct hi3798cv200_tianlai *tianlai,
 {
 	int ret;
 
+	mute |= tianlai->user_mute;
 	if (mute && tianlai->mute_gpio)
 		gpiod_set_value_cansleep(tianlai->mute_gpio, 1);
 
@@ -123,58 +132,159 @@ static int tianlai_apply_mute(struct hi3798cv200_tianlai *tianlai,
 	return 0;
 }
 
+/* V730 uses different analog controls from the CV200. Each entry is
+ * a separate syscon transaction, including repeated writes to a field.
+ */
+struct tianlai_step {
+	u32 reg;
+	u32 mask;
+	u32 value;
+	unsigned int wait_ms;
+};
+
+static const struct tianlai_step v730_start[] = {
+	{ TIANLAI_ADAC3, BIT(21), BIT(21) },
+	{ TIANLAI_ADAC3, BIT(21), 0 },
+	{ TIANLAI_ADAC3, BIT(23), 0 },
+};
+
+static const struct tianlai_step v730_ramp_up[] = {
+	{ TIANLAI_ADAC0, TIANLAI_DIGITAL_PD_MASK, 0 },
+	/* Keep both channels muted until ASoC requests playback. */
+	{ TIANLAI_ADAC0, TIANLAI_DIGITAL_MUTE_MASK, TIANLAI_DIGITAL_MUTE_MASK },
+	{ TIANLAI_ADAC0, 0x7f7f, 0x7f7f },
+	{ TIANLAI_ADAC0, TIANLAI_DACL_PATH | TIANLAI_DACR_PATH, TIANLAI_DACR_PATH },
+	{ TIANLAI_ADAC1, GENMASK(7, 0), 0x8a },
+	{ TIANLAI_ADAC2, BIT(10), BIT(10) },
+	{ TIANLAI_ADAC2, GENMASK(7, 6) | GENMASK(4, 1), BIT(2) },
+	{ TIANLAI_ADAC3, GENMASK(31, 24) | BIT(16) | GENMASK(13, 10) | BIT(7) | BIT(0),
+	  BIT(16) | GENMASK(11, 10) | BIT(0) },
+	{ TIANLAI_ADAC2, BIT(8), BIT(8) },
+	{ TIANLAI_ADAC2, GENMASK(7, 6), 0 },
+	{ TIANLAI_ADAC3, BIT(0), BIT(0) },
+	{ TIANLAI_ADAC3, BIT(18), BIT(18) },
+	{ TIANLAI_ADAC3, BIT(6), 0 },
+	{ TIANLAI_ADAC0, TIANLAI_DIGITAL_PD_MASK, 0 },
+	{ TIANLAI_ADAC2, BIT(9), BIT(9) },
+	{ TIANLAI_ADAC2, BIT(4), 0 },
+	{ TIANLAI_ADAC2, GENMASK(3, 2), 0 },
+	{ TIANLAI_ADAC3, BIT(5), 0 },
+	{ TIANLAI_ADAC3, BIT(16), 0 },
+	{ TIANLAI_ADAC3, GENMASK(15, 14), BIT(14), 200 },
+	{ TIANLAI_ADAC3, BIT(14), 0, 200 },
+	{ TIANLAI_ADAC2, GENMASK(7, 6), 0 },
+	{ TIANLAI_ADAC2, BIT(1), 0 },
+	{ TIANLAI_ADAC3, BIT(17), 0, 200 },
+	{ TIANLAI_ADAC2, BIT(10) | BIT(9), BIT(10) },
+	{ TIANLAI_ADAC2, BIT(2), BIT(2) },
+	{ TIANLAI_ADAC2, BIT(5), 0 },
+	{ TIANLAI_ADAC3, BIT(6), BIT(6) },
+	{ TIANLAI_ADAC2, GENMASK(15, 13), BIT(14) },
+	{ TIANLAI_ADAC1, TIANLAI_DATA_BITS_MASK, 0 },
+};
+
+static const struct tianlai_step v730_ramp_down[] = {
+	{ TIANLAI_ADAC2, GENMASK(15, 13), 0 },
+	{ TIANLAI_ADAC0, TIANLAI_DIGITAL_MUTE_MASK, TIANLAI_DIGITAL_MUTE_MASK },
+	{ TIANLAI_ADAC3, BIT(6), 0 },
+	{ TIANLAI_ADAC2, BIT(9), BIT(9), 100 },
+	{ TIANLAI_ADAC3, BIT(17), BIT(17), 200 },
+	{ TIANLAI_ADAC2, BIT(1), BIT(1), 200 },
+	{ TIANLAI_ADAC2, GENMASK(7, 6), GENMASK(7, 6) },
+	{ TIANLAI_ADAC3, GENMASK(16, 14), GENMASK(16, 14) },
+	{ TIANLAI_ADAC2, GENMASK(4, 3), GENMASK(4, 3) },
+	{ TIANLAI_ADAC2, GENMASK(7, 6), GENMASK(7, 6) },
+	{ TIANLAI_ADAC2, BIT(5), BIT(5) },
+	{ TIANLAI_ADAC3, GENMASK(6, 5), BIT(5) },
+	{ TIANLAI_ADAC2, BIT(8), 0 },
+	{ TIANLAI_ADAC0, TIANLAI_DIGITAL_MUTE_MASK, TIANLAI_DIGITAL_MUTE_MASK },
+	{ TIANLAI_ADAC0, TIANLAI_DIGITAL_PD_MASK, TIANLAI_DIGITAL_PD_MASK },
+	{ TIANLAI_ADAC3, BIT(21), BIT(21) },
+};
+
+static int tianlai_sequence(struct hi3798cv200_tianlai *tianlai,
+			    const struct tianlai_step *steps, size_t count,
+			    bool shutting_down)
+{
+	int err = 0;
+	size_t i;
+
+	lockdep_assert_held(&tianlai->lock);
+	for (i = 0; i < count; i++) {
+		const struct tianlai_step *step = &steps[i];
+		int ret;
+
+		ret = regmap_write_bits(tianlai->regmap, step->reg, step->mask, step->value);
+		if (ret && !shutting_down)
+			return ret;
+		if (ret && !err)
+			err = ret;
+		if (step->wait_ms)
+			msleep(step->wait_ms);
+	}
+	return err;
+}
+
+static void tianlai_v730_power_down(struct hi3798cv200_tianlai *tianlai)
+{
+	int ret;
+
+	if (tianlai->mute_gpio)
+		gpiod_set_value_cansleep(tianlai->mute_gpio, 1);
+
+	ret = tianlai_sequence(tianlai, v730_ramp_down, ARRAY_SIZE(v730_ramp_down), true);
+	if (ret)
+		dev_err(tianlai->dev, "V730 shutdown sequence failed: %d\n", ret);
+	ret = reset_control_assert(tianlai->reset);
+	if (ret)
+		dev_err(tianlai->dev, "failed to reset V730: %d\n", ret);
+	clk_disable_unprepare(tianlai->clk);
+	tianlai->power = TIANLAI_OFF;
+}
+
 static int tianlai_v730_power_up(struct hi3798cv200_tianlai *tianlai)
 {
-	struct regmap *rm = tianlai->regmap;
-	u32 v;
 	int ret;
 
 	ret = clk_prepare_enable(tianlai->clk);
 	if (ret)
 		return ret;
 
-	/* Hi3798MV310 Tianlai V730 pop-free power-up sequence */
-	regmap_update_bits(rm, TIANLAI_ADAC3, BIT(21), BIT(21));
-	regmap_update_bits(rm, TIANLAI_ADAC3, BIT(21) | BIT(23), 0);
-	reset_control_assert(tianlai->reset);
-	reset_control_deassert(tianlai->reset);
-	msleep(1);
+	usleep_range(10, 20);
+	ret = tianlai_sequence(tianlai, v730_start, ARRAY_SIZE(v730_start), false);
+	if (ret)
+		goto disable;
+	ret = reset_control_assert(tianlai->reset);
+	if (ret)
+		goto disable;
+	ret = reset_control_deassert(tianlai->reset);
+	if (ret)
+		goto disable;
+	usleep_range(1000, 1500);
 
-	regmap_update_bits(rm, TIANLAI_ADAC0, GENMASK(31, 28), 0);
-	regmap_update_bits(rm, TIANLAI_ADAC0, 0x7f7f, 0x7f7f);
-	regmap_update_bits(rm, TIANLAI_ADAC0, BIT(23) | BIT(22), BIT(22));
-	regmap_update_bits(rm, TIANLAI_ADAC1, GENMASK(7, 0), 0x8a);
-	regmap_update_bits(rm, TIANLAI_ADAC2, BIT(10), BIT(10));
-	regmap_read(rm, TIANLAI_ADAC2, &v);
-	regmap_write(rm, TIANLAI_ADAC2, ((v & ~BIT(1)) | BIT(2)) & 0xffffff27U);
-	regmap_read(rm, TIANLAI_ADAC3, &v);
-	regmap_write(rm, TIANLAI_ADAC3,
-		     (((((v & 0xfeffffU) | 0x10000U) & 0xffffcfffU) | 0xc00U) & ~BIT(7)) | BIT(0));
-	regmap_update_bits(rm, TIANLAI_ADAC2, BIT(8) | GENMASK(7, 6), BIT(8));
-	regmap_update_bits(rm, TIANLAI_ADAC3, BIT(0) | BIT(18) | BIT(6), BIT(0) | BIT(18));
-	regmap_update_bits(rm, TIANLAI_ADAC0, GENMASK(31, 30), 0);
-	regmap_update_bits(rm, TIANLAI_ADAC2, BIT(9) | BIT(4) | GENMASK(3, 2), BIT(9));
-	regmap_update_bits(rm, TIANLAI_ADAC3, BIT(5) | BIT(16) | BIT(15) | BIT(14), BIT(14));
-	msleep(200);
-	regmap_update_bits(rm, TIANLAI_ADAC3, BIT(14), 0);
-	msleep(200);
-	regmap_update_bits(rm, TIANLAI_ADAC2, GENMASK(7, 6) | BIT(1), 0);
-	regmap_update_bits(rm, TIANLAI_ADAC3, BIT(17), 0);
-	msleep(200);
-	regmap_update_bits(rm, TIANLAI_ADAC2, BIT(10) | BIT(9) | BIT(5) | BIT(2), BIT(10) | BIT(2));
-	regmap_update_bits(rm, TIANLAI_ADAC0, GENMASK(29, 28), 0);
-	regmap_update_bits(rm, TIANLAI_ADAC3, BIT(6), BIT(6));
-	regmap_update_bits(rm, TIANLAI_ADAC2, GENMASK(15, 13), BIT(14));
-	regmap_update_bits(rm, TIANLAI_ADAC1, TIANLAI_DATA_BITS_MASK, 0);
-	tianlai_set_rate(tianlai, tianlai->rate);
-	regmap_update_bits(rm, TIANLAI_ADAC0,
-			   TIANLAI_DACR_VOLUME_MASK | TIANLAI_DACL_VOLUME_MASK,
-			   FIELD_PREP(TIANLAI_DACR_VOLUME_MASK, 0x06) |
-			   FIELD_PREP(TIANLAI_DACL_VOLUME_MASK, 0x06));
+	ret = tianlai_sequence(tianlai, v730_ramp_up, ARRAY_SIZE(v730_ramp_up), false);
+	if (ret)
+		goto disable;
+	ret = tianlai_set_rate(tianlai, tianlai->rate);
+	if (ret)
+		goto disable;
+	/* Leave the DAC trim at the firmware setting. Gain belongs to TX. */
+	ret = regmap_update_bits(tianlai->regmap, TIANLAI_ADAC0,
+				 TIANLAI_DACR_VOLUME_MASK | TIANLAI_DACL_VOLUME_MASK,
+				 FIELD_PREP(TIANLAI_DACR_VOLUME_MASK, 6) |
+				 FIELD_PREP(TIANLAI_DACL_VOLUME_MASK, 6));
+	if (ret)
+		goto disable;
 
-	tianlai_apply_mute(tianlai, tianlai->muted);
-	tianlai->powered = true;
+	ret = tianlai_apply_mute(tianlai, tianlai->muted);
+	if (ret)
+		goto disable;
+	tianlai->power = TIANLAI_ON;
 	return 0;
+
+disable:
+	tianlai_v730_power_down(tianlai);
+	return ret;
 }
 
 static int tianlai_power_up(struct hi3798cv200_tianlai *tianlai)
@@ -182,7 +292,9 @@ static int tianlai_power_up(struct hi3798cv200_tianlai *tianlai)
 	u32 mask, val;
 	int ret;
 
-	if (tianlai->powered)
+	if (tianlai->power == TIANLAI_SHUTDOWN)
+		return -ESHUTDOWN;
+	if (tianlai->power == TIANLAI_ON)
 		return 0;
 	if (tianlai->is_v730)
 		return tianlai_v730_power_up(tianlai);
@@ -276,7 +388,7 @@ static int tianlai_power_up(struct hi3798cv200_tianlai *tianlai)
 	if (ret)
 		goto assert_reset;
 
-	tianlai->powered = true;
+	tianlai->power = TIANLAI_ON;
 	return 0;
 
 assert_reset:
@@ -290,51 +402,53 @@ static void tianlai_power_down(struct hi3798cv200_tianlai *tianlai)
 {
 	unsigned int volume;
 
-	if (!tianlai->powered)
+	if (tianlai->power != TIANLAI_ON)
 		return;
 
-	tianlai_apply_mute(tianlai, true);
-
-	if (!tianlai->is_v730) {
-		for (volume = 0x06; volume < 0x7f; volume += 10) {
-			regmap_update_bits(tianlai->regmap, TIANLAI_ADAC0,
-					   TIANLAI_DACR_VOLUME_MASK |
-					   TIANLAI_DACL_VOLUME_MASK,
-					   FIELD_PREP(TIANLAI_DACR_VOLUME_MASK,
-						      min(volume, 0x7fU)) |
-					   FIELD_PREP(TIANLAI_DACL_VOLUME_MASK,
-						      min(volume, 0x7fU)));
-			usleep_range(1000, 1500);
-		}
-
-		regmap_update_bits(tianlai->regmap, TIANLAI_ADAC1,
-				   TIANLAI_POP_RES_MASK | TIANLAI_POP_CLK_MASK |
-				   TIANLAI_POP_DIRECT_R | TIANLAI_POP_DIRECT_L,
-				   FIELD_PREP(TIANLAI_POP_RES_MASK, 3) |
-				   FIELD_PREP(TIANLAI_POP_CLK_MASK, 1));
-		regmap_update_bits(tianlai->regmap, TIANLAI_ADAC2,
-				   TIANLAI_POPFREE_R | TIANLAI_POPFREE_L |
-				   TIANLAI_PD_DACR | TIANLAI_PD_DACL,
-				   TIANLAI_POPFREE_R | TIANLAI_POPFREE_L |
-				   TIANLAI_PD_DACR | TIANLAI_PD_DACL);
-		msleep(50);
-		regmap_update_bits(tianlai->regmap, TIANLAI_ADAC2,
-				   TIANLAI_PD_VREF | TIANLAI_PD_CTCM_BIAS |
-				   TIANLAI_PD_BIAS | TIANLAI_PD_CTCM,
-				   TIANLAI_PD_VREF | TIANLAI_PD_CTCM_BIAS |
-				   TIANLAI_PD_BIAS | TIANLAI_PD_CTCM);
-		regmap_update_bits(tianlai->regmap, TIANLAI_ADAC0,
-				   TIANLAI_DIGITAL_MUTE_MASK |
-				   TIANLAI_DIGITAL_PD_MASK,
-				   TIANLAI_DIGITAL_MUTE_MASK |
-				   TIANLAI_DIGITAL_PD_MASK);
-		regmap_update_bits(tianlai->regmap, TIANLAI_ADAC2,
-				   TIANLAI_ANALOG_RESET, TIANLAI_ANALOG_RESET);
+	if (tianlai->is_v730) {
+		tianlai_v730_power_down(tianlai);
+		return;
 	}
+
+	tianlai_apply_mute(tianlai, true);
+	for (volume = 0x06; volume < 0x7f; volume += 10) {
+		regmap_update_bits(tianlai->regmap, TIANLAI_ADAC0,
+				   TIANLAI_DACR_VOLUME_MASK |
+				   TIANLAI_DACL_VOLUME_MASK,
+				   FIELD_PREP(TIANLAI_DACR_VOLUME_MASK,
+					      min(volume, 0x7fU)) |
+				   FIELD_PREP(TIANLAI_DACL_VOLUME_MASK,
+					      min(volume, 0x7fU)));
+		usleep_range(1000, 1500);
+	}
+
+	regmap_update_bits(tianlai->regmap, TIANLAI_ADAC1,
+			   TIANLAI_POP_RES_MASK | TIANLAI_POP_CLK_MASK |
+			   TIANLAI_POP_DIRECT_R | TIANLAI_POP_DIRECT_L,
+			   FIELD_PREP(TIANLAI_POP_RES_MASK, 3) |
+			   FIELD_PREP(TIANLAI_POP_CLK_MASK, 1));
+	regmap_update_bits(tianlai->regmap, TIANLAI_ADAC2,
+			   TIANLAI_POPFREE_R | TIANLAI_POPFREE_L |
+			   TIANLAI_PD_DACR | TIANLAI_PD_DACL,
+			   TIANLAI_POPFREE_R | TIANLAI_POPFREE_L |
+			   TIANLAI_PD_DACR | TIANLAI_PD_DACL);
+	msleep(50);
+	regmap_update_bits(tianlai->regmap, TIANLAI_ADAC2,
+			   TIANLAI_PD_VREF | TIANLAI_PD_CTCM_BIAS |
+			   TIANLAI_PD_BIAS | TIANLAI_PD_CTCM,
+			   TIANLAI_PD_VREF | TIANLAI_PD_CTCM_BIAS |
+			   TIANLAI_PD_BIAS | TIANLAI_PD_CTCM);
+	regmap_update_bits(tianlai->regmap, TIANLAI_ADAC0,
+			   TIANLAI_DIGITAL_MUTE_MASK |
+			   TIANLAI_DIGITAL_PD_MASK,
+			   TIANLAI_DIGITAL_MUTE_MASK |
+			   TIANLAI_DIGITAL_PD_MASK);
+	regmap_update_bits(tianlai->regmap, TIANLAI_ADAC2,
+			   TIANLAI_ANALOG_RESET, TIANLAI_ANALOG_RESET);
 
 	reset_control_assert(tianlai->reset);
 	clk_disable_unprepare(tianlai->clk);
-	tianlai->powered = false;
+	tianlai->power = TIANLAI_OFF;
 }
 
 static int tianlai_dapm_event(struct snd_soc_dapm_widget *w,
@@ -375,7 +489,12 @@ static int tianlai_hw_params(struct snd_pcm_substream *substream,
 		return -EINVAL;
 
 	mutex_lock(&tianlai->lock);
-	ret = tianlai_set_rate(tianlai, params_rate(params));
+	if (tianlai->power == TIANLAI_ON) {
+		ret = tianlai_set_rate(tianlai, params_rate(params));
+	} else {
+		tianlai->rate = params_rate(params);
+		ret = 0;
+	}
 	mutex_unlock(&tianlai->lock);
 	return ret;
 }
@@ -402,7 +521,7 @@ static int tianlai_mute_stream(struct snd_soc_dai *dai, int mute,
 
 	mutex_lock(&tianlai->lock);
 	tianlai->muted = mute;
-	if (tianlai->powered)
+	if (tianlai->power == TIANLAI_ON)
 		ret = tianlai_apply_mute(tianlai, mute);
 	mutex_unlock(&tianlai->lock);
 	return ret;
@@ -460,8 +579,49 @@ static void tianlai_component_remove(struct snd_soc_component *component)
 	component->regmap = NULL;
 }
 
+static int tianlai_switch_get(struct snd_kcontrol *kcontrol,
+			      struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *component = snd_soc_kcontrol_component(kcontrol);
+	struct hi3798cv200_tianlai *tianlai = snd_soc_component_get_drvdata(component);
+
+	guard(mutex)(&tianlai->lock);
+	value->value.integer.value[0] = !tianlai->user_mute;
+	return 0;
+}
+
+static int tianlai_switch_put(struct snd_kcontrol *kcontrol,
+			      struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *component = snd_soc_kcontrol_component(kcontrol);
+	struct hi3798cv200_tianlai *tianlai = snd_soc_component_get_drvdata(component);
+	bool mute = !value->value.integer.value[0];
+	int ret;
+
+	guard(mutex)(&tianlai->lock);
+	if (mute == tianlai->user_mute)
+		return 0;
+
+	tianlai->user_mute = mute;
+	if (tianlai->power == TIANLAI_ON) {
+		ret = tianlai_apply_mute(tianlai, tianlai->muted);
+		if (ret) {
+			tianlai->user_mute = !mute;
+			return ret;
+		}
+	}
+	return 1;
+}
+
+static const struct snd_kcontrol_new tianlai_controls[] = {
+	SOC_SINGLE_BOOL_EXT("DAC Playback Switch", 0,
+			    tianlai_switch_get, tianlai_switch_put),
+};
+
 static const struct snd_soc_component_driver tianlai_component = {
 	.probe = tianlai_component_probe,
+	.controls = tianlai_controls,
+	.num_controls = ARRAY_SIZE(tianlai_controls),
 	.remove = tianlai_component_remove,
 	.dapm_widgets = tianlai_widgets,
 	.num_dapm_widgets = ARRAY_SIZE(tianlai_widgets),
@@ -482,6 +642,7 @@ static int hi3798cv200_tianlai_probe(struct platform_device *pdev)
 	if (!tianlai)
 		return -ENOMEM;
 
+	tianlai->dev = dev;
 	parent = of_get_parent(dev->of_node);
 	if (!parent)
 		return -ENODEV;
@@ -511,8 +672,10 @@ static int hi3798cv200_tianlai_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to assert DAC reset\n");
 
-	tianlai->is_v730 = !!of_device_is_compatible(dev->of_node,
-						     "hisilicon,hi3798mv310-tianlai-codec");
+	tianlai->is_v730 = of_device_is_compatible(dev->of_node,
+						   "hisilicon,hi3798mv310-tianlai-codec") ||
+			   of_device_is_compatible(dev->of_node,
+						   "goke,gk6323v100c-tianlai-codec");
 	tianlai->rate = 48000;
 	tianlai->muted = true;
 	mutex_init(&tianlai->lock);
@@ -525,12 +688,24 @@ static int hi3798cv200_tianlai_probe(struct platform_device *pdev)
 static const struct of_device_id hi3798cv200_tianlai_of_match[] = {
 	{ .compatible = "hisilicon,hi3798cv200-tianlai-codec" },
 	{ .compatible = "hisilicon,hi3798mv310-tianlai-codec" },
+	{ .compatible = "goke,gk6323v100c-tianlai-codec" },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, hi3798cv200_tianlai_of_match);
 
+static void tianlai_shutdown(struct platform_device *pdev)
+{
+	struct hi3798cv200_tianlai *tianlai = platform_get_drvdata(pdev);
+
+	/* Late DAPM events observe SHUTDOWN under the same lock. */
+	guard(mutex)(&tianlai->lock);
+	tianlai_power_down(tianlai);
+	tianlai->power = TIANLAI_SHUTDOWN;
+}
+
 static struct platform_driver hi3798cv200_tianlai_driver = {
 	.probe = hi3798cv200_tianlai_probe,
+	.shutdown = tianlai_shutdown,
 	.driver = {
 		.name = "hi3798cv200-tianlai",
 		.of_match_table = hi3798cv200_tianlai_of_match,

@@ -1282,12 +1282,13 @@ config SND_SOC_HDA
 	  based on actual codec capabilities.
 
 config SND_SOC_HI3798CV200_TIANLAI
-	tristate "HiSilicon Hi3798CV200 Tianlai DAC"
-	depends on ARCH_HISI || COMPILE_TEST
+	tristate "HiSilicon and Goke Tianlai DAC"
+	depends on ARCH_HISI || ARCH_GOKE || COMPILE_TEST
 	depends on OF
 	select MFD_SYSCON
 	help
-	  Enable the internal Tianlai stereo DAC found in the Hi3798CV200.
+	  Enable the internal Tianlai stereo DAC found in the Hi3798CV200,
+	  Hi3798MV310 and GK6323V100C.
 	  The driver is an ASoC codec and uses the common clock, reset and GPIO
 	  frameworks. Select this option for boards that route AIAO playback
 	  through the integrated analog audio output.

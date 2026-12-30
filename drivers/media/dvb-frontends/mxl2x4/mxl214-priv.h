@@ -15,12 +15,17 @@
 
 struct mxl214_state;
 
+struct mxl214_tuning {
+	u32 frequency;
+	u32 symbol_rate;
+	enum fe_modulation modulation;
+};
+
 struct mxl214_channel {
 	struct dvb_frontend frontend;
 	struct mxl214_state *state;
 	unsigned int id;
-	u64 pre_bit_errors;
-	u64 pre_bit_count;
+	struct mxl214_tuning tuned;
 	u64 block_errors;
 	u64 block_count;
 	unsigned long stats_deadline;

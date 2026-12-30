@@ -24,10 +24,9 @@
 
 #define MXL214_DEVICE_ID_COUNT	MXL_HRCLS_MAX_NUM_DEVICES
 #define MXL214_DEFAULT_TIMEOUT_MS	5000
-#define MXL214_STATS_INTERVAL_MS		500
+#define MXL214_POLL_INTERVAL_MS		500
 #define MXL214_STATS_SETTLE_POLLS		2
 #define MXL214_MAX_RETUNE_RESTARTS		3
-#define MXL214_CODEWORD_BITS		(204U * 8U)
 /* Map DVB-C RF input window (20..80 dBuV = -88.8..-28.8 dBm) to 0..100%. */
 #define MXL214_STRENGTH_MIN_DBUV_X10	200
 #define MXL214_STRENGTH_RANGE_DBUV_X10	600
@@ -341,13 +340,14 @@ static void mxl214_stats_reset(struct mxl214_channel *channel)
 	properties->cnr.stat[0].scale = FE_SCALE_NOT_AVAILABLE;
 	properties->pre_bit_error.len = 0;
 	properties->pre_bit_count.len = 0;
-	properties->post_bit_error.len = 0;
-	properties->post_bit_count.len = 0;
+	/* MxLWare counts corrected bits and uncorrectable RS codewords. */
+	properties->post_bit_error.len = 1;
+	properties->post_bit_error.stat[0].scale = FE_SCALE_NOT_AVAILABLE;
+	properties->post_bit_count.len = 1;
+	properties->post_bit_count.stat[0].scale = FE_SCALE_NOT_AVAILABLE;
 	properties->block_error.len = 0;
 	properties->block_count.len = 0;
 
-	channel->pre_bit_errors = 0;
-	channel->pre_bit_count = 0;
 	channel->block_errors = 0;
 	channel->block_count = 0;
 	channel->stats_deadline = 0;
@@ -435,14 +435,6 @@ static void mxl214_publish_counters(struct mxl214_channel *channel)
 	struct dtv_frontend_properties *properties;
 
 	properties = &channel->frontend.dtv_property_cache;
-	properties->pre_bit_error.len = 0;
-	properties->pre_bit_count.len = 0;
-	properties->post_bit_error.len = 1;
-	properties->post_bit_error.stat[0].scale = FE_SCALE_COUNTER;
-	properties->post_bit_error.stat[0].uvalue = channel->block_errors;
-	properties->post_bit_count.len = 1;
-	properties->post_bit_count.stat[0].scale = FE_SCALE_COUNTER;
-	properties->post_bit_count.stat[0].uvalue = channel->pre_bit_count;
 	properties->block_error.len = 1;
 	properties->block_error.stat[0].scale = FE_SCALE_COUNTER;
 	properties->block_error.stat[0].uvalue = channel->block_errors;
@@ -482,9 +474,6 @@ static int mxl214_update_error_stats_locked(struct mxl214_channel *channel)
 		return 0;
 
 	cw_err = min(counters.CwErrCount, counters.CwReceived);
-	channel->pre_bit_errors += counters.CorrBits;
-	channel->pre_bit_count +=
-		(u64)counters.CwReceived * MXL214_CODEWORD_BITS;
 	channel->block_errors += cw_err;
 	channel->block_count += counters.CwReceived;
 	mxl214_publish_counters(channel);
@@ -501,7 +490,7 @@ static void mxl214_update_stats_locked(struct mxl214_channel *channel,
 	    time_before(jiffies, channel->stats_deadline))
 		return;
 	channel->stats_deadline =
-		jiffies + msecs_to_jiffies(MXL214_STATS_INTERVAL_MS);
+		jiffies + msecs_to_jiffies(MXL214_POLL_INTERVAL_MS);
 
 	ret = mxl214_update_strength_locked(channel);
 	if (ret)
@@ -571,7 +560,7 @@ static int mxl214_set_frontend(struct dvb_frontend *frontend)
 	struct mxl214_channel *channel = frontend->demodulator_priv;
 	struct mxl214_state *state = channel->state;
 	struct mxl214_xpt_readback readback;
-	struct dtv_frontend_properties *properties;
+	struct mxl214_tuning tune;
 	MXL_HRCLS_XPT_MPEGOUT_PARAM_T output = {
 		.enable = MXL_ENABLE,
 		.lsbOrMsbFirst = MXL_HRCLS_MPEG_SERIAL_MSB_1ST,
@@ -593,17 +582,26 @@ static int mxl214_set_frontend(struct dvb_frontend *frontend)
 	if (state->three_wire)
 		output.mpegClkPol = MXL_HRCLS_MPEG_CLK_NEGATIVE;
 
-	properties = &frontend->dtv_property_cache;
-	if (!properties->frequency || !properties->symbol_rate)
-		return -EINVAL;
-	ret = mxl214_qam(properties->modulation, &qam);
+	guard(mutex)(&state->lock);
+	ret = mxl214_hw_init_locked(state);
 	if (ret)
 		return ret;
 
-	mutex_lock(&state->lock);
-	ret = mxl214_hw_init_locked(state);
+	/* DTV_CLEAR can change the cache without retuning the hardware. */
+	if (__test_and_clear_bit(channel->id, &state->resume_frontends)) {
+		tune = channel->tuned;
+	} else {
+		tune.frequency = frontend->dtv_property_cache.frequency;
+		tune.symbol_rate = frontend->dtv_property_cache.symbol_rate;
+		tune.modulation = frontend->dtv_property_cache.modulation;
+	}
+
+	if (!tune.frequency || !tune.symbol_rate)
+		return -EINVAL;
+	ret = mxl214_qam(tune.modulation, &qam);
 	if (ret)
-		goto unlock;
+		return ret;
+
 	mxl214_stats_reset(channel);
 
 	status = MxLWare_HRCLS_API_CfgXptOutput(state->device_id,
@@ -647,7 +645,7 @@ static int mxl214_set_frontend(struct dvb_frontend *frontend)
 	}
 
 	status = MxLWare_HRCLS_API_CfgTunerChanTune(state->device_id,
-		channel->id, 8, properties->frequency);
+		channel->id, 8, tune.frequency);
 	ret = mxl214_api_result(state, channel->id, "tuner channel tune",
 				status);
 	if (ret)
@@ -673,7 +671,7 @@ static int mxl214_set_frontend(struct dvb_frontend *frontend)
 	if (ret)
 		goto unlock;
 	status = MxLWare_HRCLS_API_CfgDemodSymbolRate(state->device_id,
-		channel->id, properties->symbol_rate, properties->symbol_rate);
+		channel->id, tune.symbol_rate, tune.symbol_rate);
 	ret = mxl214_api_result(state, channel->id, "demod symbol-rate setup",
 				status);
 	if (ret)
@@ -702,10 +700,10 @@ static int mxl214_set_frontend(struct dvb_frontend *frontend)
 		 readback.output_enable, readback.mpeg_output_enable,
 		 readback.mpeg_clock_enable, readback.ts_clock_enable,
 		 readback.xpt_ts_mode, readback.eco4, readback.eco8);
+	channel->tuned = tune;
 	channel->demod_enabled = true;
-	ret = 0;
 unlock:
-	if (ret && state->initialized) {
+	if (ret) {
 		/* Retuning may have left this channel partially enabled. */
 		status = MxLWare_HRCLS_API_CfgDemodEnable(state->device_id,
 			channel->id, MXL_FALSE);
@@ -714,7 +712,6 @@ unlock:
 		mxl214_api_result(state, channel->id, "failed-tune demod disable",
 				  status);
 	}
-	mutex_unlock(&state->lock);
 	return ret;
 }
 
@@ -804,6 +801,24 @@ static enum dvbfe_algo mxl214_get_frontend_algo(struct dvb_frontend *frontend)
 	return DVBFE_ALGO_HW;
 }
 
+static int mxl214_get_tune_settings(struct dvb_frontend *frontend,
+				    struct dvb_frontend_tune_settings *settings)
+{
+	struct mxl214_channel *channel = frontend->demodulator_priv;
+	struct mxl214_state *state = channel->state;
+
+	/*
+	 * Only explicit tunes reach this hook. They supersede a pending
+	 * resume before DVB merges both requests into one FESTATE_RETUNE.
+	 */
+	mutex_lock(&state->lock);
+	__clear_bit(channel->id, &state->resume_frontends);
+	mutex_unlock(&state->lock);
+
+	settings->min_delay_ms = MXL214_POLL_INTERVAL_MS;
+	return 0;
+}
+
 static int mxl214_tune(struct dvb_frontend *frontend, bool re_tune,
 		       unsigned int mode_flags, unsigned int *delay,
 		       enum fe_status *status)
@@ -812,7 +827,7 @@ static int mxl214_tune(struct dvb_frontend *frontend, bool re_tune,
 
 	(void)mode_flags;
 	*status = FE_NONE;
-	*delay = HZ / 2;
+	*delay = msecs_to_jiffies(MXL214_POLL_INTERVAL_MS);
 	if (re_tune) {
 		ret = mxl214_set_frontend(frontend);
 		if (ret)
@@ -870,19 +885,6 @@ unlock:
 	return ret;
 }
 
-static int mxl214_read_ber(struct dvb_frontend *frontend, u32 *ber)
-{
-	struct mxl214_channel *channel = frontend->demodulator_priv;
-	struct mxl214_state *state = channel->state;
-
-	mutex_lock(&state->lock);
-	if (channel->locked)
-		mxl214_update_stats_locked(channel, true);
-	*ber = min_t(u64, channel->block_errors, U32_MAX);
-	mutex_unlock(&state->lock);
-	return 0;
-}
-
 static int mxl214_read_ucblocks(struct dvb_frontend *frontend, u32 *blocks)
 {
 	struct mxl214_channel *channel = frontend->demodulator_priv;
@@ -913,10 +915,10 @@ static const struct dvb_frontend_ops mxl214_ops = {
 	.init = mxl214_init,
 	.sleep = mxl214_sleep,
 	.get_frontend_algo = mxl214_get_frontend_algo,
+	.get_tune_settings = mxl214_get_tune_settings,
 	.tune = mxl214_tune,
 	.set_frontend = mxl214_set_frontend,
 	.read_status = mxl214_read_status,
-	.read_ber = mxl214_read_ber,
 	.read_signal_strength = mxl214_read_signal_strength,
 	.read_snr = mxl214_read_snr,
 	.read_ucblocks = mxl214_read_ucblocks,
@@ -947,6 +949,8 @@ struct dvb_frontend *mxl214_get_frontend(struct i2c_client *client,
 		state->channels[id].claimed = true;
 		kref_get(&state->refcount);
 		frontend = &state->channels[id].frontend;
+		/* Unregister leaves DEVICE_REMOVED until the next claim. */
+		WRITE_ONCE(frontend->exit, DVB_FE_NO_EXIT);
 	}
 	mutex_unlock(&state->lock);
 	return frontend;
@@ -1146,6 +1150,10 @@ static int mxl214_resume(struct device *dev)
 	ret = mxl214_hw_init_locked(state);
 	if (ret) {
 		state->suspended = true;
+		/* The reset pad may already have switched to the TS clock. */
+		if (state->reset_pins &&
+		    pinctrl_select_state(state->pinctrl, state->reset_pins))
+			dev_err(dev, "failed to restore reset pin after resume failure\n");
 		gpiod_set_value_cansleep(state->reset_gpio, 1);
 	}
 	mutex_unlock(&state->lock);
@@ -1169,6 +1177,11 @@ static int mxl214_suspend(struct device *dev)
 	int ret;
 
 	mutex_lock(&state->lock);
+	if (state->suspended) {
+		mutex_unlock(&state->lock);
+		return 0;
+	}
+
 	/* Gate frontend kthreads as well as userspace before touching the chip. */
 	state->suspended = true;
 	state->resume_frontends = 0;

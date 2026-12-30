@@ -195,6 +195,15 @@ struct drm_fb_helper {
 	bool deferred_setup;
 
 	/**
+	 * @max_upscale:
+	 *
+	 * Maximum integer scale factor for each axis of the console framebuffer
+	 * on hotplug. Drivers with a scaling primary plane can set this in
+	 * their fbdev probe. Zero or one keeps the framebuffer size as the limit.
+	 */
+	u8 max_upscale;
+
+	/**
 	 * @preferred_bpp:
 	 *
 	 * Temporary storage for the driver's preferred BPP setting passed to

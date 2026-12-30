@@ -1917,6 +1917,7 @@ EXPORT_SYMBOL(drm_fb_helper_initial_config);
  */
 int drm_fb_helper_hotplug_event(struct drm_fb_helper *fb_helper)
 {
+	unsigned int width, height;
 	int err = 0;
 
 	if (!drm_fbdev_emulation || !fb_helper)
@@ -1938,7 +1939,15 @@ int drm_fb_helper_hotplug_event(struct drm_fb_helper *fb_helper)
 
 	drm_dbg_kms(fb_helper->dev, "\n");
 
-	drm_client_modeset_probe(&fb_helper->client, fb_helper->fb->width, fb_helper->fb->height);
+	width = fb_helper->fb->width;
+	height = fb_helper->fb->height;
+	if (fb_helper->max_upscale > 1) {
+		const struct drm_mode_config *config = &fb_helper->dev->mode_config;
+
+		width = min_t(u64, config->max_width, (u64)width * fb_helper->max_upscale);
+		height = min_t(u64, config->max_height, (u64)height * fb_helper->max_upscale);
+	}
+	drm_client_modeset_probe(&fb_helper->client, width, height);
 	drm_setup_crtcs_fb(fb_helper);
 	mutex_unlock(&fb_helper->lock);
 

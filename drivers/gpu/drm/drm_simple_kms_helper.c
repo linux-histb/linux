@@ -422,6 +422,37 @@ int drm_simple_display_pipe_init(struct drm_device *dev,
 			const uint64_t *format_modifiers,
 			struct drm_connector *connector)
 {
+	return drm_simple_display_pipe_init_with_plane(dev, pipe, funcs, NULL,
+						       formats, format_count,
+						       format_modifiers, connector);
+}
+EXPORT_SYMBOL(drm_simple_display_pipe_init);
+
+/**
+ * drm_simple_display_pipe_init_with_plane - Initialize a pipe with custom plane operations
+ * @dev: DRM device
+ * @pipe: Simple display pipe
+ * @funcs: Display pipe callbacks, or NULL
+ * @plane_funcs: Primary plane operations, or NULL for the default operations
+ * @formats: Primary plane formats
+ * @format_count: Number of entries in @formats
+ * @format_modifiers: Primary plane modifiers
+ * @connector: Connector to register, or NULL for a bridge
+ *
+ * Like drm_simple_display_pipe_init(), but installs @plane_funcs before
+ * the core builds IN_FORMATS. This lets a driver supply a per-format
+ * modifier filter and its own plane state while retaining the pipe helpers.
+ *
+ * Return: Zero on success or a negative error code.
+ */
+int drm_simple_display_pipe_init_with_plane(struct drm_device *dev,
+					    struct drm_simple_display_pipe *pipe,
+					    const struct drm_simple_display_pipe_funcs *funcs,
+					    const struct drm_plane_funcs *plane_funcs,
+					    const u32 *formats, unsigned int format_count,
+					    const u64 *format_modifiers,
+					    struct drm_connector *connector)
+{
 	struct drm_encoder *encoder = &pipe->encoder;
 	struct drm_plane *plane = &pipe->plane;
 	struct drm_crtc *crtc = &pipe->crtc;
@@ -430,9 +461,10 @@ int drm_simple_display_pipe_init(struct drm_device *dev,
 	pipe->connector = connector;
 	pipe->funcs = funcs;
 
+	if (!plane_funcs)
+		plane_funcs = &drm_simple_kms_plane_funcs;
 	drm_plane_helper_add(plane, &drm_simple_kms_plane_helper_funcs);
-	ret = drm_universal_plane_init(dev, plane, 0,
-				       &drm_simple_kms_plane_funcs,
+	ret = drm_universal_plane_init(dev, plane, 0, plane_funcs,
 				       formats, format_count,
 				       format_modifiers,
 				       DRM_PLANE_TYPE_PRIMARY, NULL);
@@ -452,7 +484,7 @@ int drm_simple_display_pipe_init(struct drm_device *dev,
 
 	return drm_connector_attach_encoder(connector, encoder);
 }
-EXPORT_SYMBOL(drm_simple_display_pipe_init);
+EXPORT_SYMBOL(drm_simple_display_pipe_init_with_plane);
 
 MODULE_DESCRIPTION("Helpers for drivers for simple display hardware");
 MODULE_LICENSE("GPL");

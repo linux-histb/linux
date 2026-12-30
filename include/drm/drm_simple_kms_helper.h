@@ -251,6 +251,14 @@ struct drm_simple_display_pipe {
 int drm_simple_display_pipe_attach_bridge(struct drm_simple_display_pipe *pipe,
 					  struct drm_bridge *bridge);
 
+int drm_simple_display_pipe_init_with_plane(struct drm_device *dev,
+					    struct drm_simple_display_pipe *pipe,
+					    const struct drm_simple_display_pipe_funcs *funcs,
+					    const struct drm_plane_funcs *plane_funcs,
+					    const u32 *formats, unsigned int format_count,
+					    const u64 *format_modifiers,
+					    struct drm_connector *connector);
+
 int drm_simple_display_pipe_init(struct drm_device *dev,
 			struct drm_simple_display_pipe *pipe,
 			const struct drm_simple_display_pipe_funcs *funcs,

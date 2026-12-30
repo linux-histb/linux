@@ -67,6 +67,9 @@ enum clock_event_state {
  */
 # define CLOCK_EVT_FEAT_HRTIMER		0x000080
 
+/* Keep the registration CPU mask when a DYNIRQ broadcaster is rerouted. */
+# define CLOCK_EVT_FEAT_DYNIRQ_STABLE_MASK	0x000100
+
 /**
  * struct clock_event_device - clock event device descriptor
  * @event_handler:	Assigned by the framework to be called by the low
@@ -181,6 +184,8 @@ div_sc(unsigned long ticks, unsigned long nsec, int shift)
 /* Clock event layer functions */
 extern u64 clockevent_delta2ns(unsigned long latch, struct clock_event_device *evt);
 extern void clockevents_register_device(struct clock_event_device *dev);
+extern bool clockevents_device_is_registered(const struct clock_event_device *dev);
+extern bool clockevents_reoffer_device(struct clock_event_device *dev);
 extern int clockevents_unbind_device(struct clock_event_device *ced, int cpu);
 
 extern void clockevents_config_and_register(struct clock_event_device *dev,

@@ -366,6 +366,7 @@ static void clockevents_notify_released(void)
 static int clockevents_replace(struct clock_event_device *ced)
 {
 	struct clock_event_device *dev, *newdev = NULL;
+	int ret;
 
 	list_for_each_entry(dev, &clockevent_devices, list) {
 		if (dev == ced || !clockevent_state_detached(dev))
@@ -381,11 +382,16 @@ static int clockevents_replace(struct clock_event_device *ced)
 			module_put(newdev->owner);
 		newdev = dev;
 	}
-	if (newdev) {
-		tick_install_replacement(newdev);
-		list_del_init(&ced->list);
+	if (!newdev)
+		return -EBUSY;
+
+	ret = tick_install_replacement(newdev);
+	if (ret) {
+		module_put(newdev->owner);
+		return ret;
 	}
-	return newdev ? 0 : -EBUSY;
+	list_del_init(&ced->list);
+	return 0;
 }
 
 /*
@@ -443,6 +449,53 @@ int clockevents_unbind_device(struct clock_event_device *ced, int cpu)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(clockevents_unbind_device);
+
+static bool clockevents_contains(struct list_head *head,
+				 const struct clock_event_device *dev)
+{
+	struct clock_event_device *iter;
+
+	list_for_each_entry(iter, head, list) {
+		if (iter == dev)
+			return true;
+	}
+	return false;
+}
+
+/**
+ * clockevents_device_is_registered - check clockevent list membership
+ * @dev: device to check
+ *
+ * An unused or released device can still belong to the core while detached.
+ * The caller serializes its registration and teardown operations.
+ */
+bool clockevents_device_is_registered(const struct clock_event_device *dev)
+{
+	guard(raw_spinlock_irqsave)(&clockevents_lock);
+	return clockevents_contains(&clockevent_devices, dev) ||
+	       clockevents_contains(&clockevents_released, dev);
+}
+
+/**
+ * clockevents_reoffer_device - reconsider a retained clockevent on this CPU
+ * @dev: device to reconsider
+ *
+ * A device replaced as broadcaster while this CPU was offline can be linked
+ * but detached. A registered device already in use keeps its current role.
+ * Return whether the device is already registered.
+ */
+bool clockevents_reoffer_device(struct clock_event_device *dev)
+{
+	guard(raw_spinlock_irqsave)(&clockevents_lock);
+	if (!clockevents_contains(&clockevent_devices, dev))
+		return clockevents_contains(&clockevents_released, dev);
+
+	if (clockevent_state_detached(dev)) {
+		tick_check_new_device(dev);
+		clockevents_notify_released();
+	}
+	return true;
+}
 
 /**
  * clockevents_register_device - register a clock event device

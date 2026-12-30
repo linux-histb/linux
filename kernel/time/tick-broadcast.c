@@ -640,14 +640,16 @@ noinstr int tick_check_broadcast_expired(void)
 #endif
 }
 
-/*
- * Set broadcast interrupt affinity
- */
 static void tick_broadcast_set_affinity(struct clock_event_device *bc,
 					const struct cpumask *cpumask)
 {
 	if (!(bc->features & CLOCK_EVT_FEAT_DYNIRQ))
 		return;
+
+	if (bc->features & CLOCK_EVT_FEAT_DYNIRQ_STABLE_MASK) {
+		tick_set_dynamic_irq_affinity(bc, cpumask, false);
+		return;
+	}
 
 	if (cpumask_equal(bc->cpumask, cpumask))
 		return;

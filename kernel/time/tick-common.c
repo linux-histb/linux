@@ -12,6 +12,7 @@
 #include <linux/err.h>
 #include <linux/hrtimer.h>
 #include <linux/interrupt.h>
+#include <linux/irq.h>
 #include <linux/nmi.h>
 #include <linux/percpu.h>
 #include <linux/profile.h>
@@ -178,6 +179,23 @@ void tick_setup_periodic(struct clock_event_device *dev, int broadcast)
 	}
 }
 
+int tick_set_dynamic_irq_affinity(struct clock_event_device *dev,
+				  const struct cpumask *cpumask, bool force)
+{
+	const struct cpumask *effective;
+
+	if (!IS_ENABLED(CONFIG_SMP) || !(dev->features & CLOCK_EVT_FEAT_DYNIRQ_STABLE_MASK))
+		return 0;
+
+	/* IRQ routing must not change the device's registration mask. */
+	effective = irq_get_effective_affinity_mask(dev->irq);
+	if (effective && cpumask_equal(effective, cpumask))
+		return 0;
+
+	return force ? irq_force_affinity(dev->irq, cpumask) :
+		       irq_set_affinity(dev->irq, cpumask);
+}
+
 /*
  * Setup the tick device
  */
@@ -237,9 +255,10 @@ static void tick_setup_device(struct tick_device *td,
 
 	/*
 	 * When the device is not per cpu, pin the interrupt to the
-	 * current cpu:
+	 * current cpu. Dynamic IRQ devices were routed before selection.
 	 */
-	if (!cpumask_equal(newdev->cpumask, cpumask))
+	if (!(newdev->features & CLOCK_EVT_FEAT_DYNIRQ_STABLE_MASK) &&
+	    !cpumask_equal(newdev->cpumask, cpumask))
 		irq_set_affinity(newdev->irq, cpumask);
 
 	/*
@@ -258,15 +277,21 @@ static void tick_setup_device(struct tick_device *td,
 		tick_setup_oneshot(newdev, handler, next_event);
 }
 
-void tick_install_replacement(struct clock_event_device *newdev)
+int tick_install_replacement(struct clock_event_device *newdev)
 {
 	struct tick_device *td = this_cpu_ptr(&tick_cpu_device);
 	int cpu = smp_processor_id();
+	int ret;
+
+	ret = tick_set_dynamic_irq_affinity(newdev, cpumask_of(cpu), !cpu_online(cpu));
+	if (ret)
+		return ret;
 
 	clockevents_exchange_device(td->evtdev, newdev);
 	tick_setup_device(td, newdev, cpu, cpumask_of(cpu));
 	if (newdev->features & CLOCK_EVT_FEAT_ONESHOT)
 		tick_oneshot_notify();
+	return 0;
 }
 
 static bool tick_check_percpu(struct clock_event_device *curdev,
@@ -337,6 +362,11 @@ void tick_check_new_device(struct clock_event_device *newdev)
 
 	if (!try_module_get(newdev->owner))
 		return;
+
+	if (tick_set_dynamic_irq_affinity(newdev, cpumask_of(cpu), !cpu_online(cpu))) {
+		module_put(newdev->owner);
+		return;
+	}
 
 	/*
 	 * Replace the eventually existing device by the new

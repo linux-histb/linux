@@ -31,7 +31,9 @@ extern void tick_suspend(void);
 extern void tick_resume(void);
 extern bool tick_check_replacement(struct clock_event_device *curdev,
 				   struct clock_event_device *newdev);
-extern void tick_install_replacement(struct clock_event_device *dev);
+extern int tick_install_replacement(struct clock_event_device *dev);
+extern int tick_set_dynamic_irq_affinity(struct clock_event_device *dev,
+					const struct cpumask *cpumask, bool force);
 extern int tick_is_oneshot_available(void);
 extern struct tick_device *tick_get_device(int cpu);
 

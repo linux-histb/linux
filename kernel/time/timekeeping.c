@@ -1906,7 +1906,9 @@ bool timekeeping_rtc_skipsuspend(void)
 {
 	return persistent_clock_exists;
 }
+#endif
 
+#ifdef CONFIG_PM_SLEEP
 /**
  * timekeeping_inject_sleeptime64 - Adds suspend interval to timeekeeping values
  * @delta: pointer to a timespec64 delta value
@@ -1915,8 +1917,9 @@ bool timekeeping_rtc_skipsuspend(void)
  * because their RTC/persistent clock is only accessible when irqs are enabled.
  * and also don't have an effective nonstop clocksource.
  *
- * This function should only be called by rtc_resume(), and allows
- * a suspend offset to be injected into the timekeeping values.
+ * This function should only be called by rtc_resume() or platform standby
+ * timer drivers, and allows a suspend offset to be injected into the
+ * timekeeping values.
  */
 void timekeeping_inject_sleeptime64(const struct timespec64 *delta)
 {
@@ -1932,6 +1935,7 @@ void timekeeping_inject_sleeptime64(const struct timespec64 *delta)
 	/* Signal hrtimers about time change */
 	clock_was_set(CLOCK_SET_WALL | CLOCK_SET_BOOT);
 }
+EXPORT_SYMBOL_GPL(timekeeping_inject_sleeptime64);
 #endif
 
 /**

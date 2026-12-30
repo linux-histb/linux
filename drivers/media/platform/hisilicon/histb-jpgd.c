@@ -4,7 +4,7 @@
  *
  * Register programming and table packing follow the HiSTB JPEG HAL shared by
  * Hi3798CV200 and Hi3798MV310. Both accept complete baseline (SOF0) frames;
- * CV200 also accepts 8-bit extended sequential (SOF1) frames that fit the
+ * CV200 and GK6323 also accept 8-bit extended sequential frames that fit the
  * same quantizer, Huffman and single-scan constraints.
  * GK6323 uses the factory boot-logo DMA path. Its CAPTURE queue uses owned
  * MMAP buffers, exportable with EXPBUF, so a reset failure cannot return an
@@ -15,6 +15,7 @@
 #include <linux/delay.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
+#include <linux/file.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -23,6 +24,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/reset.h>
+#include <linux/sizes.h>
 #include <linux/workqueue.h>
 
 #include <media/v4l2-common.h>
@@ -34,6 +36,10 @@
 #include <media/v4l2-mem2mem.h>
 #include <media/videobuf2-dma-contig.h>
 #include <media/videobuf2-v4l2.h>
+
+#include <uapi/linux/histb-jpgd.h>
+
+#include "histb-vb2-isolated.h"
 
 #define HISTB_JPGD_REG_START			0x0000
 #define HISTB_JPGD_REG_RESUME			0x0004
@@ -53,9 +59,15 @@
 #define HISTB_JPGD_REG_INT			0x0100
 #define HISTB_JPGD_REG_INTMASK			0x0104
 #define HISTB_JPGD_REG_DEBUG			0x0108
+#define GK6323_JPGD_LUMA_LO			0x0114
+#define GK6323_JPGD_LUMA_HI			0x0118
+#define GK6323_JPGD_LUMA_ENABLE			BIT(31)
 #define HISTB_JPGD_REG_SAMPLINGFACTOR		0x0124
 #define HISTB_JPGD_REG_DRI			0x0128
 #define HISTB_JPGD_REG_MMU_BYPASS		0x0134
+#define GK6323_JPGD_LINE_THRESHOLD		0x0138
+#define GK6323_JPGD_LINE_ADDR			0x013c
+#define GK6323_JPGD_START_LINES			BIT(3)
 #define HISTB_JPGD_REG_QUANT			0x0200
 #define HISTB_JPGD_REG_HDCTABLE			0x0300
 #define HISTB_JPGD_REG_HACMINTABLE		0x0340
@@ -63,6 +75,11 @@
 #define HISTB_JPGD_REG_HACSYMTABLE		0x0400
 /* HACSYMTABLE contains 176 32-bit words, ending at offset 0x6bc. */
 #define HISTB_JPGD_REG_SIZE			0x06c0
+#define GK6323_JPGD_SMMU_SCR			0xf000
+#define GK6323_JPGD_SMMU_INTMASK_NS		0xf020
+#define GK6323_JPGD_SMMU_INTCLR_NS		0xf02c
+#define GK6323_JPGD_SMMU_REG_SIZE		0xf030
+#define GK6323_JPGD_MAX_DMA			SZ_2G
 
 #define HISTB_JPGD_INT_FINISH			BIT(0)
 #define HISTB_JPGD_INT_ERROR			BIT(1)
@@ -82,6 +99,17 @@
 #define HISTB_JPGD_WATCHDOG_MS			3000
 #define GK6323_JPGD_DMA_BUSY			BIT(1)
 #define GK6323_JPGD_STREAM_ALIGN		128
+#define GK6323_JPGD_MAX_SCALE_SHIFT	3
+#define HISTB_JPGD_SCALE_BASE		0x3c
+#define HISTB_JPGD_PICTYPE_YUV422V	5
+#define HISTB_JPGD_PICTYPE_YUV444		6
+
+/* Private format for validating the native vertically subsampled surface. */
+#define HISTB_JPGD_422V_DIAG		v4l2_fourcc('G', 'K', '4', 'V')
+
+static bool diag_422v;
+module_param(diag_422v, bool, 0444);
+MODULE_PARM_DESC(diag_422v, "Expose the GK6323 native vertical chroma diagnostic format");
 
 #include "histb-jpgd-jpeg.h"
 
@@ -91,13 +119,9 @@ struct histb_jpgd_buffer {
 	int parse_error;
 };
 
-struct histb_jpgd_capture {
-	struct v4l2_m2m_buffer m2m;
-	struct dma_buf *dbuf;
-};
-
 struct histb_jpgd_fmt {
 	u32 fourcc;
+	bool gk6323_only;
 };
 
 /* Native SP is Cr,Cb: BSP jpeg_hdec_debug.c extracts U from odd bytes.
@@ -107,14 +131,24 @@ static const struct histb_jpgd_fmt histb_jpgd_formats[] = {
 	{ .fourcc = V4L2_PIX_FMT_NV21 },
 	{ .fourcc = V4L2_PIX_FMT_NV61 },
 	{ .fourcc = V4L2_PIX_FMT_GREY },
+	{ .fourcc = V4L2_PIX_FMT_NV42, .gk6323_only = true },
+	{ .fourcc = HISTB_JPGD_422V_DIAG, .gk6323_only = true },
 };
 
-static const struct histb_jpgd_fmt *histb_jpgd_find_format(u32 fourcc)
+static bool histb_jpgd_format_available(const struct histb_jpgd_fmt *fmt,
+					bool gk6323)
+{
+	return (!fmt->gk6323_only || gk6323) &&
+	       (fmt->fourcc != HISTB_JPGD_422V_DIAG || diag_422v);
+}
+
+static const struct histb_jpgd_fmt *histb_jpgd_find_format(u32 fourcc, bool gk6323)
 {
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(histb_jpgd_formats); i++) {
-		if (histb_jpgd_formats[i].fourcc == fourcc)
+		if (histb_jpgd_formats[i].fourcc == fourcc &&
+		    histb_jpgd_format_available(&histb_jpgd_formats[i], gk6323))
 			return &histb_jpgd_formats[i];
 	}
 
@@ -124,6 +158,7 @@ static const struct histb_jpgd_fmt *histb_jpgd_find_format(u32 fourcc)
 struct histb_jpgd_q_data {
 	struct v4l2_pix_format pix;
 	size_t size;
+	u32 sequence;
 };
 
 struct histb_jpgd_dev {
@@ -137,9 +172,11 @@ struct histb_jpgd_dev {
 	struct reset_control *smmu_reset;
 	int irq;
 
+	/* Serializes V4L2 handles and queues, outermost when nested. */
 	struct mutex dev_mutex;
 	struct histb_jpgd_ctx *active;
 	unsigned long deadline;
+	/* Protects the active job and registers against IRQ and watchdog work. */
 	struct mutex launch_lock;
 	bool removing;
 	bool clock_enabled;
@@ -149,6 +186,7 @@ struct histb_jpgd_dev {
 	dma_addr_t stream_dma;
 	size_t stream_size;
 	struct dma_buf *active_capture;
+	struct vb2_mem_ops gk_cap_memops;
 	struct workqueue_struct *workqueue;
 
 	struct delayed_work watchdog_work;
@@ -161,6 +199,9 @@ struct histb_jpgd_ctx {
 	struct histb_jpgd_q_data src;
 	struct histb_jpgd_q_data dst;
 
+	unsigned long subscribed;
+	unsigned long job_events;
+	struct histb_jpgd_event report;
 	struct histb_jpgd_parser parser;
 	struct work_struct finish_work;
 	enum vb2_buffer_state finish_state;
@@ -172,6 +213,86 @@ static inline struct histb_jpgd_ctx *fh_to_ctx(struct v4l2_fh *fh)
 	return container_of(fh, struct histb_jpgd_ctx, fh);
 }
 
+#define GK6323_JPGD_LUMA	BIT(0)
+#define GK6323_JPGD_LINES	BIT(1)
+
+static int histb_jpgd_event_add(struct v4l2_subscribed_event *sev, unsigned int elems)
+{
+	set_bit(sev->type - V4L2_EVENT_PRIVATE_START, &fh_to_ctx(sev->fh)->subscribed);
+	return 0;
+}
+
+static void histb_jpgd_event_del(struct v4l2_subscribed_event *sev)
+{
+	clear_bit(sev->type - V4L2_EVENT_PRIVATE_START, &fh_to_ctx(sev->fh)->subscribed);
+}
+
+static int histb_jpgd_subscribe(struct v4l2_fh *fh, const struct v4l2_event_subscription *sub)
+{
+	static const struct v4l2_subscribed_event_ops ops = {
+		.add = histb_jpgd_event_add,
+		.del = histb_jpgd_event_del,
+	};
+
+	if (sub->type != V4L2_EVENT_HISTB_JPGD_LUMA &&
+	    sub->type != V4L2_EVENT_HISTB_JPGD_LINES)
+		return v4l2_ctrl_subscribe_event(fh, sub);
+	if (!fh_to_ctx(fh)->jpgd->gk6323 || sub->id || sub->flags)
+		return -EINVAL;
+
+	return v4l2_event_subscribe(fh, sub, 32, &ops);
+}
+
+static void histb_jpgd_report(struct histb_jpgd_ctx *ctx, u32 type)
+{
+	struct v4l2_event ev = { .type = type };
+	struct histb_jpgd_event info = ctx->report;
+
+	if (type == V4L2_EVENT_HISTB_JPGD_LINES) {
+		struct histb_jpgd_dev *jpgd = ctx->jpgd;
+		u32 *lines = jpgd->stream + jpgd->stream_size - GK6323_JPGD_STREAM_ALIGN;
+
+		/* Two 16-byte records, each containing four copies of the count. */
+		info.y_lines = READ_ONCE(lines[0]);
+		if (ctx->dst.pix.pixelformat != V4L2_PIX_FMT_GREY)
+			info.uv_lines = READ_ONCE(lines[4]);
+	}
+	memcpy(ev.u.data, &info, sizeof(info));
+	v4l2_event_queue_fh(&ctx->fh, &ev);
+}
+
+static void gk6323_jpgd_reports(struct histb_jpgd_ctx *ctx, const struct histb_jpgd_image *img,
+				unsigned int shift, unsigned int index)
+{
+	struct histb_jpgd_dev *jpgd = ctx->jpgd;
+	u32 factor = img->sampling >> 16;
+
+	ctx->job_events = READ_ONCE(ctx->subscribed);
+	if (!ctx->job_events)
+		return;
+
+	/* The accumulator covers complete MCUs, including the edge samples. */
+	ctx->report = (struct histb_jpgd_event) {
+		.sequence = ctx->dst.sequence,
+		.index = index,
+		.width = ALIGN(img->width, 8 * (factor >> 4)) >> shift,
+		.height = ALIGN(img->height, 8 * (factor & 0xf)) >> shift,
+	};
+	if (ctx->job_events & GK6323_JPGD_LUMA)
+		writel(GK6323_JPGD_LUMA_ENABLE, jpgd->regs + GK6323_JPGD_LUMA_HI);
+
+	/* The line writer only runs on the unscaled, native output path. */
+	if (shift || (ctx->dst.pix.pixelformat == V4L2_PIX_FMT_NV21 && factor != 0x22))
+		ctx->job_events &= ~GK6323_JPGD_LINES;
+	if (ctx->job_events & GK6323_JPGD_LINES) {
+		size_t offset = jpgd->stream_size - GK6323_JPGD_STREAM_ALIGN;
+
+		memset(jpgd->stream + offset, 0, 32);
+		writel(lower_32_bits(jpgd->stream_dma + offset),
+		       jpgd->regs + GK6323_JPGD_LINE_ADDR);
+		writel(8, jpgd->regs + GK6323_JPGD_LINE_THRESHOLD);
+	}
+}
 
 static struct histb_jpgd_q_data *
 histb_jpgd_get_q_data(struct histb_jpgd_ctx *ctx, enum v4l2_buf_type type)
@@ -193,31 +314,49 @@ static int histb_jpgd_wait_idle(struct histb_jpgd_dev *jpgd)
 
 static void histb_jpgd_retire_capture(struct histb_jpgd_dev *jpgd)
 {
-	if (jpgd->active_capture) {
-		dma_buf_put(jpgd->active_capture);
-		jpgd->active_capture = NULL;
-	}
+	histb_vb2_isolated_retire(&jpgd->active_capture);
+}
+
+static int histb_jpgd_drain(struct histb_jpgd_dev *jpgd)
+{
+	int ret;
+
+	lockdep_assert_held(&jpgd->launch_lock);
+	writel(0x7f, jpgd->regs + HISTB_JPGD_REG_INTMASK);
+	ret = reset_control_assert(jpgd->core_reset);
+	if (ret)
+		return ret;
+	udelay(5);
+	return histb_jpgd_wait_idle(jpgd);
 }
 
 static int histb_jpgd_reset_engine(struct histb_jpgd_dev *jpgd)
 {
 	int ret;
 
-	writel(0x7f, jpgd->regs + HISTB_JPGD_REG_INTMASK);
-	ret = reset_control_assert(jpgd->core_reset);
-	if (ret)
-		return ret;
-	udelay(5);
-	ret = histb_jpgd_wait_idle(jpgd);
+	ret = histb_jpgd_drain(jpgd);
 	if (ret)
 		return ret;
 	ret = reset_control_deassert(jpgd->core_reset);
 	if (ret)
 		return ret;
-	udelay(10);
+	fsleep(10);
 	writel(0x7f, jpgd->regs + HISTB_JPGD_REG_INTMASK);
 	writel(0x7f, jpgd->regs + HISTB_JPGD_REG_INT);
 	return 0;
+}
+
+static void histb_jpgd_gate_clocks(struct histb_jpgd_dev *jpgd)
+{
+	clk_bulk_disable_unprepare(ARRAY_SIZE(jpgd->clocks), jpgd->clocks);
+	jpgd->clock_enabled = false;
+}
+
+static void histb_jpgd_power_off(struct histb_jpgd_dev *jpgd)
+{
+	reset_control_assert(jpgd->core_reset);
+	reset_control_assert(jpgd->smmu_reset);
+	histb_jpgd_gate_clocks(jpgd);
 }
 
 /* launch_lock excludes other register users, including the threaded IRQ. */
@@ -227,11 +366,8 @@ static int histb_jpgd_recover_engine(struct histb_jpgd_dev *jpgd)
 
 	if (ret) {
 		dev_err(jpgd->dev, "JPEG reset failed: %d; engine stopped\n", ret);
-		if (jpgd->gk6323)
-			reset_control_assert(jpgd->smmu_reset);
 		disable_irq_nosync(jpgd->irq);
-		clk_bulk_disable_unprepare(ARRAY_SIZE(jpgd->clocks), jpgd->clocks);
-		jpgd->clock_enabled = false;
+		histb_jpgd_power_off(jpgd);
 	} else {
 		histb_jpgd_retire_capture(jpgd);
 	}
@@ -252,12 +388,21 @@ static void histb_jpgd_finish_work(struct work_struct *work)
 	src = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
 	dst = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
 	if (dst) {
-		dst->vb2_buf.timestamp = src ? src->vb2_buf.timestamp : 0;
+		if (src)
+			v4l2_m2m_buf_copy_metadata(src, dst, true);
+		else
+			dst->vb2_buf.timestamp = 0;
+		dst->sequence = ctx->dst.sequence++;
+		if (state == VB2_BUF_STATE_DONE && ctx->job_events & GK6323_JPGD_LUMA)
+			histb_jpgd_report(ctx, V4L2_EVENT_HISTB_JPGD_LUMA);
+		dst->field = V4L2_FIELD_NONE;
 		vb2_set_plane_payload(&dst->vb2_buf, 0,
-			state == VB2_BUF_STATE_DONE ? ctx->dst.size : 0);
+				      state == VB2_BUF_STATE_DONE ? ctx->dst.size : 0);
 	}
-	if (src)
+	if (src) {
+		src->sequence = ctx->src.sequence++;
 		v4l2_m2m_buf_done(src, state);
+	}
 	if (dst)
 		v4l2_m2m_buf_done(dst, state);
 	v4l2_m2m_job_finish(jpgd->m2m_dev, ctx->fh.m2m_ctx);
@@ -307,13 +452,27 @@ static irqreturn_t histb_jpgd_irq(int irq, void *data)
 		mutex_unlock(&jpgd->launch_lock);
 		return IRQ_NONE;
 	}
-	status = readl(jpgd->regs + HISTB_JPGD_REG_INT) & HISTB_JPGD_INT_ALL;
+	ctx = jpgd->active;
+	status = readl(jpgd->regs + HISTB_JPGD_REG_INT);
+	status &= HISTB_JPGD_INT_ALL | (jpgd->gk6323 ? HISTB_JPGD_INT_LOWDELAY : 0);
 	if (!status) {
 		mutex_unlock(&jpgd->launch_lock);
 		return IRQ_NONE;
 	}
+	if (status == HISTB_JPGD_INT_LOWDELAY) {
+		writel(status, jpgd->regs + HISTB_JPGD_REG_INT);
+		if (ctx && ctx->job_events & GK6323_JPGD_LINES)
+			histb_jpgd_report(ctx, V4L2_EVENT_HISTB_JPGD_LINES);
+		mutex_unlock(&jpgd->launch_lock);
+		return IRQ_HANDLED;
+	}
+	if (ctx && ctx->job_events & GK6323_JPGD_LUMA && status & HISTB_JPGD_INT_FINISH) {
+		u32 hi = readl(jpgd->regs + GK6323_JPGD_LUMA_HI);
+
+		ctx->report.luma_sum = (u64)(hi & GENMASK(1, 0)) << 32 |
+				       readl(jpgd->regs + GK6323_JPGD_LUMA_LO);
+	}
 	writel(status, jpgd->regs + HISTB_JPGD_REG_INT);
-	ctx = jpgd->active;
 	jpgd->active = NULL;
 	cancel_delayed_work(&jpgd->watchdog_work);
 	/* CONTINUE with the complete input and EOF set is a truncated stream. */
@@ -360,7 +519,7 @@ static void histb_jpgd_job_abort(void *priv)
 }
 
 static void histb_jpgd_write_table(struct histb_jpgd_dev *jpgd,
-				 unsigned int reg, const u32 *table, size_t words)
+				   unsigned int reg, const u32 *table, size_t words)
 {
 	unsigned int i;
 
@@ -369,12 +528,13 @@ static void histb_jpgd_write_table(struct histb_jpgd_dev *jpgd,
 }
 
 static int histb_jpgd_stage_gk_stream(struct histb_jpgd_dev *jpgd,
-				     struct vb2_buffer *src, dma_addr_t *payload)
+				      struct vb2_buffer *src, dma_addr_t *payload)
 {
 	struct dma_buf *dbuf = src->planes[0].dbuf;
 	size_t len = vb2_get_plane_payload(src, 0);
 	size_t ring_end = ALIGN(len, GK6323_JPGD_STREAM_ALIGN);
-	size_t need = ring_end + 2 * GK6323_JPGD_STREAM_ALIGN;
+	/* Keep the line records beyond both stream guards for the same DMA lifetime. */
+	size_t need = ring_end + 3 * GK6323_JPGD_STREAM_ALIGN;
 	const void *in = vb2_plane_vaddr(src, 0);
 	u8 *out;
 	int ret;
@@ -390,7 +550,8 @@ static int histb_jpgd_stage_gk_stream(struct histb_jpgd_dev *jpgd,
 		if (!cpu)
 			return -ENOMEM;
 		if (!dma || !IS_ALIGNED(dma, GK6323_JPGD_STREAM_ALIGN) ||
-		    dma > U32_MAX || size - 1 > U32_MAX - dma) {
+		    dma > U32_MAX || size - 1 > U32_MAX - dma ||
+		    (u64)dma + size > GK6323_JPGD_MAX_DMA) {
 			dma_free_coherent(jpgd->dev, size, cpu, dma);
 			return -ERANGE;
 		}
@@ -402,7 +563,7 @@ static int histb_jpgd_stage_gk_stream(struct histb_jpgd_dev *jpgd,
 		jpgd->stream_size = size;
 	}
 	if (dbuf) {
-		ret = dma_buf_begin_cpu_access(dbuf, DMA_TO_DEVICE);
+		ret = dma_buf_begin_cpu_access(dbuf, DMA_FROM_DEVICE);
 		if (ret)
 			return ret;
 	}
@@ -415,7 +576,7 @@ static int histb_jpgd_stage_gk_stream(struct histb_jpgd_dev *jpgd,
 	memcpy(out, in, len);
 	memset(out + len, 0, need - GK6323_JPGD_STREAM_ALIGN - len);
 	if (dbuf) {
-		ret = dma_buf_end_cpu_access(dbuf, DMA_TO_DEVICE);
+		ret = dma_buf_end_cpu_access(dbuf, DMA_FROM_DEVICE);
 		if (ret)
 			return ret;
 	}
@@ -427,23 +588,38 @@ static int histb_jpgd_stage_gk_stream(struct histb_jpgd_dev *jpgd,
 static int histb_jpgd_hold_gk_capture(struct histb_jpgd_dev *jpgd,
 				      struct vb2_buffer *dst)
 {
-	struct histb_jpgd_capture *cap = container_of(to_vb2_v4l2_buffer(dst),
-						     struct histb_jpgd_capture, m2m.vb);
-	struct dma_buf *buf = cap->dbuf;
-
-	/* Keep one reference per allocation, not one export per frame. */
-	if (!buf) {
-		buf = vb2_dma_contig_memops.get_dmabuf(dst, dst->planes[0].mem_priv, O_RDWR);
-		if (IS_ERR(buf))
-			return PTR_ERR(buf);
-		if (!buf)
-			return -ENOMEM;
-		cap->dbuf = buf;
-	}
-	get_dma_buf(buf);
-	jpgd->active_capture = buf;
-	return 0;
+	return histb_vb2_isolated_hold(&jpgd->active_capture, dst);
 }
+
+static u32 histb_jpgd_capture_width(u32 width, u32 fourcc)
+{
+	return fourcc == V4L2_PIX_FMT_GREY ? width : ALIGN(width, 2);
+}
+
+static int histb_jpgd_scale_shift(const struct histb_jpgd_ctx *ctx,
+				  const struct histb_jpgd_image *img)
+{
+	const struct v4l2_pix_format *pix = &ctx->dst.pix;
+	unsigned int max_shift = ctx->jpgd->gk6323 ? GK6323_JPGD_MAX_SCALE_SHIFT : 0;
+	unsigned int shift;
+
+	/*
+	 * CAPTURE S_FMT selects the output size; the queued JPEG header gives
+	 * the source size. Keep 1:1 (or the least downscale) when padding makes
+	 * several ratios share the same format.
+	 */
+	for (shift = 0; shift <= max_shift; shift++) {
+		u32 width = DIV_ROUND_UP(img->width, 1U << shift);
+		u32 height = DIV_ROUND_UP(img->height, 1U << shift);
+
+		if (pix->width == histb_jpgd_capture_width(width, pix->pixelformat) &&
+		    pix->height == ALIGN(height, 16))
+			return shift;
+	}
+	return -EINVAL;
+}
+
+static int histb_jpgd_restart(struct histb_jpgd_dev *jpgd);
 
 static void histb_jpgd_device_run(void *priv)
 {
@@ -453,27 +629,43 @@ static void histb_jpgd_device_run(void *priv)
 	struct histb_jpgd_buffer *buffer;
 	struct histb_jpgd_image *img;
 	dma_addr_t src_dma, dst_dma, ring_start, ring_end, stream_end;
+	u32 fourcc = ctx->dst.pix.pixelformat;
 	u32 stride = ctx->dst.pix.bytesperline;
+	u32 uv_stride = fourcc == V4L2_PIX_FMT_NV42 || fourcc == HISTB_JPGD_422V_DIAG ?
+			2 * stride : stride;
 	u32 y_size = stride * ALIGN(ctx->dst.pix.height, 16);
+	bool grey = fourcc == V4L2_PIX_FMT_GREY;
+	bool lines;
+	int shift;
 
+	/* STREAMON holds the PM references even across a failed system resume. */
+	if (!pm_runtime_active(jpgd->dev) && pm_runtime_resume(jpgd->dev) < 0) {
+		histb_jpgd_finish_job(ctx, VB2_BUF_STATE_ERROR);
+		return;
+	}
 	mutex_lock(&jpgd->launch_lock);
-	if (jpgd->removing || !jpgd->clock_enabled || ctx->aborting)
+	if (jpgd->removing || ctx->aborting)
+		goto error;
+	/* A failed reset gates clocks and IRQ while STREAMON still holds power. */
+	if (!jpgd->clock_enabled && histb_jpgd_restart(jpgd))
 		goto error;
 	src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
 	dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
 	buffer = container_of(src, struct histb_jpgd_buffer, m2m.vb);
 	img = &buffer->image;
-	if (buffer->parse_error ||
-	    ctx->dst.pix.width != (ctx->dst.pix.pixelformat == V4L2_PIX_FMT_GREY ?
-				   img->width : ALIGN(img->width, 2)) ||
-	    ctx->dst.pix.height != ALIGN(img->height, 16) ||
-	    ((ctx->dst.pix.pixelformat == V4L2_PIX_FMT_GREY) != !img->picture_type) ||
-	    (ctx->dst.pix.pixelformat == V4L2_PIX_FMT_NV61 && img->picture_type != 4))
+	if (buffer->parse_error || grey != !img->picture_type ||
+	    (fourcc == V4L2_PIX_FMT_NV61 && img->picture_type != 4) ||
+	    (fourcc == HISTB_JPGD_422V_DIAG && img->picture_type != HISTB_JPGD_PICTYPE_YUV422V) ||
+	    (fourcc == V4L2_PIX_FMT_NV42 && img->picture_type != HISTB_JPGD_PICTYPE_YUV444))
+		goto error;
+	shift = histb_jpgd_scale_shift(ctx, img);
+	if (shift < 0)
 		goto error;
 	src_dma = vb2_dma_contig_plane_dma_addr(&src->vb2_buf, 0);
 	dst_dma = vb2_dma_contig_plane_dma_addr(&dst->vb2_buf, 0);
-	if (!IS_ALIGNED(dst_dma, 64) || dst_dma > U32_MAX ||
-	    ctx->dst.size > U32_MAX - dst_dma)
+	if (!dst_dma || !IS_ALIGNED(dst_dma, 64) || dst_dma > U32_MAX ||
+	    ctx->dst.size > U32_MAX - dst_dma ||
+	    (jpgd->gk6323 && (u64)dst_dma + ctx->dst.size > GK6323_JPGD_MAX_DMA))
 		goto error;
 	if (!jpgd->gk6323 &&
 	    (!IS_ALIGNED(src_dma, 128) || src_dma > U32_MAX ||
@@ -495,7 +687,12 @@ static void histb_jpgd_device_run(void *priv)
 		ring_end = src_dma + round_down(vb2_plane_size(&src->vb2_buf, 0), 128);
 		stream_end = src_dma + img->stream_end;
 	}
-	/* BSP physical per-client bypass; no private SMMU page tables. */
+	/* BSP physical per-client bypass + global SMMU_SCR bypass on GK6323. */
+	if (jpgd->gk6323) {
+		writel(0xf, jpgd->regs + GK6323_JPGD_SMMU_INTMASK_NS);
+		writel(0xf, jpgd->regs + GK6323_JPGD_SMMU_INTCLR_NS);
+		writel(1, jpgd->regs + GK6323_JPGD_SMMU_SCR);
+	}
 	writel(0x1ff, jpgd->regs + HISTB_JPGD_REG_MMU_BYPASS);
 	histb_jpgd_write_table(jpgd, HISTB_JPGD_REG_QUANT, img->quant, 64);
 	histb_jpgd_write_table(jpgd, HISTB_JPGD_REG_HDCTABLE, img->dc, 12);
@@ -506,15 +703,23 @@ static void histb_jpgd_device_run(void *priv)
 	writel(img->sampling, jpgd->regs + HISTB_JPGD_REG_SAMPLINGFACTOR);
 	writel(img->restart_interval, jpgd->regs + HISTB_JPGD_REG_DRI);
 	writel(img->mcu_size, jpgd->regs + HISTB_JPGD_REG_PICSIZE);
-	writel((jpgd->gk6323 && !img->picture_type ? 0 : stride << 16) | stride,
+	writel((jpgd->gk6323 && !img->picture_type ? 0 : uv_stride << 16) | stride,
 	       jpgd->regs + HISTB_JPGD_REG_STRIDE);
 	writel(lower_32_bits(dst_dma), jpgd->regs + HISTB_JPGD_REG_YSTADDR);
 	writel(lower_32_bits(img->picture_type ? dst_dma + y_size :
 			     jpgd->gk6323 ? 0 : dst_dma),
 	       jpgd->regs + HISTB_JPGD_REG_UVSTADDR);
-	writel(0x3c, jpgd->regs + HISTB_JPGD_REG_SCALE);
-	writel(ctx->dst.pix.pixelformat == V4L2_PIX_FMT_NV21 ? 4 : 0,
+	writel(HISTB_JPGD_SCALE_BASE | shift, jpgd->regs + HISTB_JPGD_REG_SCALE);
+	if (jpgd->gk6323)
+		gk6323_jpgd_reports(ctx, img, shift, dst->vb2_buf.index);
+	lines = ctx->job_events & GK6323_JPGD_LINES;
+	writel(fourcc == V4L2_PIX_FMT_NV21 && !lines ? 4 : 0,
 	       jpgd->regs + HISTB_JPGD_REG_OUTTYPE);
+	if (fourcc == HISTB_JPGD_422V_DIAG)
+		dev_dbg(jpgd->dev,
+			"GK4V %ux%u scale %u Y stride %u UV stride %u UV offset %u payload %zu\n",
+			img->width, img->height, 1U << shift, stride, uv_stride,
+			y_size, ctx->dst.size);
 	writel(lower_32_bits(ring_start), jpgd->regs + HISTB_JPGD_REG_STADDR);
 	writel(lower_32_bits(ring_end), jpgd->regs + HISTB_JPGD_REG_ENDADDR);
 	writel(lower_32_bits(src_dma + img->entropy_offset), jpgd->regs + HISTB_JPGD_REG_STADD);
@@ -524,10 +729,9 @@ static void histb_jpgd_device_run(void *priv)
 	jpgd->deadline = jiffies + msecs_to_jiffies(HISTB_JPGD_WATCHDOG_MS);
 	mod_delayed_work(system_wq, &jpgd->watchdog_work,
 			 msecs_to_jiffies(HISTB_JPGD_WATCHDOG_MS));
-	/* INTMASK is active-high masking: BSP masks only low-delay IRQ. */
-	writel(0x20, jpgd->regs + HISTB_JPGD_REG_INTMASK);
+	writel(lines ? 0 : HISTB_JPGD_INT_LOWDELAY, jpgd->regs + HISTB_JPGD_REG_INTMASK);
 	writel(2, jpgd->regs + HISTB_JPGD_REG_RESUME);
-	writel(1, jpgd->regs + HISTB_JPGD_REG_START);
+	writel(1 | (lines ? GK6323_JPGD_START_LINES : 0), jpgd->regs + HISTB_JPGD_REG_START);
 	mutex_unlock(&jpgd->launch_lock);
 	return;
 error:
@@ -568,7 +772,7 @@ static int histb_jpgd_buf_prepare(struct vb2_buffer *vb)
 		return 0;
 	}
 	if (dbuf) {
-		ret = dma_buf_begin_cpu_access(dbuf, DMA_TO_DEVICE);
+		ret = dma_buf_begin_cpu_access(dbuf, DMA_FROM_DEVICE);
 		if (ret)
 			return ret;
 	}
@@ -578,11 +782,11 @@ static int histb_jpgd_buf_prepare(struct vb2_buffer *vb)
 	} else {
 		/* Keep syntax with the queued buffer. Bad input is dequeued ERROR. */
 		buffer->parse_error = histb_jpgd_parse(&ctx->parser, &buffer->image,
-				vaddr, vb2_get_plane_payload(vb, 0),
-				ctx->jpgd->extended_sequential);
+						       vaddr, vb2_get_plane_payload(vb, 0),
+						       ctx->jpgd->extended_sequential);
 	}
 	if (dbuf) {
-		int end_ret = dma_buf_end_cpu_access(dbuf, DMA_TO_DEVICE);
+		int end_ret = dma_buf_end_cpu_access(dbuf, DMA_FROM_DEVICE);
 
 		if (!ret)
 			ret = end_ret;
@@ -601,8 +805,25 @@ static void histb_jpgd_buf_queue(struct vb2_buffer *vb)
 static int histb_jpgd_start_streaming(struct vb2_queue *vq, unsigned int count)
 {
 	struct histb_jpgd_ctx *ctx = vb2_get_drv_priv(vq);
+	struct vb2_v4l2_buffer *vbuf;
+	int ret;
+
+	ret = pm_runtime_resume_and_get(ctx->jpgd->dev);
+	if (ret < 0) {
+		for (;;) {
+			if (V4L2_TYPE_IS_OUTPUT(vq->type))
+				vbuf = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
+			else
+				vbuf = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
+			if (!vbuf)
+				break;
+			v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_QUEUED);
+		}
+		return ret;
+	}
 
 	mutex_lock(&ctx->jpgd->launch_lock);
+	histb_jpgd_get_q_data(ctx, vq->type)->sequence = 0;
 	ctx->aborting = false;
 	mutex_unlock(&ctx->jpgd->launch_lock);
 	return 0;
@@ -623,24 +844,31 @@ static void histb_jpgd_stop_streaming(struct vb2_queue *vq)
 			break;
 		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
 	}
+	pm_runtime_mark_last_busy(ctx->jpgd->dev);
+	pm_runtime_put_autosuspend(ctx->jpgd->dev);
+}
+
+static int histb_jpgd_buf_init(struct vb2_buffer *vb)
+{
+	struct histb_jpgd_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
+
+	if (!ctx->jpgd->gk6323 || V4L2_TYPE_IS_OUTPUT(vb->type))
+		return 0;
+	return histb_vb2_isolated_init(vb);
 }
 
 static void histb_jpgd_buf_cleanup(struct vb2_buffer *vb)
 {
 	struct histb_jpgd_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
-	struct histb_jpgd_capture *cap;
 
 	if (!ctx->jpgd->gk6323 || V4L2_TYPE_IS_OUTPUT(vb->type))
 		return;
-	cap = container_of(to_vb2_v4l2_buffer(vb), struct histb_jpgd_capture, m2m.vb);
-	if (cap->dbuf) {
-		dma_buf_put(cap->dbuf);
-		cap->dbuf = NULL;
-	}
+	histb_vb2_isolated_cleanup(vb);
 }
 
 static const struct vb2_ops histb_jpgd_qops = {
 	.queue_setup = histb_jpgd_queue_setup,
+	.buf_init = histb_jpgd_buf_init,
 	.buf_prepare = histb_jpgd_buf_prepare,
 	.buf_queue = histb_jpgd_buf_queue,
 	.buf_cleanup = histb_jpgd_buf_cleanup,
@@ -669,6 +897,9 @@ static int histb_jpgd_querycap(struct file *file, void *priv,
 static int histb_jpgd_enum_fmt(struct file *file, void *priv,
 			       struct v4l2_fmtdesc *f)
 {
+	struct histb_jpgd_dev *jpgd = video_drvdata(file);
+	const struct histb_jpgd_fmt *fmt;
+
 	if (V4L2_TYPE_IS_OUTPUT(f->type)) {
 		if (f->index > 0)
 			return -EINVAL;
@@ -679,7 +910,13 @@ static int histb_jpgd_enum_fmt(struct file *file, void *priv,
 	if (f->index >= ARRAY_SIZE(histb_jpgd_formats))
 		return -EINVAL;
 
-	f->pixelformat = histb_jpgd_formats[f->index].fourcc;
+	fmt = &histb_jpgd_formats[f->index];
+	if (!histb_jpgd_format_available(fmt, jpgd->gk6323))
+		return -EINVAL;
+
+	f->pixelformat = fmt->fourcc;
+	if (fmt->fourcc == HISTB_JPGD_422V_DIAG)
+		strscpy(f->description, "GK6323 test Y/CrCb 4:2:2V", sizeof(f->description));
 	return 0;
 }
 
@@ -696,6 +933,7 @@ static int histb_jpgd_g_fmt(struct file *file, void *priv,
 static int histb_jpgd_try_fmt(struct file *file, void *priv,
 			      struct v4l2_format *f)
 {
+	struct histb_jpgd_dev *jpgd = video_drvdata(file);
 	struct v4l2_pix_format *pix = &f->fmt.pix;
 	u32 max_dimension = V4L2_TYPE_IS_OUTPUT(f->type) ?
 		HISTB_JPGD_MAX_DIMENSION : ALIGN(HISTB_JPGD_MAX_DIMENSION, 16);
@@ -713,21 +951,23 @@ static int histb_jpgd_try_fmt(struct file *file, void *priv,
 		pix->pixelformat = V4L2_PIX_FMT_JPEG;
 		pix->bytesperline = 0;
 		pix->sizeimage = clamp_t(u32, pix->sizeimage, 128,
-				HISTB_JPGD_MAX_DIMENSION * HISTB_JPGD_MAX_DIMENSION * 4);
+					 max_dimension * max_dimension * 4);
 		pix->sizeimage = ALIGN(pix->sizeimage, 128);
 		return 0;
 	}
-	pix->pixelformat = histb_jpgd_find_format(pix->pixelformat)->fourcc;
-	if (pix->pixelformat != V4L2_PIX_FMT_GREY)
-		pix->width = ALIGN(pix->width, 2);
+	pix->pixelformat = histb_jpgd_find_format(pix->pixelformat, jpgd->gk6323)->fourcc;
+	pix->width = histb_jpgd_capture_width(pix->width, pix->pixelformat);
 	/* Expose padded coded height: chroma starts at bytesperline * height. */
 	pix->height = ALIGN(pix->height, 16);
 	pix->bytesperline = ALIGN(pix->width, 64);
 	pix->sizeimage = pix->bytesperline * pix->height;
 	if (pix->pixelformat == V4L2_PIX_FMT_NV21)
 		pix->sizeimage += pix->sizeimage / 2;
-	else if (pix->pixelformat == V4L2_PIX_FMT_NV61)
+	else if (pix->pixelformat == V4L2_PIX_FMT_NV61 ||
+		 pix->pixelformat == HISTB_JPGD_422V_DIAG)
 		pix->sizeimage *= 2;
+	else if (pix->pixelformat == V4L2_PIX_FMT_NV42)
+		pix->sizeimage *= 3;
 	return 0;
 }
 
@@ -771,7 +1011,7 @@ static const struct v4l2_ioctl_ops histb_jpgd_ioctl_ops = {
 	.vidioc_expbuf = v4l2_m2m_ioctl_expbuf,
 	.vidioc_streamon = v4l2_m2m_ioctl_streamon,
 	.vidioc_streamoff = v4l2_m2m_ioctl_streamoff,
-	.vidioc_subscribe_event = v4l2_ctrl_subscribe_event,
+	.vidioc_subscribe_event = histb_jpgd_subscribe,
 	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
 };
 
@@ -798,10 +1038,12 @@ static int histb_jpgd_queue_init(void *priv, struct vb2_queue *src_vq,
 	dst_vq->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
 	dst_vq->io_modes = ctx->jpgd->gk6323 ? VB2_MMAP : VB2_MMAP | VB2_DMABUF;
 	dst_vq->drv_priv = ctx;
-	dst_vq->buf_struct_size = ctx->jpgd->gk6323 ? sizeof(struct histb_jpgd_capture) :
-						      sizeof(struct v4l2_m2m_buffer);
+	dst_vq->buf_struct_size = ctx->jpgd->gk6323 ?
+		sizeof(struct histb_vb2_isolated_buf) :
+		sizeof(struct v4l2_m2m_buffer);
 	dst_vq->ops = &histb_jpgd_qops;
-	dst_vq->mem_ops = &vb2_dma_contig_memops;
+	dst_vq->mem_ops = ctx->jpgd->gk6323 ? &ctx->jpgd->gk_cap_memops :
+					      &vb2_dma_contig_memops;
 	dst_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
 	dst_vq->lock = &ctx->jpgd->dev_mutex;
 	dst_vq->dev = ctx->jpgd->dev;
@@ -904,10 +1146,10 @@ static int histb_jpgd_power_on(struct histb_jpgd_dev *jpgd)
 {
 	int ret;
 
+	lockdep_assert_held(&jpgd->launch_lock);
 	ret = clk_bulk_prepare_enable(ARRAY_SIZE(jpgd->clocks), jpgd->clocks);
 	if (ret)
 		return ret;
-	jpgd->clock_enabled = true;
 	ret = reset_control_assert(jpgd->core_reset);
 	if (ret)
 		goto off;
@@ -921,19 +1163,31 @@ static int histb_jpgd_power_on(struct histb_jpgd_dev *jpgd)
 	ret = reset_control_deassert(jpgd->core_reset);
 	if (ret)
 		goto off;
-	udelay(10);
+	fsleep(10);
 	ret = histb_jpgd_reset_engine(jpgd);
 	if (!ret) {
 		/* Restore the physical-DMA baseline before permitting another job. */
+		if (jpgd->gk6323) {
+			writel(0xf, jpgd->regs + GK6323_JPGD_SMMU_INTMASK_NS);
+			writel(0xf, jpgd->regs + GK6323_JPGD_SMMU_INTCLR_NS);
+			writel(1, jpgd->regs + GK6323_JPGD_SMMU_SCR);
+		}
 		writel(0x1ff, jpgd->regs + HISTB_JPGD_REG_MMU_BYPASS);
 		histb_jpgd_retire_capture(jpgd);
+		jpgd->clock_enabled = true;
 		return 0;
 	}
 off:
-	reset_control_assert(jpgd->core_reset);
-	reset_control_assert(jpgd->smmu_reset);
-	clk_bulk_disable_unprepare(ARRAY_SIZE(jpgd->clocks), jpgd->clocks);
-	jpgd->clock_enabled = false;
+	histb_jpgd_power_off(jpgd);
+	return ret;
+}
+
+static int histb_jpgd_restart(struct histb_jpgd_dev *jpgd)
+{
+	int ret = histb_jpgd_power_on(jpgd);
+
+	if (!ret)
+		enable_irq(jpgd->irq);
 	return ret;
 }
 
@@ -942,10 +1196,40 @@ static int histb_jpgd_runtime_resume(struct device *dev)
 	struct histb_jpgd_dev *jpgd = dev_get_drvdata(dev);
 	int ret;
 
-	ret = histb_jpgd_power_on(jpgd);
+	guard(mutex)(&jpgd->launch_lock);
+	ret = histb_jpgd_restart(jpgd);
+	if (ret) {
+		dev_err_ratelimited(dev, "JPEG power-up failed (%d)\n", ret);
+		return -EAGAIN;
+	}
+	return 0;
+}
+
+static int histb_jpgd_stop_engine(struct histb_jpgd_dev *jpgd)
+{
+	int ret;
+
+	lockdep_assert_held(&jpgd->launch_lock);
+	if (jpgd->clock_enabled) {
+		disable_irq_nosync(jpgd->irq);
+	} else {
+		if (!jpgd->active_capture)
+			return 0;
+		/* Keep the IRQ disabled while retrying a quarantined DMA drain. */
+		ret = histb_jpgd_power_on(jpgd);
+		if (ret)
+			return ret;
+	}
+	ret = histb_jpgd_drain(jpgd);
 	if (!ret)
-		enable_irq(jpgd->irq);
-	return ret;
+		ret = reset_control_assert(jpgd->smmu_reset);
+	if (ret) {
+		histb_jpgd_power_off(jpgd);
+		return ret;
+	}
+	histb_jpgd_retire_capture(jpgd);
+	histb_jpgd_gate_clocks(jpgd);
+	return 0;
 }
 
 static int histb_jpgd_runtime_suspend(struct device *dev)
@@ -953,19 +1237,15 @@ static int histb_jpgd_runtime_suspend(struct device *dev)
 	struct histb_jpgd_dev *jpgd = dev_get_drvdata(dev);
 	int ret;
 
-	if (!jpgd->clock_enabled)
-		return 0;
-	disable_irq(jpgd->irq);
-	writel(0x7f, jpgd->regs + HISTB_JPGD_REG_INTMASK);
-	writel(0x7f, jpgd->regs + HISTB_JPGD_REG_INT);
-	ret = reset_control_assert(jpgd->core_reset);
-	if (ret)
-		return ret;
-	ret = reset_control_assert(jpgd->smmu_reset);
-	if (ret)
-		return ret;
-	clk_bulk_disable_unprepare(ARRAY_SIZE(jpgd->clocks), jpgd->clocks);
-	jpgd->clock_enabled = false;
+	/* The threaded IRQ checks clock_enabled under the same lock. */
+	mutex_lock(&jpgd->launch_lock);
+	ret = histb_jpgd_stop_engine(jpgd);
+	mutex_unlock(&jpgd->launch_lock);
+	synchronize_irq(jpgd->irq);
+	if (ret) {
+		dev_err_ratelimited(dev, "JPEG suspend reset failed (%d)\n", ret);
+		return -EBUSY;
+	}
 	return 0;
 }
 
@@ -983,6 +1263,8 @@ static int __maybe_unused histb_jpgd_suspend(struct device *dev)
 	cancel_delayed_work_sync(&jpgd->watchdog_work);
 	flush_workqueue(jpgd->workqueue);
 	ret = pm_runtime_force_suspend(dev);
+	if (ret)
+		v4l2_m2m_resume(jpgd->m2m_dev);
 	mutex_unlock(&jpgd->dev_mutex);
 	return ret;
 }
@@ -992,9 +1274,10 @@ static int __maybe_unused histb_jpgd_resume(struct device *dev)
 	struct histb_jpgd_dev *jpgd = dev_get_drvdata(dev);
 	int ret;
 
+	guard(mutex)(&jpgd->dev_mutex);
 	ret = pm_runtime_force_resume(dev);
-	if (!ret)
-		v4l2_m2m_resume(jpgd->m2m_dev);
+	/* Each queued job can retry runtime power or complete with an error. */
+	v4l2_m2m_resume(jpgd->m2m_dev);
 	return ret;
 }
 
@@ -1019,6 +1302,7 @@ static void histb_jpgd_device_release(struct v4l2_device *v4l2_dev)
 		dma_free_coherent(jpgd->dev, jpgd->stream_size,
 				  jpgd->stream, jpgd->stream_dma);
 	}
+	clk_bulk_put(ARRAY_SIZE(jpgd->clocks), jpgd->clocks);
 	put_device(jpgd->dev);
 	kfree(jpgd);
 }
@@ -1038,10 +1322,12 @@ static int histb_jpgd_probe(struct platform_device *pdev)
 	if (!jpgd)
 		return -ENOMEM;
 	jpgd->dev = get_device(&pdev->dev);
-	jpgd->extended_sequential = of_device_is_compatible(pdev->dev.of_node,
-							    "hisilicon,hi3798cv200-jpgd");
 	jpgd->gk6323 = of_device_is_compatible(pdev->dev.of_node,
-					      "goke,gk6323v100c-jpgd");
+					       "goke,gk6323v100c-jpgd");
+	histb_vb2_isolated_memops_init(&jpgd->gk_cap_memops);
+	jpgd->extended_sequential = jpgd->gk6323 ||
+		of_device_is_compatible(pdev->dev.of_node,
+					"hisilicon,hi3798cv200-jpgd");
 	mutex_init(&jpgd->dev_mutex);
 	mutex_init(&jpgd->launch_lock);
 	INIT_DELAYED_WORK(&jpgd->watchdog_work, histb_jpgd_watchdog);
@@ -1054,7 +1340,9 @@ static int histb_jpgd_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_free;
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
-	if (!res || resource_size(res) < HISTB_JPGD_REG_SIZE) {
+	if (!res || resource_size(res) < (jpgd->gk6323 ?
+					  GK6323_JPGD_SMMU_REG_SIZE :
+					  HISTB_JPGD_REG_SIZE)) {
 		ret = -EINVAL;
 		goto err_free;
 	}
@@ -1070,24 +1358,26 @@ static int histb_jpgd_probe(struct platform_device *pdev)
 	}
 	jpgd->clocks[0].id = "core";
 	jpgd->clocks[1].id = "smmu";
-	ret = devm_clk_bulk_get(&pdev->dev, ARRAY_SIZE(jpgd->clocks), jpgd->clocks);
+	ret = clk_bulk_get(&pdev->dev, ARRAY_SIZE(jpgd->clocks), jpgd->clocks);
 	if (ret)
 		goto err_free;
 	jpgd->core_reset = devm_reset_control_get_exclusive(&pdev->dev, "core");
 	if (IS_ERR(jpgd->core_reset)) {
 		ret = PTR_ERR(jpgd->core_reset);
-		goto err_free;
+		goto err_put_clocks;
 	}
 	jpgd->smmu_reset = devm_reset_control_get_exclusive(&pdev->dev, "smmu");
 	if (IS_ERR(jpgd->smmu_reset)) {
 		ret = PTR_ERR(jpgd->smmu_reset);
-		goto err_free;
+		goto err_put_clocks;
 	}
+	mutex_lock(&jpgd->launch_lock);
 	ret = histb_jpgd_power_on(jpgd);
+	mutex_unlock(&jpgd->launch_lock);
 	if (ret)
-		goto err_free;
+		goto err_put_clocks;
 	ret = devm_request_threaded_irq(&pdev->dev, jpgd->irq, NULL,
-				 histb_jpgd_irq, IRQF_ONESHOT, "histb-jpgd", jpgd);
+					histb_jpgd_irq, IRQF_ONESHOT, "histb-jpgd", jpgd);
 	if (ret)
 		goto err_clock;
 	ret = v4l2_device_register(&pdev->dev, &jpgd->v4l2_dev);
@@ -1110,28 +1400,33 @@ static int histb_jpgd_probe(struct platform_device *pdev)
 	vfd->vfl_dir = VFL_DIR_M2M;
 	vfd->device_caps = V4L2_CAP_VIDEO_M2M | V4L2_CAP_STREAMING;
 	video_set_drvdata(vfd, jpgd);
-	ret = video_register_device(vfd, VFL_TYPE_VIDEO, -1);
-	if (ret)
-		goto err_m2m;
 	platform_set_drvdata(pdev, jpgd);
-	/* Preserve binding-time power ownership; system sleep forces it off. */
 	pm_runtime_set_active(&pdev->dev);
+	pm_runtime_set_autosuspend_delay(&pdev->dev, 1000);
+	pm_runtime_use_autosuspend(&pdev->dev);
 	pm_runtime_get_noresume(&pdev->dev);
 	pm_runtime_enable(&pdev->dev);
+	ret = video_register_device(vfd, VFL_TYPE_VIDEO, -1);
+	if (ret)
+		goto err_pm;
+	pm_runtime_mark_last_busy(&pdev->dev);
+	pm_runtime_put_autosuspend(&pdev->dev);
 	return 0;
 
-err_m2m:
+err_pm:
+	pm_runtime_dont_use_autosuspend(&pdev->dev);
+	pm_runtime_disable(&pdev->dev);
+	pm_runtime_put_noidle(&pdev->dev);
 	v4l2_m2m_release(jpgd->m2m_dev);
 err_v4l2:
 	v4l2_device_unregister(&jpgd->v4l2_dev);
 err_irq:
 	devm_free_irq(&pdev->dev, jpgd->irq, jpgd);
 err_clock:
-	if (jpgd->clock_enabled) {
-		reset_control_assert(jpgd->core_reset);
-		reset_control_assert(jpgd->smmu_reset);
-		clk_bulk_disable_unprepare(ARRAY_SIZE(jpgd->clocks), jpgd->clocks);
-	}
+	if (jpgd->clock_enabled)
+		histb_jpgd_power_off(jpgd);
+err_put_clocks:
+	clk_bulk_put(ARRAY_SIZE(jpgd->clocks), jpgd->clocks);
 err_free:
 	if (jpgd->workqueue)
 		destroy_workqueue(jpgd->workqueue);
@@ -1140,43 +1435,58 @@ err_free:
 	return dev_err_probe(&pdev->dev, ret, "cannot initialize JPGD\n");
 }
 
-static void histb_jpgd_remove(struct platform_device *pdev)
+static void histb_jpgd_quiesce(struct histb_jpgd_dev *jpgd)
 {
-	struct histb_jpgd_dev *jpgd = platform_get_drvdata(pdev);
 	struct histb_jpgd_ctx *ctx;
 
-	mutex_lock(&jpgd->dev_mutex);
+	lockdep_assert_held(&jpgd->dev_mutex);
+	if (jpgd->removing)
+		return;
 	mutex_lock(&jpgd->launch_lock);
 	jpgd->removing = true;
 	ctx = jpgd->active;
 	jpgd->active = NULL;
-	if (jpgd->clock_enabled && !histb_jpgd_reset_engine(jpgd))
-		histb_jpgd_retire_capture(jpgd);
+	if (ctx)
+		histb_jpgd_recover_engine(jpgd);
 	mutex_unlock(&jpgd->launch_lock);
-	disable_irq(jpgd->irq);
+	synchronize_irq(jpgd->irq);
 	cancel_delayed_work_sync(&jpgd->watchdog_work);
 	if (ctx)
 		histb_jpgd_finish_job(ctx, VB2_BUF_STATE_ERROR);
 	v4l2_m2m_suspend(jpgd->m2m_dev);
 	flush_workqueue(jpgd->workqueue);
+	pm_runtime_disable(jpgd->dev);
+	pm_runtime_dont_use_autosuspend(jpgd->dev);
+	histb_jpgd_runtime_suspend(jpgd->dev);
+}
+
+static void histb_jpgd_shutdown(struct platform_device *pdev)
+{
+	struct histb_jpgd_dev *jpgd = platform_get_drvdata(pdev);
+
+	guard(mutex)(&jpgd->dev_mutex);
+	histb_vb2_m2m_error_queues(&jpgd->vfd);
+	histb_jpgd_quiesce(jpgd);
+}
+
+static void histb_jpgd_remove(struct platform_device *pdev)
+{
+	struct histb_jpgd_dev *jpgd = platform_get_drvdata(pdev);
+
+	mutex_lock(&jpgd->dev_mutex);
 	v4l2_device_disconnect(&jpgd->v4l2_dev);
-	video_unregister_device(&jpgd->vfd);
-	v4l2_device_unregister(&jpgd->v4l2_dev);
-	devm_free_irq(&pdev->dev, jpgd->irq, jpgd);
-	pm_runtime_disable(&pdev->dev);
-	pm_runtime_put_noidle(&pdev->dev);
-	if (jpgd->clock_enabled) {
-		reset_control_assert(jpgd->core_reset);
-		reset_control_assert(jpgd->smmu_reset);
-		clk_bulk_disable_unprepare(ARRAY_SIZE(jpgd->clocks), jpgd->clocks);
-	}
+	histb_vb2_m2m_unregister(&jpgd->vfd);
+	histb_jpgd_quiesce(jpgd);
+	devm_free_irq(jpgd->dev, jpgd->irq, jpgd);
 	mutex_unlock(&jpgd->dev_mutex);
+	v4l2_device_unregister(&jpgd->v4l2_dev);
 	v4l2_device_put(&jpgd->v4l2_dev);
 }
 
 static struct platform_driver histb_jpgd_driver = {
 	.probe = histb_jpgd_probe,
 	.remove = histb_jpgd_remove,
+	.shutdown = histb_jpgd_shutdown,
 	.driver = {
 		.name = "histb-jpgd",
 		.of_match_table = histb_jpgd_of_match,

@@ -223,11 +223,20 @@ static int histb_jpgd_parse(struct histb_jpgd_parser *p,
 				if (p->factor[1] != 0x11 || p->factor[2] != 0x11)
 					return -EOPNOTSUPP;
 				switch (p->factor[0]) {
-				case 0x22: img->picture_type = 3; break;
-				case 0x21: img->picture_type = 4; break;
-				case 0x12: img->picture_type = 5; break;
-				case 0x11: img->picture_type = 6; break;
-				default: return -EOPNOTSUPP;
+				case 0x22:
+					img->picture_type = 3;
+					break;
+				case 0x21:
+					img->picture_type = 4;
+					break;
+				case 0x12:
+					img->picture_type = HISTB_JPGD_PICTYPE_YUV422V;
+					break;
+				case 0x11:
+					img->picture_type = HISTB_JPGD_PICTYPE_YUV444;
+					break;
+				default:
+					return -EOPNOTSUPP;
 				}
 			}
 			img->sampling = p->factor[0] << 16 |

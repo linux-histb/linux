@@ -120,9 +120,10 @@ config VIDEO_HISTB_JPGD
 	help
 	  Support the stand-alone JPEG decoder found in HiSilicon Hi3798CV200,
 	  Hi3798MV310 and Goke GK6323V100C SoCs. The V4L2 decoder takes
-	  baseline JPEG and produces raw YUV. CV200 also accepts 8-bit
-	  extended sequential JPEG with a single complete Huffman scan
-	  and 8-bit quantizers.
+	  baseline JPEG and produces raw YUV (`NV21`/`NV61`/`GREY`/`NV42`, plus
+	  opt-in GK6323 `GK4V` 4:2:2V and 1:2/1:4/1:8 downscale). Both CV200
+	  and GK6323 also accept 8-bit extended sequential (SOF1) JPEG with a
+	  single complete Huffman scan and 8-bit quantizers.
 
 	  To compile this driver as a module, choose M here. The module will be
 	  called histb-jpgd.
@@ -155,11 +156,14 @@ config VIDEO_HISTB_PNG
 	help
 	  Support the PNG hardware decoder found in Hi3798CV200,
 	  Hi3798MV310 and GK6323V100C. Each OUTPUT buffer contains one
-	  complete PNG file with fourcc 'PNG '; CAPTURE provides RGBA32 pixels
-	  with a 16-byte-aligned stride. Both queue dimensions must match the
-	  PNG IHDR before buffers are allocated.
-	  Supports noninterlaced 8-bit grayscale, RGB, grayscale-alpha and RGBA.
-	  Indexed, sub-8-bit, 16-bit, interlaced and animated PNGs are rejected.
+	  complete PNG file with fourcc 'PNG '; CAPTURE provides 16-byte-aligned
+	  packed RGB/RGBA pixels (RGBA32 on MV310; 11 RGB/RGBA formats on
+	  GK6323). Both queue dimensions must match the PNG IHDR before buffers
+	  are allocated. Supports noninterlaced 8-bit grayscale, RGB,
+	  grayscale-alpha and RGBA; CV200 and GK6323 also expand 1/2/4-bit
+	  grayscale and strip 16-bit samples to 8 bits, and GK6323 decodes
+	  1/2/4/8-bit indexed PNGs via TDE when available. Interlaced (Adam7)
+	  and animated PNGs are rejected.
 
 	  To compile this driver as a module, choose M here. The module will be
 	  called histb-png.

@@ -1445,7 +1445,8 @@ static int __prepare_dmabuf(struct vb2_buffer *vb)
 				if (planes[plane].dbuf == vb->planes[i].dbuf &&
 				    q->alloc_devs[plane] == q->alloc_devs[i]) {
 					vb->planes[plane].dbuf_duplicated = true;
-					vb->planes[plane].dbuf = vb->planes[i].dbuf;
+					vb->planes[plane].dbuf = planes[plane].dbuf;
+					planes[plane].dbuf = NULL;
 					vb->planes[plane].mem_priv = vb->planes[i].mem_priv;
 					break;
 				}
@@ -1463,10 +1464,11 @@ static int __prepare_dmabuf(struct vb2_buffer *vb)
 			if (IS_ERR(mem_priv)) {
 				dprintk(q, 1, "failed to attach dmabuf\n");
 				ret = PTR_ERR(mem_priv);
-				goto err_put_vb2_buf;
+				goto err_put_planes;
 			}
 
 			vb->planes[plane].dbuf = planes[plane].dbuf;
+			planes[plane].dbuf = NULL;
 			vb->planes[plane].mem_priv = mem_priv;
 
 			/*
@@ -1478,13 +1480,15 @@ static int __prepare_dmabuf(struct vb2_buffer *vb)
 			if (ret) {
 				dprintk(q, 1, "failed to map dmabuf for plane %d\n",
 					plane);
-				goto err_put_vb2_buf;
+				goto err_put_planes;
 			}
 			vb->planes[plane].dbuf_mapped = 1;
 		}
 	} else {
-		for (plane = 0; plane < vb->num_planes; ++plane)
+		for (plane = 0; plane < vb->num_planes; ++plane) {
 			dma_buf_put(planes[plane].dbuf);
+			planes[plane].dbuf = NULL;
+		}
 	}
 
 	/*

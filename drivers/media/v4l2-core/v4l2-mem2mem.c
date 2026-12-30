@@ -85,8 +85,10 @@ static const char * const m2m_entity_name[] = {
  * @intf_devnode:	&struct media_intf devnode pointer with the interface
  *			with controls the M2M device.
  * @curr_ctx:		currently running instance
+ * @dispatching:	context held until device_run returns, even on inline completion
  * @job_queue:		instances queued to run
  * @job_spinlock:	protects job_queue
+ * @idle:		wait queue for suspend, independent of context lifetime
  * @job_work:		worker to run queued jobs.
  * @job_queue_flags:	flags of the queue status, %QUEUE_PAUSED.
  * @m2m_ops:		driver callbacks
@@ -94,6 +96,7 @@ static const char * const m2m_entity_name[] = {
  */
 struct v4l2_m2m_dev {
 	struct v4l2_m2m_ctx	*curr_ctx;
+	struct v4l2_m2m_ctx	*dispatching;
 #ifdef CONFIG_MEDIA_CONTROLLER
 	struct media_entity	*source;
 	struct media_pad	source_pad;
@@ -106,6 +109,7 @@ struct v4l2_m2m_dev {
 
 	struct list_head	job_queue;
 	spinlock_t		job_spinlock;
+	wait_queue_head_t	idle;
 	struct work_struct	job_work;
 	unsigned long		job_queue_flags;
 
@@ -246,6 +250,9 @@ void *v4l2_m2m_get_curr_priv(struct v4l2_m2m_dev *m2m_dev)
 }
 EXPORT_SYMBOL(v4l2_m2m_get_curr_priv);
 
+static void v4l2_m2m_complete_job_locked(struct v4l2_m2m_dev *m2m_dev,
+					 struct v4l2_m2m_ctx *m2m_ctx);
+
 /**
  * v4l2_m2m_try_run() - select next job to perform and run it if possible
  * @m2m_dev: per-device context
@@ -257,10 +264,12 @@ EXPORT_SYMBOL(v4l2_m2m_get_curr_priv);
  */
 static void v4l2_m2m_try_run(struct v4l2_m2m_dev *m2m_dev)
 {
+	struct v4l2_m2m_ctx *curr_ctx;
 	unsigned long flags;
+	void *priv;
 
 	spin_lock_irqsave(&m2m_dev->job_spinlock, flags);
-	if (NULL != m2m_dev->curr_ctx) {
+	if (m2m_dev->curr_ctx || m2m_dev->dispatching) {
 		spin_unlock_irqrestore(&m2m_dev->job_spinlock, flags);
 		dprintk("Another instance is running, won't run now\n");
 		return;
@@ -278,17 +287,27 @@ static void v4l2_m2m_try_run(struct v4l2_m2m_dev *m2m_dev)
 		return;
 	}
 
-	m2m_dev->curr_ctx = list_first_entry(&m2m_dev->job_queue,
-				   struct v4l2_m2m_ctx, queue);
-	m2m_dev->curr_ctx->job_flags |= TRANS_RUNNING;
+	curr_ctx = list_first_entry(&m2m_dev->job_queue, struct v4l2_m2m_ctx, queue);
+	priv = curr_ctx->priv;
+	m2m_dev->curr_ctx = curr_ctx;
+	m2m_dev->dispatching = curr_ctx;
+	curr_ctx->job_flags |= TRANS_RUNNING;
 	spin_unlock_irqrestore(&m2m_dev->job_spinlock, flags);
 
-	dprintk("Running job on m2m_ctx: %p\n", m2m_dev->curr_ctx);
-	m2m_dev->m2m_ops->device_run(m2m_dev->curr_ctx->priv);
+	dprintk("Running job on m2m_ctx: %p\n", curr_ctx);
+	m2m_dev->m2m_ops->device_run(priv);
+
+	spin_lock_irqsave(&m2m_dev->job_spinlock, flags);
+	m2m_dev->dispatching = NULL;
+	if (!m2m_dev->curr_ctx)
+		v4l2_m2m_complete_job_locked(m2m_dev, curr_ctx);
+	else if (curr_ctx->job_flags & TRANS_ABORT)
+		wake_up(&curr_ctx->finished);
+	spin_unlock_irqrestore(&m2m_dev->job_spinlock, flags);
 }
 
 /*
- * __v4l2_m2m_try_queue() - queue a job
+ * v4l2_m2m_try_queue_locked() - queue a job
  * @m2m_dev: m2m device
  * @m2m_ctx: m2m context
  *
@@ -296,12 +315,12 @@ static void v4l2_m2m_try_run(struct v4l2_m2m_dev *m2m_dev)
  *
  * This function can run in interrupt context.
  */
-static void __v4l2_m2m_try_queue(struct v4l2_m2m_dev *m2m_dev,
-				 struct v4l2_m2m_ctx *m2m_ctx)
+static void v4l2_m2m_try_queue_locked(struct v4l2_m2m_dev *m2m_dev,
+				      struct v4l2_m2m_ctx *m2m_ctx)
 {
-	unsigned long flags_job;
 	struct vb2_v4l2_buffer *dst, *src;
 
+	lockdep_assert_held(&m2m_dev->job_spinlock);
 	dprintk("Trying to schedule a job for m2m_ctx: %p\n", m2m_ctx);
 
 	if (!m2m_ctx->out_q_ctx.q.streaming ||
@@ -313,28 +332,26 @@ static void __v4l2_m2m_try_queue(struct v4l2_m2m_dev *m2m_dev,
 		return;
 	}
 
-	spin_lock_irqsave(&m2m_dev->job_spinlock, flags_job);
-
 	/* If the context is aborted then don't schedule it */
 	if (m2m_ctx->job_flags & TRANS_ABORT) {
 		dprintk("Aborted context\n");
-		goto job_unlock;
+		return;
 	}
 
 	if (m2m_ctx->job_flags & TRANS_QUEUED) {
 		dprintk("On job queue already\n");
-		goto job_unlock;
+		return;
 	}
 
 	src = v4l2_m2m_next_src_buf(m2m_ctx);
 	dst = v4l2_m2m_next_dst_buf(m2m_ctx);
 	if (!src && !m2m_ctx->out_q_ctx.buffered) {
 		dprintk("No input buffers available\n");
-		goto job_unlock;
+		return;
 	}
 	if (!dst && !m2m_ctx->cap_q_ctx.buffered) {
 		dprintk("No output buffers available\n");
-		goto job_unlock;
+		return;
 	}
 
 	m2m_ctx->new_frame = true;
@@ -345,12 +362,13 @@ static void __v4l2_m2m_try_queue(struct v4l2_m2m_dev *m2m_dev,
 		dprintk("Timestamp mismatch, returning held capture buffer\n");
 		dst->is_held = false;
 		v4l2_m2m_dst_buf_remove(m2m_ctx);
-		v4l2_m2m_buf_done(dst, VB2_BUF_STATE_DONE);
+		v4l2_m2m_buf_done(dst, dst->flags & V4L2_BUF_FLAG_ERROR ?
+				 VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
 		dst = v4l2_m2m_next_dst_buf(m2m_ctx);
 
 		if (!dst && !m2m_ctx->cap_q_ctx.buffered) {
 			dprintk("No output buffers available after returning held buffer\n");
-			goto job_unlock;
+			return;
 		}
 	}
 
@@ -361,20 +379,17 @@ static void __v4l2_m2m_try_queue(struct v4l2_m2m_dev *m2m_dev,
 
 	if (m2m_ctx->has_stopped) {
 		dprintk("Device has stopped\n");
-		goto job_unlock;
+		return;
 	}
 
 	if (m2m_dev->m2m_ops->job_ready
 		&& (!m2m_dev->m2m_ops->job_ready(m2m_ctx->priv))) {
 		dprintk("Driver not ready\n");
-		goto job_unlock;
+		return;
 	}
 
 	list_add_tail(&m2m_ctx->queue, &m2m_dev->job_queue);
 	m2m_ctx->job_flags |= TRANS_QUEUED;
-
-job_unlock:
-	spin_unlock_irqrestore(&m2m_dev->job_spinlock, flags_job);
 }
 
 /**
@@ -392,8 +407,11 @@ job_unlock:
 void v4l2_m2m_try_schedule(struct v4l2_m2m_ctx *m2m_ctx)
 {
 	struct v4l2_m2m_dev *m2m_dev = m2m_ctx->m2m_dev;
+	unsigned long flags;
 
-	__v4l2_m2m_try_queue(m2m_dev, m2m_ctx);
+	spin_lock_irqsave(&m2m_dev->job_spinlock, flags);
+	v4l2_m2m_try_queue_locked(m2m_dev, m2m_ctx);
+	spin_unlock_irqrestore(&m2m_dev->job_spinlock, flags);
 	v4l2_m2m_try_run(m2m_dev);
 }
 EXPORT_SYMBOL_GPL(v4l2_m2m_try_schedule);
@@ -428,70 +446,76 @@ static void v4l2_m2m_cancel_job(struct v4l2_m2m_ctx *m2m_ctx)
 	spin_lock_irqsave(&m2m_dev->job_spinlock, flags);
 
 	m2m_ctx->job_flags |= TRANS_ABORT;
+	/* device_run can finish inline, or return with hardware still running. */
+	wait_event_lock_irq(m2m_ctx->finished, m2m_dev->dispatching != m2m_ctx,
+			    m2m_dev->job_spinlock);
 	if (m2m_ctx->job_flags & TRANS_RUNNING) {
 		spin_unlock_irqrestore(&m2m_dev->job_spinlock, flags);
 		if (m2m_dev->m2m_ops->job_abort)
 			m2m_dev->m2m_ops->job_abort(m2m_ctx->priv);
 		dprintk("m2m_ctx %p running, will wait to complete\n", m2m_ctx);
-		wait_event(m2m_ctx->finished,
-				!(m2m_ctx->job_flags & TRANS_RUNNING));
+		/* A synchronous abort may already have finished the job. */
+		spin_lock_irqsave(&m2m_dev->job_spinlock, flags);
+		wait_event_lock_irq(m2m_ctx->finished,
+				    !(m2m_ctx->job_flags & TRANS_RUNNING),
+				    m2m_dev->job_spinlock);
 	} else if (m2m_ctx->job_flags & TRANS_QUEUED) {
 		list_del(&m2m_ctx->queue);
 		m2m_ctx->job_flags &= ~(TRANS_QUEUED | TRANS_RUNNING);
-		spin_unlock_irqrestore(&m2m_dev->job_spinlock, flags);
 		dprintk("m2m_ctx: %p had been on queue and was removed\n",
 			m2m_ctx);
-	} else {
-		/* Do nothing, was not on queue/running */
-		spin_unlock_irqrestore(&m2m_dev->job_spinlock, flags);
 	}
+	spin_unlock_irqrestore(&m2m_dev->job_spinlock, flags);
 }
 
-/*
- * Schedule the next job, called from v4l2_m2m_job_finish() or
- * v4l2_m2m_buf_done_and_job_finish().
- */
-static void v4l2_m2m_schedule_next_job(struct v4l2_m2m_dev *m2m_dev,
-				       struct v4l2_m2m_ctx *m2m_ctx)
+static bool v4l2_m2m_is_running(struct v4l2_m2m_dev *m2m_dev,
+				struct v4l2_m2m_ctx *m2m_ctx)
 {
-	/*
-	 * This instance might have more buffers ready, but since we do not
-	 * allow more than one job on the job_queue per instance, each has
-	 * to be scheduled separately after the previous one finishes.
-	 */
-	__v4l2_m2m_try_queue(m2m_dev, m2m_ctx);
-
-	/*
-	 * We might be running in atomic context,
-	 * but the job must be run in non-atomic context.
-	 */
-	schedule_work(&m2m_dev->job_work);
-}
-
-/*
- * Assumes job_spinlock is held, called from v4l2_m2m_job_finish() or
- * v4l2_m2m_buf_done_and_job_finish().
- */
-static bool _v4l2_m2m_job_finish(struct v4l2_m2m_dev *m2m_dev,
-				 struct v4l2_m2m_ctx *m2m_ctx)
-{
+	lockdep_assert_held(&m2m_dev->job_spinlock);
 	if (!m2m_dev->curr_ctx || m2m_dev->curr_ctx != m2m_ctx) {
 		dprintk("Called by an instance not currently running\n");
 		return false;
 	}
 
-	list_del(&m2m_dev->curr_ctx->queue);
-	m2m_dev->curr_ctx->job_flags &= ~(TRANS_QUEUED | TRANS_RUNNING);
-	wake_up(&m2m_dev->curr_ctx->finished);
-	m2m_dev->curr_ctx = NULL;
 	return true;
+}
+
+static void v4l2_m2m_complete_job_locked(struct v4l2_m2m_dev *m2m_dev,
+					 struct v4l2_m2m_ctx *m2m_ctx)
+{
+	lockdep_assert_held(&m2m_dev->job_spinlock);
+	list_del(&m2m_ctx->queue);
+	m2m_ctx->job_flags &= ~TRANS_QUEUED;
+
+	/*
+	 * Only one job per context can be queued. Check for more buffers
+	 * before dropping job_spinlock, since cancel may then free the context.
+	 */
+	v4l2_m2m_try_queue_locked(m2m_dev, m2m_ctx);
+	schedule_work(&m2m_dev->job_work);
+	wake_up(&m2m_ctx->finished);
+	wake_up(&m2m_dev->idle);
+}
+
+static void v4l2_m2m_job_finish_locked(struct v4l2_m2m_dev *m2m_dev,
+				       struct v4l2_m2m_ctx *m2m_ctx)
+{
+	lockdep_assert_held(&m2m_dev->job_spinlock);
+	m2m_ctx->job_flags &= ~TRANS_RUNNING;
+	m2m_dev->curr_ctx = NULL;
+	/* Keep the queue slot reserved until the callback has also returned. */
+	if (!m2m_dev->dispatching)
+		v4l2_m2m_complete_job_locked(m2m_dev, m2m_ctx);
 }
 
 void v4l2_m2m_job_finish(struct v4l2_m2m_dev *m2m_dev,
 			 struct v4l2_m2m_ctx *m2m_ctx)
 {
 	unsigned long flags;
-	bool schedule_next;
+
+	spin_lock_irqsave(&m2m_dev->job_spinlock, flags);
+	if (!v4l2_m2m_is_running(m2m_dev, m2m_ctx))
+		goto unlock;
 
 	/*
 	 * This function should not be used for drivers that support
@@ -500,12 +524,9 @@ void v4l2_m2m_job_finish(struct v4l2_m2m_dev *m2m_dev,
 	 */
 	WARN_ON(m2m_ctx->out_q_ctx.q.subsystem_flags &
 		VB2_V4L2_FL_SUPPORTS_M2M_HOLD_CAPTURE_BUF);
-	spin_lock_irqsave(&m2m_dev->job_spinlock, flags);
-	schedule_next = _v4l2_m2m_job_finish(m2m_dev, m2m_ctx);
+	v4l2_m2m_job_finish_locked(m2m_dev, m2m_ctx);
+unlock:
 	spin_unlock_irqrestore(&m2m_dev->job_spinlock, flags);
-
-	if (schedule_next)
-		v4l2_m2m_schedule_next_job(m2m_dev, m2m_ctx);
 }
 EXPORT_SYMBOL(v4l2_m2m_job_finish);
 
@@ -516,10 +537,12 @@ void v4l2_m2m_buf_done_and_job_finish_states(
 					enum vb2_buffer_state dst_state)
 {
 	struct vb2_v4l2_buffer *src_buf, *dst_buf;
-	bool schedule_next = false;
 	unsigned long flags;
 
 	spin_lock_irqsave(&m2m_dev->job_spinlock, flags);
+	if (!v4l2_m2m_is_running(m2m_dev, m2m_ctx))
+		goto unlock;
+
 	src_buf = v4l2_m2m_src_buf_remove(m2m_ctx);
 	dst_buf = v4l2_m2m_next_dst_buf(m2m_ctx);
 
@@ -540,12 +563,9 @@ void v4l2_m2m_buf_done_and_job_finish_states(
 	 * before the CAPTURE buffer is done.
 	 */
 	v4l2_m2m_buf_done(src_buf, src_state);
-	schedule_next = _v4l2_m2m_job_finish(m2m_dev, m2m_ctx);
+	v4l2_m2m_job_finish_locked(m2m_dev, m2m_ctx);
 unlock:
 	spin_unlock_irqrestore(&m2m_dev->job_spinlock, flags);
-
-	if (schedule_next)
-		v4l2_m2m_schedule_next_job(m2m_dev, m2m_ctx);
 }
 EXPORT_SYMBOL(v4l2_m2m_buf_done_and_job_finish_states);
 
@@ -561,16 +581,13 @@ EXPORT_SYMBOL(v4l2_m2m_buf_done_and_job_finish);
 void v4l2_m2m_suspend(struct v4l2_m2m_dev *m2m_dev)
 {
 	unsigned long flags;
-	struct v4l2_m2m_ctx *curr_ctx;
 
 	spin_lock_irqsave(&m2m_dev->job_spinlock, flags);
 	m2m_dev->job_queue_flags |= QUEUE_PAUSED;
-	curr_ctx = m2m_dev->curr_ctx;
+	/* The running context can be released while we sleep. */
+	wait_event_lock_irq(m2m_dev->idle, !m2m_dev->curr_ctx && !m2m_dev->dispatching,
+			    m2m_dev->job_spinlock);
 	spin_unlock_irqrestore(&m2m_dev->job_spinlock, flags);
-
-	if (curr_ctx)
-		wait_event(curr_ctx->finished,
-			   !(curr_ctx->job_flags & TRANS_RUNNING));
 }
 EXPORT_SYMBOL(v4l2_m2m_suspend);
 
@@ -886,19 +903,23 @@ EXPORT_SYMBOL_GPL(v4l2_m2m_streamon);
 int v4l2_m2m_streamoff(struct file *file, struct v4l2_m2m_ctx *m2m_ctx,
 		       enum v4l2_buf_type type)
 {
+	struct vb2_queue *vq = v4l2_m2m_get_vq(m2m_ctx, type);
 	struct v4l2_m2m_dev *m2m_dev;
 	struct v4l2_m2m_queue_ctx *q_ctx;
 	unsigned long flags_job, flags;
 	int ret;
 
+	if (!vq || vq->type != type)
+		return -EINVAL;
+
 	/* wait until the current context is dequeued from job_queue */
 	v4l2_m2m_cancel_job(m2m_ctx);
 
-	q_ctx = get_queue_ctx(m2m_ctx, type);
-	ret = vb2_streamoff(&q_ctx->q, type);
+	ret = vb2_streamoff(vq, type);
 	if (ret)
 		return ret;
 
+	q_ctx = container_of(vq, struct v4l2_m2m_queue_ctx, q);
 	m2m_dev = m2m_ctx->m2m_dev;
 	spin_lock_irqsave(&m2m_dev->job_spinlock, flags_job);
 	/* We should not be scheduled anymore, since we're dropping a queue. */
@@ -916,6 +937,7 @@ int v4l2_m2m_streamoff(struct file *file, struct v4l2_m2m_ctx *m2m_ctx,
 	if (m2m_dev->curr_ctx == m2m_ctx) {
 		m2m_dev->curr_ctx = NULL;
 		wake_up(&m2m_ctx->finished);
+		wake_up(&m2m_dev->idle);
 	}
 	spin_unlock_irqrestore(&m2m_dev->job_spinlock, flags_job);
 
@@ -987,6 +1009,8 @@ __poll_t v4l2_m2m_poll(struct file *file, struct v4l2_m2m_ctx *m2m_ctx,
 	poll_wait(file, &fh->wait, wait);
 	if (v4l2_event_pending(fh))
 		rc |= EPOLLPRI;
+	if (!video_is_registered(fh->vdev))
+		rc |= EPOLLERR | EPOLLHUP | EPOLLPRI;
 
 	return rc;
 }
@@ -1219,6 +1243,7 @@ struct v4l2_m2m_dev *v4l2_m2m_init(const struct v4l2_m2m_ops *m2m_ops)
 	m2m_dev->m2m_ops = m2m_ops;
 	INIT_LIST_HEAD(&m2m_dev->job_queue);
 	spin_lock_init(&m2m_dev->job_spinlock);
+	init_waitqueue_head(&m2m_dev->idle);
 	INIT_WORK(&m2m_dev->job_work, v4l2_m2m_device_run_work);
 	kref_init(&m2m_dev->kref);
 
@@ -1228,6 +1253,7 @@ EXPORT_SYMBOL_GPL(v4l2_m2m_init);
 
 void v4l2_m2m_release(struct v4l2_m2m_dev *m2m_dev)
 {
+	cancel_work_sync(&m2m_dev->job_work);
 	kfree(m2m_dev);
 }
 EXPORT_SYMBOL_GPL(v4l2_m2m_release);
@@ -1614,7 +1640,7 @@ int v4l2_m2m_ioctl_stateless_decoder_cmd(struct file *file, void *priv,
 
 	spin_lock_irqsave(&m2m_dev->job_spinlock, flags);
 	out_vb = v4l2_m2m_last_src_buf(fh->m2m_ctx);
-	cap_vb = v4l2_m2m_last_dst_buf(fh->m2m_ctx);
+	cap_vb = v4l2_m2m_next_dst_buf(fh->m2m_ctx);
 
 	/*
 	 * If there is an out buffer pending, then clear any HOLD flag.
@@ -1632,7 +1658,8 @@ int v4l2_m2m_ioctl_stateless_decoder_cmd(struct file *file, void *priv,
 		 */
 		cap_vb->is_held = false;
 		v4l2_m2m_dst_buf_remove(fh->m2m_ctx);
-		v4l2_m2m_buf_done(cap_vb, VB2_BUF_STATE_DONE);
+		v4l2_m2m_buf_done(cap_vb, cap_vb->flags & V4L2_BUF_FLAG_ERROR ?
+				 VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
 	}
 	spin_unlock_irqrestore(&m2m_dev->job_spinlock, flags);
 

@@ -252,7 +252,7 @@ int __must_check media_devnode_register(struct media_device *mdev,
 cdev_add_error:
 	mutex_lock(&media_devnode_lock);
 	clear_bit(devnode->minor, media_devnode_nums);
-	devnode->media_dev = NULL;
+	WRITE_ONCE(devnode->media_dev, NULL);
 	mutex_unlock(&media_devnode_lock);
 
 	put_device(&devnode->dev);
@@ -275,7 +275,7 @@ void media_devnode_unregister(struct media_devnode *devnode)
 	mutex_lock(&media_devnode_lock);
 	/* Delete the cdev on this minor as well */
 	cdev_device_del(&devnode->cdev, &devnode->dev);
-	devnode->media_dev = NULL;
+	WRITE_ONCE(devnode->media_dev, NULL);
 	clear_bit(devnode->minor, media_devnode_nums);
 	mutex_unlock(&media_devnode_lock);
 

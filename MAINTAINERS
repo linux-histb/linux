@@ -8392,9 +8392,12 @@ M:	hiper25 <whydonit@gmail.com>
 L:	dri-devel@lists.freedesktop.org
 S:	Maintained
 F:	Documentation/devicetree/bindings/display/hisilicon/hisilicon,hi3798*.yaml
+F:	Documentation/gpu/drivers.rst
+F:	Documentation/userspace-api/media/drivers/histb-vbi.rst
 F:	drivers/gpu/drm/bridge/hisilicon/
 F:	drivers/gpu/drm/hisilicon/histb/
 F:	include/drm/bridge/histb-hdmi.h
+F:	include/uapi/drm/histb_drm.h
 
 DRM DRIVERS FOR LIMA
 M:	Qiang Yu <yuq825@gmail.com>
@@ -10619,17 +10622,52 @@ GOCONTROLL MODULINE MODULE SLOT
 M:	Maud Spierings <maudspierings@gocontroll.com>
 S:	Maintained
 F:	Documentation/devicetree/bindings/connector/gocontroll,moduline-module-slot.yaml
+
 GOKE GK6323V100C SUPPORT
 M:	hiper25 <whydonit@gmail.com>
 L:	linux-arm-kernel@lists.infradead.org
 L:	linux-media@vger.kernel.org
 S:	Maintained
-F:	Documentation/devicetree/bindings/arm/goke.yaml
+F:	Documentation/ABI/testing/sysfs-driver-gk6323-usb2
+F:	Documentation/ABI/testing/sysfs-driver-rtc-gk6323-pmoc
+F:	Documentation/crypto/device_drivers/gk6323.rst
+F:	Documentation/devicetree/bindings/arm/chinamobile,cm311-5-zg.yaml
+F:	Documentation/devicetree/bindings/auxdisplay/goke,gk6323v100c-keyled.yaml
 F:	Documentation/devicetree/bindings/clock/goke,gk6323v100c-crg.yaml
+F:	Documentation/devicetree/bindings/crypto/goke,gk6323v100c-multicipher.yaml
+F:	Documentation/devicetree/bindings/display/hisilicon/hisilicon,hi3798mv310-hdmi.yaml
+F:	Documentation/devicetree/bindings/media/goke,gk6323v100c-ir.yaml
+F:	Documentation/devicetree/bindings/media/goke,gk6323v100c-tde.yaml
+F:	Documentation/devicetree/bindings/media/goke,gk6323v100c-vdec.yaml
+F:	Documentation/devicetree/bindings/mfd/goke,gk6323v100c-perictrl.yaml
+F:	Documentation/devicetree/bindings/mmc/goke,gk6323v100c-sdio-pwrseq.yaml
 F:	Documentation/devicetree/bindings/net/goke,gk6323v100c-femac.yaml
 F:	Documentation/devicetree/bindings/phy/goke,gk6323v100c-usb2-phy.yaml
+F:	Documentation/devicetree/bindings/rtc/goke,gk6323v100c-pmoc-rtc.yaml
+F:	Documentation/devicetree/bindings/spi/goke,gk6323v100c-fmc.yaml
+F:	Documentation/userspace-api/media/drivers/histb-tde.rst
 F:	arch/arm64/boot/dts/goke/
+F:	arch/arm64/configs/cm311_5_defconfig
+F:	drivers/auxdisplay/gk6323-keyled.c
+F:	drivers/crypto/hisilicon/gk6323-multicipher-*
+F:	drivers/gpu/drm/bridge/hisilicon/histb-hdmi-hdr.h
+F:	drivers/gpu/drm/hisilicon/histb/histb-vdp-plane.c
+F:	drivers/media/platform/hisilicon/gk-tde*
 F:	drivers/media/platform/hisilicon/gk-vdec/
+F:	drivers/media/platform/hisilicon/histb-vb2-isolated.h
+F:	drivers/media/platform/hisilicon/histb-venc-bframe.c
+F:	drivers/media/rc/keymaps/rc-cm311.c
+F:	drivers/mmc/core/pwrseq-gk6323.c
+F:	drivers/phy/hisilicon/gk6323-usb2-role-sm.h
+F:	drivers/rtc/rtc-gk6323-pmoc.c
+F:	drivers/spi/spi-gk6323-fmc.c
+F:	include/dt-bindings/clock/goke-gk6323v100c.h
+F:	include/dt-bindings/pinctrl/goke-gk6323v100c.h
+F:	include/linux/soc/hisilicon/gk6323-pmoc.h
+F:	include/linux/soc/hisilicon/gk6323-usb2-role.h
+F:	include/media/gk-tde-scanout.h
+F:	include/media/gk-vdh.h
+F:	include/uapi/linux/histb-tde.h
 
 GOODIX TOUCHSCREEN
 M:	Hans de Goede <hansg@kernel.org>
@@ -11310,7 +11348,9 @@ M:	hiper25 <whydonit@gmail.com>
 L:	linux-media@vger.kernel.org
 S:	Maintained
 F:	Documentation/devicetree/bindings/media/hisilicon,hi3798-jpgd.yaml
-F:	drivers/media/platform/hisilicon/histb-jpgd.c
+F:	Documentation/userspace-api/media/drivers/histb-jpgd.rst
+F:	drivers/media/platform/hisilicon/histb-jpgd*
+F:	include/uapi/linux/histb-jpgd.h
 
 HISILICON HISTB JPEG ENCODER DRIVER
 M:	hiper25 <whydonit@gmail.com>
@@ -11324,14 +11364,16 @@ M:	hiper25 <whydonit@gmail.com>
 L:	linux-media@vger.kernel.org
 S:	Maintained
 F:	Documentation/devicetree/bindings/media/hisilicon,hi3798mv310-png.yaml
-F:	drivers/media/platform/hisilicon/histb-png.c
+F:	Documentation/userspace-api/media/drivers/histb-png.rst
+F:	drivers/media/platform/hisilicon/histb-png-*
 
 HISILICON HISTB TRANSPORT STREAM DEMULTIPLEXER DRIVER
 M:	hiper25 <whydonit@gmail.com>
 L:	linux-media@vger.kernel.org
 S:	Maintained
 F:	Documentation/devicetree/bindings/media/hisilicon,hi3798cv200-demux.yaml
-F:	drivers/media/platform/hisilicon/histb-dmx.c
+F:	Documentation/userspace-api/media/drivers/histb-dmx.rst
+F:	drivers/media/platform/hisilicon/histb-dmx-*
 
 HISILICON HISTB VIDEO DECODER DRIVER
 M:	hiper25 <whydonit@gmail.com>
@@ -11347,14 +11389,17 @@ L:	linux-media@vger.kernel.org
 S:	Maintained
 F:	Documentation/ABI/testing/sysfs-driver-histb-venc
 F:	Documentation/devicetree/bindings/media/hisilicon,hi3798cv200-venc.yaml
+F:	Documentation/userspace-api/media/drivers/histb-venc.rst
 F:	drivers/media/platform/hisilicon/histb-venc-*.[ch]
+F:	include/uapi/linux/histb-venc.h
 
 HISILICON HISTB VIDEO POST-PROCESSING DRIVER
 M:	hiper25 <whydonit@gmail.com>
 L:	linux-media@vger.kernel.org
 S:	Maintained
 F:	Documentation/devicetree/bindings/media/hisilicon,hi3798cv200-vpss.yaml
-F:	drivers/media/platform/hisilicon/histb-vpss.[ch]
+F:	Documentation/userspace-api/media/drivers/histb-vpss.rst
+F:	drivers/media/platform/hisilicon/histb-vpss*.[ch]
 F:	include/uapi/linux/histb-vpss.h
 
 HISILICON HNS3 PMU DRIVER

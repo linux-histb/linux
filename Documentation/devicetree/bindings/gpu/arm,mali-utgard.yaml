@@ -118,6 +118,13 @@ properties:
 
   operating-points-v2: true
 
+  dynamic-power-coefficient:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description:
+      A u32 value that represents the running time dynamic power coefficient in
+      units of uW/MHz/V^2. The coefficient can either be calculated from power
+      measurements or derived by analysis.
+
   "#cooling-cells":
     const: 2
 
@@ -144,7 +151,9 @@ allOf:
               - allwinner,sun50i-h5-mali
               - amlogic,meson8-mali
               - amlogic,meson8b-mali
+              - goke,gk6323v100c-mali
               - hisilicon,hi6220-mali
+              - hisilicon,hi3798mv310-mali
               - mediatek,mt7623-mali
               - rockchip,rk3036-mali
               - rockchip,rk3066-mali

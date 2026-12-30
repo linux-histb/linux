@@ -4,7 +4,7 @@
 $id: http://devicetree.org/schemas/sound/hisilicon,hi3798cv200-tianlai-codec.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: HiSilicon Hi3798CV200 Tianlai internal DAC
+title: HiSilicon and Goke Tianlai internal stereo DAC
 
 maintainers:
   - Wei Xu <xuwei5@hisilicon.com>
@@ -12,17 +12,26 @@ maintainers:
 
 description:
   The Tianlai block is the stereo digital-to-analog converter integrated in
-  the Hi3798CV200 peripheral controller.
+  the peripheral controller. The V730 revision uses two analog control
+  registers in addition to the digital controls.
 
 properties:
   compatible:
-    const: hisilicon,hi3798cv200-tianlai-codec
+    oneOf:
+      - enum:
+          - hisilicon,hi3798cv200-tianlai-codec
+          - hisilicon,hi3798mv310-tianlai-codec
+      - items:
+          - const: goke,gk6323v100c-tianlai-codec
+          - const: hisilicon,hi3798mv310-tianlai-codec
 
   reg:
+    minItems: 3
     items:
       - description: Digital DAC control register
       - description: Serial data and pop control register
       - description: Analog DAC control register
+      - description: Additional V730 bias and power control register
 
   clocks:
     maxItems: 1
@@ -46,6 +55,19 @@ required:
 
 allOf:
   - $ref: dai-common.yaml#
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: hisilicon,hi3798cv200-tianlai-codec
+    then:
+      properties:
+        reg:
+          maxItems: 3
+    else:
+      properties:
+        reg:
+          minItems: 4
 
 unevaluatedProperties: false
 

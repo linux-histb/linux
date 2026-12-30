@@ -13,12 +13,18 @@ maintainers:
 description: |
   MV310 and GK6323 use a hisiv100 native-register HDMI controller with a
   separate analogue/digital PHY, not the CV200 imagev200 register interface.
-  The driver supports progressive SDR RGB video at 8 bits per component,
-  with a 25 to 594 MHz TMDS character clock. Rates above 340 MHz require
-  HDMI 2.0 SCDC scrambling and the 1:40 clock ratio on a capable sink.
-  On MV310, stereo I2S PCM supports 32/44.1/48/88.2/96/176.4/192 kHz and
-  16 or 24 significant bits, constrained by the HDMI sink's ELD. AIAO's
-  24-bit DMA samples use S32_LE containers. HDCP and CEC are not implemented.
+  The driver drives a 25 to 594 MHz TMDS character clock; rates above 340 MHz
+  require HDMI 2.0 SCDC scrambling and the 1:40 clock ratio on a capable sink.
+  MV310 supports progressive SDR RGB at 8 bits per component and stereo I2S
+  PCM (32/44.1/48/88.2/96/176.4/192 kHz, 16 or 24 significant bits in S32_LE
+  containers, constrained by the sink ELD). GK6323 additionally supports
+  8/10/12-bit deep color, RGB and YCbCr 4:4:4/4:2:2/4:2:0, HDR10/HLG metadata,
+  2-channel LPCM and IEC 61937 compressed pass-through over AIAO S/PDIF,
+  per-chip OTP HDMI PHY IO trim, and optional HDCP 2.2 MCU register windows
+  (PRAM, DRAM, and mailbox) for licensed firmware loading.
+  An always-on CEC block occupies offsets 0x4800 through 0x4867 in the
+  controller. Its interrupt status and mask share the AON registers with
+  hot plug detection. The CEC line remains usable while HPD is low.
   HPD is always read from the physical AON status bit; when
   the optional AON interrupt is absent it is polled at 100 ms intervals.
   No connected display or EDID is required for bridge registration.
@@ -31,24 +37,37 @@ properties:
 
   '#sound-dai-cells':
     const: 0
+    description: Audio input from AIAO, using S/PDIF on GK6323.
 
   reg:
+    minItems: 2
     items:
       - description: HDMI controller at 0xf8ce0000, including its AON block
       - description: External HDMI PHY at 0xf8d30000
+      - description: Optional GK6323 HDCP 2.2 MCU PRAM window at 0xf8cf0000
+      - description: Optional GK6323 HDCP 2.2 MCU DRAM window at 0xf8cf8000
+      - description: Optional GK6323 HDCP 2.2 MCU mailbox window at 0xf8cfc000
 
   reg-names:
+    minItems: 2
     items:
       - const: core
       - const: phy
+      - const: pram
+      - const: dram
+      - const: mcu-cpu
 
   interrupts:
-    maxItems: 1
-    description: HDMI AON HPD interrupt, not the CV200 transmitter interrupt
+    minItems: 1
+    items:
+      - description: HDMI hot plug interrupt
+      - description: Always-on CEC interrupt
 
   interrupt-names:
+    minItems: 1
     items:
       - const: aon
+      - const: cec
 
   clocks:
     items:
@@ -90,12 +109,20 @@ properties:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: |
       System controller containing HDMI pin routing at offset 0x44
-      (bits 24 to 21) and AON APB/oscillator/CEC gates and resets at
-      offset 0x48 (bits 19 to 24). These fields are managed by the bridge.
+      (bits 24 to 21 on both GK6323 and MV310) and AON gates
+      and resets at offset 0x48. The bridge controls the CEC clock
+      gate and reset in bits 19 and 20 of this register.
 
   hisilicon,perictrl:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: Peripheral controller containing the HDMI audio source mux at 0x8b0.
+
+  nvmem-cells:
+    maxItems: 1
+    description: Optional GK6323 OTP word at 0x4fc supplying HDMI PHY IO trim bits [19:16].
+
+  nvmem-cell-names:
+    const: io-trim
 
   ports:
     $ref: /schemas/graph.yaml#/properties/ports
@@ -114,6 +141,8 @@ properties:
 dependencies:
   interrupts: [interrupt-names]
   interrupt-names: [interrupts]
+  nvmem-cells: [nvmem-cell-names]
+  nvmem-cell-names: [nvmem-cells]
 
 required:
   - compatible
@@ -129,14 +158,46 @@ required:
 allOf:
   - if:
       properties:
+        interrupts:
+          minItems: 2
+    then:
+      properties:
+        interrupt-names:
+          minItems: 2
+    else:
+      properties:
+        interrupt-names:
+          maxItems: 1
+  - if:
+      properties:
         compatible:
           const: hisilicon,hi3798mv310-hdmi
     then:
       required:
         - hisilicon,perictrl
+      properties:
+        reg:
+          maxItems: 2
+        reg-names:
+          maxItems: 2
+        nvmem-cells: false
+        nvmem-cell-names: false
     else:
       properties:
         hisilicon,perictrl: false
-        '#sound-dai-cells': false
+  - if:
+      properties:
+        reg:
+          minItems: 5
+    then:
+      properties:
+        reg-names:
+          minItems: 5
+    else:
+      properties:
+        reg:
+          maxItems: 2
+        reg-names:
+          maxItems: 2
 
 additionalProperties: false

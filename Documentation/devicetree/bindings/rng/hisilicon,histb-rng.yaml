@@ -12,6 +12,7 @@ maintainers:
 properties:
   compatible:
     enum:
+      - goke,gk6323v100c-rng
       - hisilicon,histb-rng
       - hisilicon,hi3798cv200-rng
 

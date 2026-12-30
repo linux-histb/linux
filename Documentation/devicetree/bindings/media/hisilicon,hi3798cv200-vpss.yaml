@@ -18,6 +18,7 @@ description:
 properties:
   compatible:
     enum:
+      - goke,gk6323v100c-vpss
       - hisilicon,hi3798cv200-vpss
       - hisilicon,hi3798mv310-vpss
 
@@ -38,6 +39,9 @@ properties:
 
   reset-names:
     const: core
+
+  memory-region:
+    maxItems: 1
 
 required:
   - compatible

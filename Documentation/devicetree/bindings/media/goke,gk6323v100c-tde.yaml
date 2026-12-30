@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/goke,gk6323v100c-tde.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Goke GK6323V100C two-dimensional graphics engine
+
+maintainers:
+  - Gkxie <27680715+Gkxie@users.noreply.github.com>
+
+description: |
+  The TDE fetches linked commands for rectangular image transfers,
+  compositing and colour conversion. The graphics SMMU occupies the
+  final page of the register window and shares the interrupt.
+
+properties:
+  compatible:
+    const: goke,gk6323v100c-tde
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+  clocks:
+    maxItems: 2
+
+  clock-names:
+    items:
+      - const: smmu
+      - const: core
+
+  resets:
+    maxItems: 2
+
+  reset-names:
+    items:
+      - const: core
+      - const: smmu
+
+  goke,crg:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Clock and reset controller containing the reset acknowledgment.
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - clocks
+  - clock-names
+  - resets
+  - reset-names
+  - goke,crg
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/goke-gk6323v100c.h>
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+
+    blitter@f8c10000 {
+        compatible = "goke,gk6323v100c-tde";
+        reg = <0xf8c10000 0x10000>;
+        interrupts = <GIC_SPI 91 IRQ_TYPE_LEVEL_HIGH>;
+        clocks = <&crg GK6323_CLK_TDE_SMMU>, <&crg GK6323_CLK_TDE_CORE>;
+        clock-names = "smmu", "core";
+        resets = <&crg 0x94 4>, <&crg 0x330 4>;
+        reset-names = "core", "smmu";
+        goke,crg = <&crg>;
+    };

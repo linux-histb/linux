@@ -1,0 +1,115 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/goke,gk6323v100c-vdec.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Goke GK6323V100C video decoder
+
+maintainers:
+  - Gkxie <27680715+Gkxie@users.noreply.github.com>
+
+properties:
+  compatible:
+    const: goke,gk6323v100c-vdec
+
+  reg:
+    minItems: 3
+    items:
+      - description: Video decoding engine
+      - description: Wrapper including the picture DMA and bit-plane engines
+      - description: Memory management unit
+      - description: Annex-B start code detector (SCD) sharing the VDH SMMU
+
+  reg-names:
+    minItems: 3
+    items:
+      - const: engine
+      - const: wrapper
+      - const: smmu
+      - const: scd
+
+  interrupts:
+    minItems: 2
+    items:
+      - description: Picture processing
+      - description: Memory management unit
+      - description: Non-secure picture DMA completion
+      - description: Annex-B start code detector (SCD)
+
+  interrupt-names:
+    minItems: 2
+    items:
+      - const: pxp
+      - const: smmu
+      - const: mdma
+      - const: scd
+
+  goke,crg:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Clock and reset generator controlling the decoder.
+
+  hisilicon,sysctrl:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Optional system controller syscon for SoC/SKU identification.
+
+  goke,peri:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Optional peripheral syscon for SoC/SKU identification.
+
+  hisilicon,vpss:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Optional VPSS node used for direct kernel detile/HFBC handoff.
+
+  memory-region:
+    maxItems: 1
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - reg-names
+  - interrupt-names
+  - goke,crg
+
+allOf:
+  - if:
+      properties:
+        reg:
+          minItems: 4
+    then:
+      properties:
+        reg-names:
+          minItems: 4
+    else:
+      properties:
+        reg-names:
+          maxItems: 3
+  - if:
+      properties:
+        interrupts:
+          minItems: 4
+    then:
+      properties:
+        interrupt-names:
+          minItems: 4
+  - if:
+      properties:
+        interrupts:
+          minItems: 3
+          maxItems: 3
+    then:
+      properties:
+        interrupt-names:
+          minItems: 3
+          maxItems: 3
+  - if:
+      properties:
+        interrupts:
+          maxItems: 2
+    then:
+      properties:
+        interrupt-names:
+          maxItems: 2
+
+additionalProperties: false

@@ -12,11 +12,29 @@ maintainers:
 allOf:
   - $ref: usb-drd.yaml#
   - $ref: usb-hcd.yaml#
+  - if:
+      properties:
+        compatible:
+          const: goke,gk6323v100c-dwc2
+    then:
+      description: The shared USB2 PHY controls the clocks and port mux.
+      properties:
+        dr_mode:
+          const: peripheral
+      required:
+        - dr_mode
+        - phys
+        - phy-names
+    else:
+      required:
+        - clocks
+        - clock-names
 
 properties:
   compatible:
     oneOf:
       - const: brcm,bcm2835-usb
+      - const: goke,gk6323v100c-dwc2
       - const: hisilicon,hi6220-usb
       - const: ingenic,jz4775-otg
       - const: ingenic,jz4780-otg
@@ -185,8 +203,6 @@ required:
   - compatible
   - reg
   - interrupts
-  - clocks
-  - clock-names
 
 unevaluatedProperties: false
 

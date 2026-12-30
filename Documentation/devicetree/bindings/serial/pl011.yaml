@@ -75,6 +75,12 @@ properties:
       - const: rx
       - const: tx
 
+  cts-override:
+    description: |
+      Treat CTS as asserted when the peer cannot use this input to gate
+      transmission. Hardware RTS can still protect the receive FIFO.
+    type: boolean
+
   auto-poll:
     description:
       Enables polling when using RX DMA.

@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/mmc/goke,gk6323v100c-sdio-pwrseq.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Goke GK6323V100C SDIO wireless module power sequence
+
+maintainers:
+  - Gkxie <27680715+Gkxie@users.noreply.github.com>
+
+description: |
+  The SDIO1 host receives an internal card-present signal from PERI.
+  A soldered wireless module must complete reset before this signal
+  can be asserted. The board supplies the active-low reset GPIO.
+
+properties:
+  compatible:
+    const: goke,gk6323v100c-sdio-pwrseq
+
+  goke,peri-syscon:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Peripheral controller containing the SDIO1 card-present bit.
+
+  reset-gpios:
+    maxItems: 1
+
+required:
+  - compatible
+  - goke,peri-syscon
+  - reset-gpios
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+    mmc-pwrseq {
+        compatible = "goke,gk6323v100c-sdio-pwrseq";
+        goke,peri-syscon = <&peri>;
+        reset-gpios = <&gpio4 3 GPIO_ACTIVE_LOW>;
+    };
+...

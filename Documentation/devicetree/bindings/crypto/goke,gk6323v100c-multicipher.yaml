@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/crypto/goke,gk6323v100c-multicipher.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Goke GK6323V100C Multicipher accelerator
+
+maintainers:
+  - Gkxie <27680715+Gkxie@users.noreply.github.com>
+
+description: |
+  The symmetric cipher and hash DMA engines share a register window,
+  clock and reset. Describe the non-secure interrupt only. Firmware
+  retains the secure interrupt. The platform must assign the accelerator
+  and its DMA channels to the normal world before enabling this node.
+
+properties:
+  compatible:
+    const: goke,gk6323v100c-multicipher
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+  clocks:
+    maxItems: 1
+
+  resets:
+    maxItems: 1
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - clocks
+  - resets
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/goke-gk6323v100c.h>
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+    crypto@f9a00000 {
+        compatible = "goke,gk6323v100c-multicipher";
+        reg = <0xf9a00000 0x4000>;
+        interrupts = <GIC_SPI 75 IRQ_TYPE_LEVEL_HIGH>;
+        clocks = <&crg GK6323_CLK_MULTICIPHER>;
+        resets = <&crg 0x3c0 4>;
+    };

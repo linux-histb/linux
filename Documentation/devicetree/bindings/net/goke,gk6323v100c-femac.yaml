@@ -58,6 +58,21 @@ properties:
         properties:
           compatible:
             const: ethernet-phy-ieee802.3-c22
+          nvmem-cells:
+            minItems: 1
+            maxItems: 2
+            description: |
+              Production code (`fephy-trim`, OTP shadow `0x178`) selecting the
+              internal PHY trim adjustment, plus optional base OTP trim word
+              (`fephy-otp`, OTP `0x4fc`).
+          nvmem-cell-names:
+            minItems: 1
+            items:
+              - const: fephy-trim
+              - const: fephy-otp
+        dependencies:
+          nvmem-cells: [nvmem-cell-names]
+          nvmem-cell-names: [nvmem-cells]
 
 required:
   - compatible

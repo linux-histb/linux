@@ -227,17 +227,21 @@ enum v4l2_colorfx {
  * We reserve 16 controls for this driver.
  */
 #define V4L2_CID_USER_RKISP1_BASE		(V4L2_CID_USER_BASE + 0x1220)
-/* The base for the HiSilicon HiSTB encoder controls. Reserve 16 IDs. */
-#define V4L2_CID_USER_HISTB_VENC_BASE		(V4L2_CID_USER_BASE + 0x11e0)
-
-/* The base for the HiSilicon HiSTB VPSS controls. Reserve 16 IDs. */
-#define V4L2_CID_USER_HISTB_VPSS_BASE		(V4L2_CID_USER_BASE + 0x11f0)
 
 /* The base for the MStar MSO9385 GE controls. Reserve 16 IDs. */
 #define V4L2_CID_USER_MSO9385_GE_BASE		(V4L2_CID_USER_BASE + 0x1230)
 
 /* The base for the MStar MSO9385 DIP controls. Reserve 16 IDs. */
 #define V4L2_CID_USER_MSO9385_DIP_BASE		(V4L2_CID_USER_BASE + 0x1240)
+
+/* The base for the HiSilicon HiSTB encoder controls. Reserve 16 IDs. */
+#define V4L2_CID_USER_HISTB_VENC_BASE		(V4L2_CID_USER_BASE + 0x1250)
+
+/* The base for the HiSilicon HiSTB VPSS controls. Reserve 16 IDs. */
+#define V4L2_CID_USER_HISTB_VPSS_BASE		(V4L2_CID_USER_BASE + 0x1260)
+
+/* The base for HiSTB TDE controls. Reserve 16 IDs. */
+#define V4L2_CID_USER_HISTB_TDE_BASE		(V4L2_CID_USER_BASE + 0x1270)
 
 /* MPEG-class control IDs */
 /* The MPEG controls are applicable to all codec controls

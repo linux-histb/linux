@@ -173,16 +173,18 @@ config DVB_HISTB_DMX
 	tristate "HiSilicon HiSTB transport stream demultiplexer"
 	depends on DVB_PLATFORM_DRIVERS
 	depends on DVB_CORE && I2C && OF && HAS_DMA
-	depends on ARCH_HISI || COMPILE_TEST
+	depends on ARCH_HISI || ARCH_GOKE || COMPILE_TEST
 	select DVB_MXL214 if MEDIA_SUBDRV_AUTOSELECT && GPIOLIB
 	select DVB_HI3130 if MEDIA_SUBDRV_AUTOSELECT && GPIOLIB
 	help
 	  Support the transport stream input and descriptor DMA engine found in
-	  HiSilicon HiSTB SoCs. The hardware DMA engine supplies complete MPEG
-	  transport streams to the Linux DVB software demultiplexer.
+	  HiSilicon HiSTB and Goke GK6323V100C SoCs. GK6323V100C also supports
+	  DMA playback through the DVB DVR device on boards without an external
+	  transport stream input.
 
 	  To compile this driver as a module, choose M here. The module will be
 	  called histb-dmx.
+
 config VIDEO_GK6323_TDE
 	tristate "Goke GK6323V100C two-dimensional graphics engine"
 	depends on V4L_MEM2MEM_DRIVERS && HAS_DMA && OF

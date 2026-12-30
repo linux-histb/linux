@@ -31,6 +31,7 @@ For more details see the file COPYING in the source distribution of Linux.
 	ccs
 	cx2341x-uapi
 	dw100
+	histb-dmx
 	histb-jpgd
 	histb-png
 	histb-tde

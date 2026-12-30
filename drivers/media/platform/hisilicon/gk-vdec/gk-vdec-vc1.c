@@ -13,304 +13,78 @@
 #include <linux/kernel.h>
 #include <linux/limits.h>
 #include <linux/minmax.h>
-#include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <media/v4l2-event.h>
 #include <media/videobuf2-dma-contig.h>
 
-#include "gk-vdec.h"
-#include "../histb-vdec-vc1.h"
-#include "../histb-vdec-vc1.c"
+#include "gk-vdec-vc1-internal.h"
 
-#define GK_VC1_SLOTS			6U
-#define GK_VC1_MAX_BYTES		(SZ_8M - GK_VDEC_STREAM_GUARD)
-#define GK_VC1_BPD_PLANE_STRIDE		2048U
-#define GK_VC1_BPD_SIZE			(HISTB_VC1_BPD_PLANES * GK_VC1_BPD_PLANE_STRIDE)
-#define GK_VC1_DISPLAY_QUEUE		4U
-#define GK_VC1_BPD_MODE_ROWSKIP		4U
-
-struct gk_vc1_slot {
-	struct gk_vdec_frame_buf fb;
-	struct histb_vc1_intensity_map intensity;
-	struct histb_vc1_entry_point range_entry;
-	u64 ts;
-	u16 coded_width;
-	u16 coded_height;
-	u16 display_width;
-	u16 display_height;
-	u8 fcm;
-	u8 halfpel;
-	u8 range_reduction;
-	u8 res_pic;
-	u8 ref_dist;
-	u8 ptype;
-	bool valid;
-};
-
-struct gk_vc1_view_storage {
-	struct histb_vc1_parse_view view;
-	u8 *shadow;
-	u32 *u2r;
-};
-
-struct gk_vdec_vc1 {
-	struct mutex lock;
-	struct histb_vc1_sequence sequence;
-	struct histb_vc1_entry_point entry;
-	struct histb_vc1_smp_sequence smp;
-	struct histb_vc1_field_transaction field_txn;
-	struct histb_vc1_display_state disp_state;
-	struct histb_vc1_intensity_map pending_earlier_intensity;
-	struct gk_vdec_dma_buf bpd;
-	struct gk_vdec_dma_buf intensity;
-	struct gk_vdec_dma_buf stage;
-	struct gk_vc1_slot slot[GK_VC1_SLOTS];
-	s8 ref[2];		/* [0] = earlier anchor, [1] = latest anchor */
-	s8 pending_disp;	/* held anchor waiting for display reorder */
-	s8 out_queue[GK_VC1_DISPLAY_QUEUE];
-	u8 out_head;
-	u8 out_count;
-	u8 smp_rounding;
-	u8 smp_res_pic;
-	u8 pending_halfpel;
-	bool annex_l;
-	bool sequence_valid;
-	bool entry_valid;
-	bool smp_valid;
-	bool need_intra;
-	bool capture_configured;
-	bool drain;
-	bool eos;
-	bool eos_pending_last;
-	u32 cap_width;
-	u32 cap_height;
-	u32 coded_width;
-	u32 coded_height;
-	u32 display_width;
-	u32 display_height;
-};
-
-void gk_vdec_vc1_free(struct gk_vdec_ctx *ctx);
-
-static int gk_vc1_result_to_errno(int result)
+void gk_vc1_reset_state(struct gk_vdec_ctx *ctx, struct gk_vdec_vc1 *vc)
 {
-	switch (result) {
-	case HISTB_VC1_OK:
-		return 0;
-	case HISTB_VC1_NOT_READY:
-		return -ENODATA;
-	case HISTB_VC1_UNSUPPORTED:
-		return -EOPNOTSUPP;
-	case HISTB_VC1_HW_ERROR:
-		return -EIO;
-	default:
-		return -EINVAL;
-	}
-}
+	unsigned long flags;
 
-static void gk_vc1_free_slot(struct gk_vdec_ctx *ctx, struct gk_vc1_slot *s)
-{
-	gk_vdec_dma_free(ctx->vdec, &s->fb.recon);
-	gk_vdec_dma_free(ctx->vdec, &s->fb.pmv);
-	memset(s, 0, sizeof(*s));
-	s->fb.apc_slot = GK_VDEC_APC_INVALID;
-	s->fb.vp9_slot_id = GK_VDEC_APC_INVALID;
-}
-
-static void gk_vc1_free_slots(struct gk_vdec_ctx *ctx, struct gk_vdec_vc1 *vc)
-{
-	unsigned int i;
-
-	for (i = 0; i < GK_VC1_SLOTS; i++)
-		gk_vc1_free_slot(ctx, &vc->slot[i]);
-	vc->ref[0] = -1;
-	vc->ref[1] = -1;
-	vc->pending_disp = -1;
-	vc->out_head = 0;
-	vc->out_count = 0;
-}
-
-static void gk_vc1_reset_state(struct gk_vdec_ctx *ctx, struct gk_vdec_vc1 *vc)
-{
 	gk_vc1_free_slots(ctx, vc);
 	memset(&vc->sequence, 0, sizeof(vc->sequence));
 	memset(&vc->entry, 0, sizeof(vc->entry));
 	memset(&vc->smp, 0, sizeof(vc->smp));
-	histb_vc1_field_transaction_reset(&vc->field_txn);
 	memset(&vc->disp_state, 0, sizeof(vc->disp_state));
 	vc->smp_rounding = 0;
 	vc->smp_res_pic = 0;
+	vc->need_intra = true;
+	vc->has_pending_entry = false;
+	spin_lock_irqsave(&ctx->state_lock, flags);
 	vc->sequence_valid = false;
 	vc->entry_valid = false;
 	vc->smp_valid = false;
-	vc->need_intra = true;
-	vc->drain = false;
-	vc->eos = false;
-	vc->eos_pending_last = false;
-	vc->coded_width = 0;
-	vc->coded_height = 0;
-	vc->display_width = 0;
-	vc->display_height = 0;
+	vc->au_paused = false;
+	spin_unlock_irqrestore(&ctx->state_lock, flags);
 }
 
-static bool gk_vc1_slot_busy(const struct gk_vdec_vc1 *vc, s8 idx)
+
+void gk_vc1_on_geom_change(struct gk_vdec_ctx *ctx, void *priv,
+				  const struct gk_vdec_sf_geom_res *res)
 {
-	unsigned int i;
+	struct gk_vdec_vc1 *vc = priv;
 
-	if (vc->ref[0] == idx || vc->ref[1] == idx || vc->pending_disp == idx)
-		return true;
-	for (i = 0; i < vc->out_count; i++) {
-		u8 pos = (vc->out_head + i) % GK_VC1_DISPLAY_QUEUE;
-
-		if (vc->out_queue[pos] == idx)
-			return true;
-	}
-	return false;
-}
-
-static int gk_vc1_alloc_slot(const struct gk_vdec_vc1 *vc)
-{
-	unsigned int i;
-
-	for (i = 0; i < GK_VC1_SLOTS; i++)
-		if (!gk_vc1_slot_busy(vc, (s8)i))
-			return (int)i;
-	return -EBUSY;
-}
-
-static void gk_vc1_queue_display(struct gk_vdec_vc1 *vc, s8 slot_idx)
-{
-	u8 tail;
-
-	if (slot_idx < 0 || vc->out_count >= GK_VC1_DISPLAY_QUEUE)
-		return;
-	tail = (vc->out_head + vc->out_count) % GK_VC1_DISPLAY_QUEUE;
-	vc->out_queue[tail] = slot_idx;
-	vc->out_count++;
-}
-
-static int gk_vc1_ensure_slot(struct gk_vdec_ctx *ctx, struct gk_vc1_slot *s,
-			      u32 coded_w, u32 coded_h, u32 disp_w, u32 disp_h)
-{
-	u32 pitch = gk_vdec_vdh_pitch(coded_w);
-	u32 padded_h = ALIGN(coded_h, 64U);
-	u32 mb_w = DIV_ROUND_UP(coded_w, 16U);
-	u32 mb_h = DIV_ROUND_UP(coded_h, 16U);
-	u32 y_bytes;
-	size_t recon_size, pmv_size;
-	int ret;
-
-	if (check_mul_overflow(pitch, padded_h, &y_bytes) ||
-	    check_add_overflow((size_t)y_bytes * 3U / 2U, (size_t)0x420U,
-			       &recon_size))
-		return -EOVERFLOW;
-	pmv_size = ALIGN((size_t)mb_w * mb_h * 64U, SZ_4K);
-	if (pmv_size < SZ_4K)
-		pmv_size = SZ_4K;
-
-	if (s->fb.recon_valid && s->fb.pitch == pitch &&
-	    s->fb.recon.size >= recon_size && s->fb.pmv.size >= pmv_size) {
-		s->fb.width = disp_w;
-		s->fb.height = disp_h;
-		s->coded_width = coded_w;
-		s->coded_height = coded_h;
-		s->display_width = disp_w;
-		s->display_height = disp_h;
-		return 0;
-	}
-
-	gk_vc1_free_slot(ctx, s);
-	ret = gk_vdec_dma_alloc(ctx->vdec, &s->fb.recon, recon_size, true);
-	if (ret)
-		return ret;
-	ret = gk_vdec_dma_alloc(ctx->vdec, &s->fb.pmv, pmv_size, false);
-	if (ret) {
-		gk_vdec_dma_free(ctx->vdec, &s->fb.recon);
-		return ret;
-	}
-	s->fb.width = disp_w;
-	s->fb.height = disp_h;
-	s->fb.pitch = pitch;
-	s->fb.y_bytes = y_bytes;
-	s->fb.linear = false;
-	s->fb.ten_bit = false;
-	s->fb.direct_capture = false;
-	s->fb.recon_valid = true;
-	s->fb.monochrome = false;
-	s->coded_width = coded_w;
-	s->coded_height = coded_h;
-	s->display_width = disp_w;
-	s->display_height = disp_h;
-	return 0;
-}
-
-static int gk_vc1_ensure_stage(struct gk_vdec_ctx *ctx, struct gk_vdec_vc1 *vc,
-			       size_t required)
-{
-	size_t alloc_size;
-	struct gk_vdec_dma_buf next = { };
-	int ret;
-
-	if (required > GK_VDEC_MAX_BITSTREAM ||
-	    check_add_overflow(required, (size_t)GK_VDEC_STREAM_GUARD, &required))
-		return -EOVERFLOW;
-	alloc_size = ALIGN(required, SZ_64K);
-	if (vc->stage.size >= alloc_size)
-		return 0;
-	ret = gk_vdec_dma_alloc(ctx->vdec, &next, alloc_size, false);
-	if (ret)
-		return ret;
-	gk_vdec_dma_free(ctx->vdec, &vc->stage);
-	vc->stage = next;
-	return 0;
-}
-
-static void gk_vc1_set_geometry(struct gk_vdec_ctx *ctx, struct gk_vdec_vc1 *vc,
-				u32 coded_w, u32 coded_h, u32 disp_w, u32 disp_h)
-{
-	u32 aligned_w = ALIGN(coded_w, 16U);
-	u32 aligned_h = ALIGN(coded_h, 16U);
-	bool coded_changed = vc->coded_width != aligned_w ||
-			     vc->coded_height != aligned_h;
-	bool display_changed = vc->display_width != disp_w ||
-			       vc->display_height != disp_h;
-
-	if (!coded_changed && !display_changed)
-		return;
-	if (coded_changed)
+	if (res->coded_changed) {
 		gk_vc1_free_slots(ctx, vc);
-	vc->coded_width = aligned_w;
-	vc->coded_height = aligned_h;
-	vc->display_width = disp_w;
-	vc->display_height = disp_h;
-	ctx->src_fmt.width = aligned_w;
-	ctx->src_fmt.height = aligned_h;
-	ctx->dst_fmt.width = disp_w;
-	ctx->dst_fmt.height = disp_h;
-	gk_vdec_fill_cap_fmt(&ctx->dst_fmt, &ctx->src_fmt);
-	vc->capture_configured = vc->cap_width == vc->display_width &&
-				 vc->cap_height == vc->display_height;
-	v4l2_event_queue_fh(&ctx->fh, &(struct v4l2_event){
-		.type = V4L2_EVENT_SOURCE_CHANGE,
-		.u.src_change.changes = V4L2_EVENT_SRC_CH_RESOLUTION,
-	});
+		memset(&vc->disp_state, 0, sizeof(vc->disp_state));
+		vc->need_intra = true;
+	}
 }
 
-static bool gk_vc1_capture_ready(struct gk_vdec_ctx *ctx,
-				 struct gk_vdec_vc1 *vc)
+
+static bool gk_vc1_end_drain(struct gk_vdec_ctx *ctx, struct gk_vdec_vc1 *vc,
+			     struct vb2_v4l2_buffer *last)
 {
-	struct vb2_queue *cap = v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx);
+	unsigned long flags;
+	u16 disp_w, disp_h;
 
-	if (!vb2_is_streaming(cap) || !v4l2_m2m_num_dst_bufs_ready(ctx->fh.m2m_ctx))
-		return false;
-	return vc->capture_configured ||
-		(vc->cap_width == vc->display_width &&
-		 vc->cap_height == vc->display_height);
+	gk_vc1_reset_field(vc);
+	if (!vc->has_pending_entry)
+		goto done;
+	vc->sequence = vc->pending_seq;
+	vc->entry = vc->pending_entry;
+	vc->has_pending_entry = false;
+	spin_lock_irqsave(&ctx->state_lock, flags);
+	vc->sequence_valid = true;
+	vc->entry_valid = true;
+	spin_unlock_irqrestore(&ctx->state_lock, flags);
+	disp_w = min_t(u16,
+		       vc->sequence.display_width ?: vc->entry.coded_width,
+		       vc->entry.coded_width);
+	disp_h = min_t(u16,
+		       vc->sequence.display_height ?: vc->entry.coded_height,
+		       vc->entry.coded_height);
+	gk_vc1_set_geometry(ctx, vc, vc->entry.coded_width,
+			    vc->entry.coded_height, disp_w, disp_h, last);
+done:
+	return gk_vdec_sf_end_drain(ctx, &vc->sf, last);
 }
 
-static int gk_vc1_open_view(const u8 *raw, u32 raw_size,
-			    struct gk_vc1_view_storage *storage)
+int gk_vc1_open_view(const u8 *raw, u32 raw_size,
+		     struct gk_vc1_view_storage *storage)
 {
 	int ret;
 
@@ -338,7 +112,7 @@ err:
 	return ret;
 }
 
-static void gk_vc1_close_view(struct gk_vc1_view_storage *storage)
+void gk_vc1_close_view(struct gk_vc1_view_storage *storage)
 {
 	kfree(storage->u2r);
 	kfree(storage->shadow);
@@ -367,32 +141,6 @@ static int gk_vc1_run_bpd(struct gk_vdec_ctx *ctx, struct gk_vdec_vc1 *vc,
 	return gk_vc1_result_to_errno(ret);
 }
 
-static int gk_vc1_stage_bpd(struct gk_vdec_ctx *ctx, struct gk_vdec_vc1 *vc,
-			    const struct histb_vc1_parse_view *view,
-			    u32 start_u_bit, struct histb_vc1_bpd_regs *regs,
-			    u32 *available_bits)
-{
-	dma_addr_t cursor;
-	u32 adjusted_offset;
-	int ret;
-
-	if (!view || !view->unescaped || !view->unescaped_size || !regs ||
-	    !available_bits || start_u_bit >= view->unescaped_size * 8U)
-		return -EINVAL;
-	ret = gk_vc1_ensure_stage(ctx, vc, view->unescaped_size);
-	if (ret)
-		return ret;
-	memset(vc->stage.cpu, 0, vc->stage.size);
-	memcpy(vc->stage.cpu, view->unescaped, view->unescaped_size);
-	cursor = vc->stage.dma + (start_u_bit >> 3);
-	if (upper_32_bits(cursor))
-		return -ERANGE;
-	adjusted_offset = ((cursor & 15) << 3) | (start_u_bit & 7);
-	regs->cfg[0] = (regs->cfg[0] & ~0xffU) | adjusted_offset;
-	regs->cfg[1] = lower_32_bits(cursor) & ~15U;
-	*available_bits = view->unescaped_size * 8U - start_u_bit;
-	return 0;
-}
 
 static int gk_vc1_parse_picture_unit(struct gk_vdec_ctx *ctx,
 				     struct gk_vdec_vc1 *vc,
@@ -565,64 +313,7 @@ static int gk_vc1_parse_field_slice_unit(struct gk_vdec_ctx *ctx,
 	return ret;
 }
 
-static int gk_vc1_stage_slices(struct gk_vdec_ctx *ctx, struct gk_vdec_vc1 *vc,
-			       u32 au_bytes, struct histb_vc1_slice_part *parts,
-			       u32 count)
-{
-	u32 bitstream_dma;
-	size_t required = 0, write_offset = 0;
-	unsigned int i;
-	int ret;
 
-	if (!parts || !count || count > HISTB_VC1_MAX_SLICES ||
-	    upper_32_bits(ctx->bitstream.dma))
-		return -EINVAL;
-	bitstream_dma = lower_32_bits(ctx->bitstream.dma);
-	for (i = 0; i < count; i++) {
-		u32 payload_size;
-
-		if (parts[i].payload_dma < bitstream_dma ||
-		    (parts[i].payload_raw_bits & 7))
-			return -ERANGE;
-		payload_size = parts[i].payload_raw_bits >> 3;
-		if (!payload_size ||
-		    check_add_overflow(required, ALIGN(payload_size, 16U),
-				       &required))
-			return -EOVERFLOW;
-	}
-	ret = gk_vc1_ensure_stage(ctx, vc, required);
-	if (ret)
-		return ret;
-	memset(vc->stage.cpu, 0, vc->stage.size);
-
-	for (i = 0; i < count; i++) {
-		struct gk_vc1_view_storage storage;
-		u32 payload_offset = parts[i].payload_dma - bitstream_dma;
-		u32 payload_size = parts[i].payload_raw_bits >> 3;
-
-		if (payload_offset > au_bytes ||
-		    payload_size > au_bytes - payload_offset)
-			return -ERANGE;
-		ret = gk_vc1_open_view(ctx->bitstream.cpu + payload_offset,
-				       payload_size, &storage);
-		if (ret)
-			return ret;
-		if (parts[i].data_u_bit >= storage.view.unescaped_size * 8U ||
-		    write_offset > vc->stage.size - storage.view.unescaped_size ||
-		    upper_32_bits(vc->stage.dma + write_offset)) {
-			gk_vc1_close_view(&storage);
-			return -EINVAL;
-		}
-		memcpy(vc->stage.cpu + write_offset, storage.view.unescaped,
-		       storage.view.unescaped_size);
-		parts[i].payload_dma = lower_32_bits(vc->stage.dma + write_offset);
-		parts[i].payload_raw_bits = storage.view.unescaped_size * 8U;
-		parts[i].data_raw_bit = parts[i].data_u_bit;
-		write_offset += ALIGN(storage.view.unescaped_size, 16U);
-		gk_vc1_close_view(&storage);
-	}
-	return 0;
-}
 
 static int gk_vc1_apply_field_intensity(
 		const struct histb_vc1_parsed_picture *picture,
@@ -785,6 +476,7 @@ static int gk_vc1_write_down(struct gk_vdec_ctx *ctx, struct gk_vdec_vc1 *vc,
 	u16 mb_h = DIV_ROUND_UP(coded_h, 16U);
 	u32 pitch = cur->fb.pitch;
 	u32 y_bytes = cur->fb.y_bytes;
+	u32 field_gap = y_bytes - pitch * ALIGN(coded_h, 2U);
 	u32 total_mbs;
 	unsigned int i;
 	int ret;
@@ -792,6 +484,12 @@ static int gk_vc1_write_down(struct gk_vdec_ctx *ctx, struct gk_vdec_vc1 *vc,
 	if (syntax->fcm == HISTB_VC1_FIELD_INTERLACED)
 		mb_h = DIV_ROUND_UP(mb_h, 2U);
 	total_mbs = (u32)mb_w * mb_h;
+
+	if ((syntax->ptype == HISTB_VC1_PICTURE_P || syntax->ptype == HISTB_VC1_PICTURE_B) &&
+	    latest && latest->fb.decode_error)
+		cur->fb.decode_error = true;
+	if (syntax->ptype == HISTB_VC1_PICTURE_B && earlier && earlier->fb.decode_error)
+		cur->fb.decode_error = true;
 
 	picture.ptype = syntax->ptype;
 	picture.profile = vc->annex_l ? vc->smp.profile :
@@ -978,7 +676,7 @@ static int gk_vc1_write_down(struct gk_vdec_ctx *ctx, struct gk_vdec_vc1 *vc,
 			 lower_32_bits(down_dma + GK_VDEC_DOWN_SLICE_OFF) >> 4);
 	gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x80,
 			 lower_32_bits(down_dma + GK_VDEC_DOWN_REPORT_OFF) >> 4);
-	gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x90, 1U);
+	gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x90, slice_count);
 
 	gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x500,
 			 lower_32_bits(fwd_dma) >> 4);
@@ -999,13 +697,13 @@ static int gk_vc1_write_down(struct gk_vdec_ctx *ctx, struct gk_vdec_vc1 *vc,
 		gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x5d8 + i * 4,
 				 y_bytes);
 		gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x5e4 + i * 4,
-				 y_bytes);
+				 field_gap);
 		gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x5fc + i * 4,
 				 pitch);
 	}
 	gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x614,
 			 lower_32_bits(recon + y_bytes * 3U / 2U) >> 4);
-	gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x618, y_bytes);
+	gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x618, field_gap);
 
 	for (i = 0; i < ARRAY_SIZE(message.d); i++)
 		pic_words[i] = cpu_to_le32(message.d[i]);
@@ -1013,62 +711,95 @@ static int gk_vc1_write_down(struct gk_vdec_ctx *ctx, struct gk_vdec_vc1 *vc,
 	return 0;
 }
 
-static int gk_vc1_check_report(struct gk_vdec_ctx *ctx,
-			       const struct gk_vdec_hw_result *res)
-{
-	const __le32 *report = ctx->down_msg.cpu + GK_VDEC_DOWN_REPORT_OFF;
-	u32 count = min_t(u32, res->reports, GK_VDEC_MAX_UP_REPORTS);
-	u32 covered = 0;
-	unsigned int i;
-
-	if (!count)
-		return -EIO;
-	for (i = 0; i < count; i++) {
-		u32 status = le32_to_cpu(report[i * 4U]);
-		u32 start = le32_to_cpu(report[i * 4U + 1U]) & U16_MAX;
-		u32 end = le32_to_cpu(report[i * 4U + 2U]) & U16_MAX;
-
-		if ((status & U16_MAX) || start != covered || end < start ||
-		    end >= ctx->job_total_units)
-			return -EIO;
-		covered = end + 1U;
-	}
-	return covered == ctx->job_total_units ? 0 : -EIO;
-}
 
 static void gk_vc1_emit_one(struct gk_vdec_ctx *ctx, struct gk_vdec_vc1 *vc)
 {
 	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
 	struct vb2_v4l2_buffer *dst;
 	struct gk_vc1_slot *s;
+	unsigned long flags;
 	s8 slot_idx;
+	int pret;
 
-	if (!vc->out_count || !gk_vc1_capture_ready(ctx, vc))
+	if (!vc->out_count || !gk_vdec_sf_capture_ready(ctx, &vc->sf))
 		return;
 	dst = v4l2_m2m_dst_buf_remove(m2m);
 	if (!dst)
 		return;
+	spin_lock_irqsave(&ctx->state_lock, flags);
 	slot_idx = vc->out_queue[vc->out_head];
 	vc->out_head = (vc->out_head + 1U) % GK_VC1_DISPLAY_QUEUE;
 	vc->out_count--;
+	spin_unlock_irqrestore(&ctx->state_lock, flags);
 	s = &vc->slot[slot_idx];
 
-	gk_vdec_present_frame(ctx, &s->fb, dst);
-	if (!vc->annex_l &&
-	    (s->range_entry.range_map_y_flag || s->range_entry.range_map_uv_flag)) {
-		u8 *base = vb2_plane_vaddr(&dst->vb2_buf, 0);
+	{
+		u32 disp_w = min_t(u32, s->display_width, ctx->dst_fmt.width);
+		u32 disp_h = min_t(u32, s->display_height, ctx->dst_fmt.height);
+		u32 src_w = disp_w;
+		u32 src_h = disp_h;
+		bool respic_scale = false;
 
-		if (base)
-			histb_vc1_range_map_nv12(base, ctx->dst_fmt.bytesperline,
-						 s->display_width,
-						 s->display_height,
-						 &s->range_entry);
+		if (vc->annex_l && s->res_pic) {
+			/*
+			 * VC-1 Annex L MULTIRES/RESPIC (SMPTE 421M §8.1.1.3):
+			 * s->coded_width/height are macroblock-padded VDH/BPD
+			 * dimensions (mb*16); derive the unpadded active
+			 * reduced-resolution bounds so VPSS ZME and the CPU
+			 * fallback upscale only active samples without pulling
+			 * macroblock padding into the output frame.
+			 */
+			if (s->res_pic & 1U)
+				src_w = (disp_w + 1U) >> 1;
+			if (s->res_pic & 2U)
+				src_h = (disp_h + 1U) >> 1;
+			src_w = min_t(u32, src_w, s->coded_width);
+			src_h = min_t(u32, src_h, s->coded_height);
+			respic_scale = src_w != disp_w || src_h != disp_h;
+		}
+
+		pret = gk_vdec_present_frame_rect(ctx, &s->fb, dst,
+						  src_w, src_h,
+						  disp_w, disp_h,
+						  respic_scale);
+	}
+	if (!pret && !vc->annex_l &&
+	    (s->range_entry.range_map_y_flag ||
+	     s->range_entry.range_map_uv_flag)) {
+		u8 *base = vb2_plane_vaddr(&dst->vb2_buf, 0);
+		u32 stride = ctx->dst_fmt.bytesperline;
+		u32 dst_h = ctx->dst_fmt.height;
+		u32 map_w = min_t(u32, s->display_width, ctx->dst_fmt.width);
+		u32 map_h = min_t(u32, s->display_height, dst_h);
+		size_t needed = (size_t)stride * (dst_h + DIV_ROUND_UP(dst_h, 2U));
+
+		if (!base || !map_w || !map_h ||
+		    vb2_plane_size(&dst->vb2_buf, 0) < needed) {
+			pret = -EFAULT;
+		} else if (gk_vdec_vb2_begin_cpu_access(&dst->vb2_buf,
+							DMA_BIDIRECTIONAL)) {
+			pret = -EIO;
+		} else {
+			histb_vc1_range_map_nv12_planes(
+				base, base + (size_t)stride * dst_h,
+				stride, map_w, map_h, &s->range_entry);
+			gk_vdec_vb2_end_cpu_access(&dst->vb2_buf,
+						   DMA_BIDIRECTIONAL);
+		}
+	}
+	if (pret) {
+		vb2_set_plane_payload(&dst->vb2_buf, 0, 0);
+		dst->flags |= V4L2_BUF_FLAG_ERROR;
 	}
 	dst->vb2_buf.timestamp = s->ts;
+	dst->vb2_buf.copied_timestamp = true;
+	dst->timecode = s->timecode;
 	dst->sequence = ctx->dst_seq++;
-	dst->field = V4L2_FIELD_NONE;
+	dst->field = s->field;
 	dst->flags &= ~(V4L2_BUF_FLAG_KEYFRAME | V4L2_BUF_FLAG_PFRAME |
-			V4L2_BUF_FLAG_BFRAME | V4L2_BUF_FLAG_LAST);
+			V4L2_BUF_FLAG_BFRAME | V4L2_BUF_FLAG_LAST |
+			V4L2_BUF_FLAG_TIMECODE | V4L2_BUF_FLAG_TSTAMP_SRC_MASK);
+	dst->flags |= s->ts_flags;
 	if (s->ptype == HISTB_VC1_PICTURE_I)
 		dst->flags |= V4L2_BUF_FLAG_KEYFRAME;
 	else if (s->ptype == HISTB_VC1_PICTURE_B)
@@ -1076,20 +807,19 @@ static void gk_vc1_emit_one(struct gk_vdec_ctx *ctx, struct gk_vdec_vc1 *vc)
 	else
 		dst->flags |= V4L2_BUF_FLAG_PFRAME;
 
-	if (vc->eos_pending_last && vc->out_count == 0) {
-		dst->flags |= V4L2_BUF_FLAG_LAST;
-		v4l2_m2m_mark_stopped(m2m);
-		v4l2_event_queue_fh(&ctx->fh, &gk_vdec_eos_event);
-		vc->eos_pending_last = false;
-		vc->drain = false;
-		vc->eos = false;
+	{
+		bool error = pret || s->fb.decode_error;
+		bool eos = false;
+
+		if (gk_vdec_sf_draining(&vc->sf) && !vc->out_count && vc->pending_disp < 0)
+			eos = gk_vc1_end_drain(ctx, vc, dst);
+		gk_vdec_sf_finish_dst(ctx, dst, error, eos);
 	}
-	v4l2_m2m_buf_done(dst, VB2_BUF_STATE_DONE);
 }
 
-static void gk_vc1_commit_frame(struct gk_vdec_vc1 *vc,
-				const struct histb_vc1_parsed_picture *pic,
-				s8 slot_idx, u64 ts)
+static void gk_vc1_finish_picture(struct gk_vdec_ctx *ctx, struct gk_vdec_vc1 *vc,
+				  const struct histb_vc1_parsed_picture *pic, s8 slot_idx,
+				  const struct vb2_v4l2_buffer *src)
 {
 	struct gk_vc1_slot *cur = &vc->slot[slot_idx];
 	struct histb_vc1_display_plan plan;
@@ -1097,15 +827,36 @@ static void gk_vc1_commit_frame(struct gk_vdec_vc1 *vc,
 			 pic->ptype != HISTB_VC1_PICTURE_BI_HW;
 	bool first_anchor = vc->ref[1] < 0;
 
-	cur->ts = ts;
+	/* The first OUTPUT owns the frame metadata through display reorder. */
+	if (pic->is_second_field) {
+		gk_vc1_reset_field(vc);
+	} else {
+		cur->ts = src->vb2_buf.timestamp;
+		cur->ts_flags = src->flags & (V4L2_BUF_FLAG_TIMECODE |
+					      V4L2_BUF_FLAG_TSTAMP_SRC_MASK);
+		cur->timecode = src->flags & V4L2_BUF_FLAG_TIMECODE ?
+				src->timecode : (struct v4l2_timecode) { };
+		cur->field = V4L2_FIELD_NONE;
+		if (pic->fcm != HISTB_VC1_PROGRESSIVE)
+			cur->field = pic->top_field_first ? V4L2_FIELD_INTERLACED_TB :
+							   V4L2_FIELD_INTERLACED_BT;
+		if (pic->fcm == HISTB_VC1_FIELD_INTERLACED) {
+			vc->field_slot = slot_idx;
+			return;
+		}
+	}
+
 	cur->ptype = pic->ptype;
 	cur->fcm = pic->fcm;
 	cur->halfpel = vc->pending_halfpel;
 	cur->range_reduction = pic->range_reduction;
 	cur->res_pic = pic->res_pic;
+	if (vc->annex_l && pic->coded_width && pic->coded_height) {
+		cur->coded_width = pic->coded_width;
+		cur->coded_height = pic->coded_height;
+	}
 	cur->ref_dist = pic->ref_dist;
 	cur->range_entry = vc->entry;
-	cur->valid = true;
 
 	if (is_anchor) {
 		if (vc->ref[1] >= 0) {
@@ -1126,76 +877,29 @@ static void gk_vc1_commit_frame(struct gk_vdec_vc1 *vc,
 				    0, &plan)) {
 		if (plan.current_before_pending) {
 			if (plan.release_current)
-				gk_vc1_queue_display(vc, slot_idx);
+				gk_vc1_queue_display(ctx, vc, slot_idx);
 			if (plan.release_pending && vc->pending_disp >= 0) {
-				gk_vc1_queue_display(vc, vc->pending_disp);
+				gk_vc1_queue_display(ctx, vc, vc->pending_disp);
 				vc->pending_disp = -1;
 			}
 		} else {
 			if (plan.release_pending && vc->pending_disp >= 0) {
-				gk_vc1_queue_display(vc, vc->pending_disp);
+				gk_vc1_queue_display(ctx, vc, vc->pending_disp);
 				vc->pending_disp = -1;
 			}
 			if (plan.release_current)
-				gk_vc1_queue_display(vc, slot_idx);
+				gk_vc1_queue_display(ctx, vc, slot_idx);
 		}
 		if (plan.hold_current)
 			vc->pending_disp = slot_idx;
 	} else {
-		gk_vc1_queue_display(vc, slot_idx);
+		gk_vc1_queue_display(ctx, vc, slot_idx);
 	}
 }
 
-static void gk_vc1_set_smp_headers(struct gk_vdec_vc1 *vc,
-				   const struct histb_vc1_smp_sequence *smp)
-{
-	memset(&vc->sequence, 0, sizeof(vc->sequence));
-	vc->sequence.max_coded_width = smp->coded_width;
-	vc->sequence.max_coded_height = smp->coded_height;
-	vc->sequence.display_width = smp->coded_width;
-	vc->sequence.display_height = smp->coded_height;
-
-	memset(&vc->entry, 0, sizeof(vc->entry));
-	vc->entry.loopfilter = smp->loopfilter;
-	vc->entry.fast_uv_mc = smp->fast_uv_mc;
-	vc->entry.extended_mv = smp->extended_mv;
-	vc->entry.dquant = smp->dquant;
-	vc->entry.variable_transform = smp->variable_transform;
-	vc->entry.overlap = smp->overlap;
-	vc->entry.quantizer_mode = smp->quantizer_mode;
-	vc->entry.coded_width = smp->coded_width;
-	vc->entry.coded_height = smp->coded_height;
-	vc->sequence_valid = true;
-	vc->entry_valid = true;
-}
-
-static int gk_vc1_copy_source(struct gk_vdec_ctx *ctx,
-			      struct vb2_v4l2_buffer *src, u32 *size)
-{
-	u32 payload = vb2_get_plane_payload(&src->vb2_buf, 0);
-	u32 offset = src->vb2_buf.planes[0].data_offset;
-	const u8 *data;
-	int ret;
-
-	if (offset > payload || payload - offset > GK_VC1_MAX_BYTES)
-		return -EINVAL;
-	*size = payload - offset;
-	if (!*size)
-		return 0;
-	data = vb2_plane_vaddr(&src->vb2_buf, 0);
-	if (!data)
-		return -EFAULT;
-	ret = gk_vdec_ensure_bitstream(ctx, *size + GK_VDEC_STREAM_GUARD, 0);
-	if (ret)
-		return ret;
-	memcpy(ctx->bitstream.cpu, data + offset, *size);
-	memset(ctx->bitstream.cpu + *size, 0, GK_VDEC_STREAM_GUARD);
-	gk_vdec_dma_sync_for_device(ctx->vdec, &ctx->bitstream);
-	return 0;
-}
 
 static int gk_vc1_decode_smp_au(struct gk_vdec_ctx *ctx, struct gk_vdec_vc1 *vc,
-				u32 payload, u64 ts)
+				u32 payload, const struct vb2_v4l2_buffer *src)
 {
 	struct histb_vc1_bpd_layout layout = { };
 	struct histb_vc1_bpd_result bpd_result;
@@ -1224,14 +928,31 @@ static int gk_vc1_decode_smp_au(struct gk_vdec_ctx *ctx, struct gk_vdec_vc1 *vc,
 		ret = gk_vc1_result_to_errno(pret);
 		if (ret)
 			return ret;
-		vc->smp = smp;
-		vc->smp_valid = true;
-		vc->smp_res_pic = 0;
-		vc->smp_rounding = 0;
-		gk_vc1_set_smp_headers(vc, &smp);
+		if (!gk_vc1_dims_valid(smp.coded_width, smp.coded_height))
+			return -EOPNOTSUPP;
+		{
+			unsigned long flags;
+
+			vc->smp = smp;
+			vc->smp_res_pic = 0;
+			vc->smp_rounding = 0;
+			spin_lock_irqsave(&ctx->state_lock, flags);
+			vc->smp_valid = true;
+			spin_unlock_irqrestore(&ctx->state_lock, flags);
+		}
+		gk_vc1_set_smp_headers(ctx, vc, &smp);
 		gk_vc1_set_geometry(ctx, vc, smp.coded_width, smp.coded_height,
-				    smp.coded_width, smp.coded_height);
+				    smp.coded_width, smp.coded_height, NULL);
 		return 0;
+	}
+
+	if (!gk_vdec_sf_capture_ready(ctx, &vc->sf)) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&ctx->state_lock, flags);
+		vc->au_paused = true;
+		spin_unlock_irqrestore(&ctx->state_lock, flags);
+		return -EAGAIN;
 	}
 
 	for (i = 0; i < HISTB_VC1_BPD_PLANES; i++)
@@ -1259,10 +980,13 @@ static int gk_vc1_decode_smp_au(struct gk_vdec_ctx *ctx, struct gk_vdec_vc1 *vc,
 		return -EOPNOTSUPP;
 	if (vc->need_intra && picture.ptype != HISTB_VC1_PICTURE_I)
 		return -EINVAL;
-	if (picture.ptype == HISTB_VC1_PICTURE_P && vc->ref[1] < 0)
+	if (picture.ptype == HISTB_VC1_PICTURE_P &&
+	    (vc->ref[1] < 0 || vc->slot[vc->ref[1]].res_pic != picture.res_pic))
 		return -EINVAL;
 	if (picture.ptype == HISTB_VC1_PICTURE_B &&
-	    (vc->ref[0] < 0 || vc->ref[1] < 0))
+	    (vc->ref[0] < 0 || vc->ref[1] < 0 ||
+	     vc->slot[vc->ref[0]].res_pic != picture.res_pic ||
+	     vc->slot[vc->ref[1]].res_pic != picture.res_pic))
 		return -EINVAL;
 
 	slot_idx = gk_vc1_alloc_slot(vc);
@@ -1274,16 +998,19 @@ static int gk_vc1_decode_smp_au(struct gk_vdec_ctx *ctx, struct gk_vdec_vc1 *vc,
 				 vc->smp.coded_height);
 	if (ret)
 		return ret;
+	cur->fb.decode_error = false;
 
 	if (picture.skipped) {
 		if (vc->ref[1] < 0)
 			return -EINVAL;
-		memcpy(cur->fb.recon.cpu, vc->slot[vc->ref[1]].fb.recon.cpu,
-		       min(cur->fb.recon.size, vc->slot[vc->ref[1]].fb.recon.size));
-		gk_vdec_dma_sync_for_device(ctx->vdec, &cur->fb.recon);
+		cur->fb.decode_error |= vc->slot[vc->ref[1]].fb.decode_error;
+		ret = gk_vdec_mdma_copy_frame(ctx, &cur->fb,
+					      &vc->slot[vc->ref[1]].fb, 4U, 0U);
+		if (ret)
+			return ret;
 		vc->pending_earlier_intensity = vc->slot[vc->ref[1]].intensity;
 		vc->pending_halfpel = vc->slot[vc->ref[1]].halfpel;
-		gk_vc1_commit_frame(vc, &picture, (s8)slot_idx, ts);
+		gk_vc1_finish_picture(ctx, vc, &picture, (s8)slot_idx, src);
 		return 0;
 	}
 
@@ -1339,24 +1066,186 @@ static int gk_vc1_decode_smp_au(struct gk_vdec_ctx *ctx, struct gk_vdec_vc1 *vc,
 	gk_vdec_dma_sync_for_device(ctx->vdec, &cur->fb.recon);
 	ctx->job_inner_ram = false;
 	ctx->job_total_units = (u32)mb_w * mb_h;
+	{
+		struct gk_vdec_frame_buf *repair_ref = NULL;
+
+		if (vc->ref[1] >= 0 &&
+		    vc->slot[vc->ref[1]].res_pic == picture.res_pic)
+			repair_ref = &vc->slot[vc->ref[1]].fb;
+		else if (vc->ref[0] >= 0 &&
+			 vc->slot[vc->ref[0]].res_pic == picture.res_pic)
+			repair_ref = &vc->slot[vc->ref[0]].fb;
+		gk_vdec_set_job_repair(ctx, &cur->fb, repair_ref,
+				       mb_w, mb_h, 4U, 0U);
+	}
 	ret = gk_vdec_hw_submit(ctx->vdec, ctx->down_msg.dma, false, &hw_res);
-	if (!ret)
+	if (!ret && hw_res.needs_repair)
+		ret = gk_vdec_mdma_repair(ctx, &hw_res);
+	else if (!ret)
 		ret = gk_vc1_check_report(ctx, &hw_res);
 	if (ret)
 		return ret;
 
-	gk_vc1_commit_frame(vc, &picture, (s8)slot_idx, ts);
+	gk_vc1_finish_picture(ctx, vc, &picture, (s8)slot_idx, src);
 	return 0;
 }
 
+static int gk_vc1_handle_adv_entry_point(struct gk_vdec_ctx *ctx,
+					 struct gk_vdec_vc1 *vc,
+					 const struct histb_vc1_unit *unit,
+					 const struct histb_vc1_sequence *parsed_seq,
+					 bool *have_parsed_seq, int *slot_idx)
+{
+	const struct histb_vc1_sequence *seq =
+		*have_parsed_seq ? parsed_seq : &vc->sequence;
+	struct histb_vc1_entry_point parsed_entry;
+	struct gk_vc1_view_storage storage;
+	unsigned long flags;
+	u16 disp_w, disp_h;
+	bool geom_changed;
+	int pret, ret;
+
+	if (!*have_parsed_seq && !vc->sequence_valid)
+		return -EINVAL;
+
+	ret = gk_vc1_open_view(ctx->bitstream.cpu + unit->payload_offset,
+			       unit->payload_size, &storage);
+	if (ret)
+		return ret;
+	pret = histb_vc1_parse_entry_point_view(&storage.view, seq,
+						&parsed_entry);
+	gk_vc1_close_view(&storage);
+	if (pret)
+		return gk_vc1_result_to_errno(pret);
+	if (!gk_vc1_dims_valid(parsed_entry.coded_width,
+			       parsed_entry.coded_height))
+		return -EOPNOTSUPP;
+
+	disp_w = min_t(u16, seq->display_width ?: parsed_entry.coded_width,
+		       parsed_entry.coded_width);
+	disp_h = min_t(u16, seq->display_height ?: parsed_entry.coded_height,
+		       parsed_entry.coded_height);
+	geom_changed = gk_vdec_sf_geom_changed(
+		ctx, &vc->sf,
+		ALIGN(parsed_entry.coded_width, 16U),
+		ALIGN(parsed_entry.coded_height, 16U),
+		disp_w, disp_h, false, NULL, NULL, NULL);
+	if (geom_changed && (vc->out_count > 0 || vc->pending_disp >= 0)) {
+		vc->pending_seq = *seq;
+		vc->pending_entry = parsed_entry;
+		vc->has_pending_entry = true;
+		spin_lock_irqsave(&ctx->state_lock, flags);
+		vc->sf.reorder = true;
+		spin_unlock_irqrestore(&ctx->state_lock, flags);
+		return -EAGAIN;
+	}
+	if (*have_parsed_seq) {
+		vc->sequence = *parsed_seq;
+		*have_parsed_seq = false;
+	}
+	vc->entry = parsed_entry;
+	gk_vc1_reset_field(vc);
+	*slot_idx = -1;
+	spin_lock_irqsave(&ctx->state_lock, flags);
+	vc->sequence_valid = true;
+	vc->entry_valid = true;
+	spin_unlock_irqrestore(&ctx->state_lock, flags);
+
+	disp_w = min_t(u16, vc->sequence.display_width ?: vc->entry.coded_width,
+		       vc->entry.coded_width);
+	disp_h = min_t(u16, vc->sequence.display_height ?: vc->entry.coded_height,
+		       vc->entry.coded_height);
+	gk_vc1_set_geometry(ctx, vc, vc->entry.coded_width,
+			    vc->entry.coded_height, disp_w, disp_h, NULL);
+	return 0;
+}
+
+static int gk_vc1_submit_adv_pic(struct gk_vdec_ctx *ctx,
+				 struct gk_vdec_vc1 *vc,
+				 const struct histb_vc1_parsed_picture *picture,
+				 struct gk_vc1_slot *cur,
+				 struct histb_vc1_slice_part *parts,
+				 u32 part_count,
+				 struct histb_vc1_slice *slices,
+				 u32 au_bytes, bool field_picture)
+{
+	struct histb_vc1_slice_msg *slice_msgs;
+	struct gk_vdec_hw_result hw_res;
+	u16 mb_w = DIV_ROUND_UP(vc->entry.coded_width, 16U);
+	u16 mb_h = DIV_ROUND_UP(vc->entry.coded_height, 16U);
+	u32 frame_mb_h = mb_h;
+	u8 pic_struct = field_picture ? (picture->current_parity ? 2U : 1U) : 0U;
+	dma_addr_t slice_dma;
+	u32 stream_base;
+	int pret, ret;
+
+	if (field_picture)
+		mb_h = DIV_ROUND_UP(mb_h, 2U);
+
+	if (picture->skipped) {
+		if (vc->ref[1] < 0)
+			return -EINVAL;
+		cur->fb.decode_error |= vc->slot[vc->ref[1]].fb.decode_error;
+		ret = gk_vdec_mdma_copy_frame(ctx, &cur->fb,
+					      &vc->slot[vc->ref[1]].fb,
+					      4U, 0U);
+		if (ret)
+			return ret;
+		vc->pending_earlier_intensity = vc->slot[vc->ref[1]].intensity;
+		vc->pending_halfpel = vc->slot[vc->ref[1]].halfpel;
+		return 0;
+	}
+
+	ret = gk_vc1_stage_slices(ctx, vc, au_bytes, parts, part_count);
+	if (ret)
+		return ret;
+	pret = histb_vc1_finalize_slices(parts, part_count, mb_w, mb_h,
+					 slices, HISTB_VC1_MAX_SLICES);
+	if (pret)
+		return gk_vc1_result_to_errno(pret);
+
+	slice_dma = ctx->down_msg.dma + GK_VDEC_DOWN_SLICE_OFF;
+	slice_msgs = ctx->down_msg.cpu + GK_VDEC_DOWN_SLICE_OFF;
+	pret = histb_vc1_build_slice_messages(slices, part_count, mb_w, mb_h,
+					      lower_32_bits(slice_dma),
+					      slice_msgs, HISTB_VC1_MAX_SLICES,
+					      &stream_base);
+	if (pret)
+		return gk_vc1_result_to_errno(pret);
+	histb_vc1_encode_v5r6_slice_messages(slice_msgs, part_count);
+
+	ret = gk_vc1_prepare_intensity(vc, picture);
+	if (ret)
+		return ret;
+	ret = gk_vc1_write_down(ctx, vc, picture, cur, part_count, stream_base);
+	if (ret)
+		return ret;
+
+	gk_vdec_dma_sync_for_device(ctx->vdec, &cur->fb.recon);
+	ctx->job_inner_ram = false;
+	ctx->job_total_units = (u32)mb_w * mb_h;
+	gk_vdec_set_job_repair(ctx, &cur->fb,
+			       vc->ref[1] >= 0 ? &vc->slot[vc->ref[1]].fb :
+			       vc->ref[0] >= 0 ? &vc->slot[vc->ref[0]].fb : NULL,
+			       mb_w, frame_mb_h, 4U, pic_struct);
+	ret = gk_vdec_hw_submit(ctx->vdec, ctx->down_msg.dma, false, &hw_res);
+	if (!ret && hw_res.needs_repair)
+		ret = gk_vdec_mdma_repair(ctx, &hw_res);
+	else if (!ret)
+		ret = gk_vc1_check_report(ctx, &hw_res);
+	return ret;
+}
+
 static int gk_vc1_decode_adv_au(struct gk_vdec_ctx *ctx, struct gk_vdec_vc1 *vc,
-				u32 au_bytes, u64 ts)
+				u32 au_bytes, const struct vb2_v4l2_buffer *src)
 {
 	struct histb_vc1_bpd_layout layout = { };
 	struct histb_vc1_slice_part *parts = NULL;
 	struct histb_vc1_slice *slices = NULL;
 	struct histb_vc1_unit unit;
+	struct histb_vc1_sequence parsed_seq;
 	struct gk_vc1_view_storage storage;
+	bool have_parsed_seq = false;
 	u32 cursor = 0;
 	int slot_idx = -1;
 	unsigned int i;
@@ -1375,17 +1264,14 @@ static int gk_vc1_decode_adv_au(struct gk_vdec_ctx *ctx, struct gk_vdec_vc1 *vc,
 
 	while (cursor < au_bytes) {
 		struct histb_vc1_parsed_picture picture;
-		struct histb_vc1_slice_msg *slice_msgs;
-		struct gk_vdec_hw_result hw_res;
 		struct gk_vc1_slot *cur;
 		bool field_picture = false;
 		bool second_field = vc->field_txn.state ==
 			HISTB_VC1_FIELD_TXN_FIRST_COMPLETE;
 		bool field_current_ref;
 		u8 field_index = 0;
-		u32 part_count = 0, next_offset, stream_base;
-		u16 mb_w, mb_h, disp_w, disp_h;
-		dma_addr_t slice_dma;
+		u32 part_count = 0, next_offset;
+		u16 disp_w, disp_h;
 
 		pret = histb_vc1_next_unit(ctx->bitstream.cpu, au_bytes,
 					   &cursor, &unit);
@@ -1396,57 +1282,38 @@ static int gk_vc1_decode_adv_au(struct gk_vdec_ctx *ctx, struct gk_vdec_vc1 *vc,
 
 		switch (unit.type) {
 		case HISTB_VC1_CODE_SEQUENCE:
-			memset(&vc->entry, 0, sizeof(vc->entry));
-			vc->entry_valid = false;
 			ret = gk_vc1_open_view(
 				ctx->bitstream.cpu + unit.payload_offset,
 				unit.payload_size, &storage);
 			if (ret)
 				goto out;
 			pret = histb_vc1_parse_sequence_view(&storage.view,
-							     &vc->sequence);
+							     &parsed_seq);
 			gk_vc1_close_view(&storage);
 			if (pret) {
 				ret = gk_vc1_result_to_errno(pret);
 				goto out;
 			}
-			vc->sequence_valid = true;
-			continue;
-
-		case HISTB_VC1_CODE_ENTRY_POINT: {
-			struct histb_vc1_entry_point parsed_entry;
-
-			if (!vc->sequence_valid) {
-				ret = -EINVAL;
+			if (!gk_vc1_dims_valid(parsed_seq.max_coded_width,
+					       parsed_seq.max_coded_height)) {
+				ret = -EOPNOTSUPP;
 				goto out;
 			}
-			ret = gk_vc1_open_view(
-				ctx->bitstream.cpu + unit.payload_offset,
-				unit.payload_size, &storage);
+			have_parsed_seq = true;
+			continue;
+
+		case HISTB_VC1_CODE_ENTRY_POINT:
+			ret = gk_vc1_handle_adv_entry_point(ctx, vc, &unit,
+							    &parsed_seq,
+							    &have_parsed_seq,
+							    &slot_idx);
 			if (ret)
 				goto out;
-			pret = histb_vc1_parse_entry_point_view(
-				&storage.view, &vc->sequence, &parsed_entry);
-			gk_vc1_close_view(&storage);
-			if (pret) {
-				ret = gk_vc1_result_to_errno(pret);
-				goto out;
-			}
-			vc->entry = parsed_entry;
-			vc->entry_valid = true;
-			disp_w = min_t(u16,
-				       vc->sequence.display_width ?: vc->entry.coded_width,
-				       vc->entry.coded_width);
-			disp_h = min_t(u16,
-				       vc->sequence.display_height ?: vc->entry.coded_height,
-				       vc->entry.coded_height);
-			gk_vc1_set_geometry(ctx, vc, vc->entry.coded_width,
-					    vc->entry.coded_height,
-					    disp_w, disp_h);
 			continue;
-		}
 
 		case HISTB_VC1_CODE_END_OF_SEQUENCE:
+			gk_vc1_reset_field(vc);
+			gk_vdec_sf_start_eos(ctx, &vc->sf);
 			ret = 0;
 			goto out;
 
@@ -1458,8 +1325,18 @@ static int gk_vc1_decode_adv_au(struct gk_vdec_ctx *ctx, struct gk_vdec_vc1 *vc,
 				ret = -EINVAL;
 				goto out;
 			}
+			if (!gk_vdec_sf_capture_ready(ctx, &vc->sf)) {
+				unsigned long flags;
+
+				spin_lock_irqsave(&ctx->state_lock, flags);
+				vc->au_paused = true;
+				spin_unlock_irqrestore(&ctx->state_lock, flags);
+				ret = -EAGAIN;
+				goto out;
+			}
+			gk_vc1_reset_field(vc);
+			slot_idx = -1;
 			if (vc->sequence.interlace) {
-				histb_vc1_field_transaction_reset(&vc->field_txn);
 				ret = gk_vc1_parse_field_picture_unit(
 					ctx, vc, &unit, &vc->sequence,
 					&vc->entry, &layout, false,
@@ -1481,11 +1358,23 @@ static int gk_vc1_decode_adv_au(struct gk_vdec_ctx *ctx, struct gk_vdec_vc1 *vc,
 			break;
 
 		case HISTB_VC1_CODE_FIELD:
-			if (!vc->entry_valid || !second_field) {
+			if (!vc->entry_valid || !second_field ||
+			    vc->field_slot < 0 ||
+			    vc->field_slot >= (s8)GK_VC1_SLOTS) {
 				ret = -EINVAL;
 				goto out;
 			}
+			if (!gk_vdec_sf_capture_ready(ctx, &vc->sf)) {
+				unsigned long flags;
+
+				spin_lock_irqsave(&ctx->state_lock, flags);
+				vc->au_paused = true;
+				spin_unlock_irqrestore(&ctx->state_lock, flags);
+				ret = -EAGAIN;
+				goto out;
+			}
 			field_index = 1;
+			slot_idx = vc->field_slot;
 			ret = gk_vc1_parse_field_picture_unit(
 				ctx, vc, &unit, &vc->sequence, &vc->entry,
 				&layout, true, &vc->field_txn);
@@ -1537,6 +1426,8 @@ static int gk_vc1_decode_adv_au(struct gk_vdec_ctx *ctx, struct gk_vdec_vc1 *vc,
 					 disp_w, disp_h);
 		if (ret)
 			goto out;
+		if (!field_index)
+			cur->fb.decode_error = false;
 
 		next_offset = cursor;
 		if (!picture.skipped) {
@@ -1554,14 +1445,11 @@ static int gk_vc1_decode_adv_au(struct gk_vdec_ctx *ctx, struct gk_vdec_vc1 *vc,
 
 			pret = histb_vc1_next_unit(ctx->bitstream.cpu, au_bytes,
 						   &scan, &unit);
-			if (pret)
+			if (pret || unit.type != HISTB_VC1_CODE_SLICE)
 				break;
-			if (unit.type != HISTB_VC1_CODE_SLICE) {
-				if (unit.type == HISTB_VC1_CODE_END_OF_SEQUENCE)
-					next_offset = au_bytes;
-				break;
-			}
-			if (picture.skipped || part_count >= HISTB_VC1_MAX_SLICES) {
+			if (picture.skipped ||
+			    part_count >= min_t(u32, HISTB_VC1_MAX_SLICES,
+						GK_VDEC_MAX_UP_REPORTS)) {
 				ret = -EINVAL;
 				goto out;
 			}
@@ -1590,190 +1478,53 @@ static int gk_vc1_decode_adv_au(struct gk_vdec_ctx *ctx, struct gk_vdec_vc1 *vc,
 		}
 		cursor = next_offset;
 
-		mb_w = DIV_ROUND_UP(vc->entry.coded_width, 16U);
-		mb_h = DIV_ROUND_UP(vc->entry.coded_height, 16U);
-		if (field_picture)
-			mb_h = DIV_ROUND_UP(mb_h, 2U);
+		ret = gk_vc1_submit_adv_pic(ctx, vc, &picture, cur, parts,
+					    part_count, slices, au_bytes,
+					    field_picture);
+		if (ret)
+			goto out;
 
-		if (picture.skipped) {
-			if (vc->ref[1] < 0) {
-				ret = -EINVAL;
-				goto out;
-			}
-			memcpy(cur->fb.recon.cpu,
-			       vc->slot[vc->ref[1]].fb.recon.cpu,
-			       min(cur->fb.recon.size,
-				   vc->slot[vc->ref[1]].fb.recon.size));
-			gk_vdec_dma_sync_for_device(ctx->vdec, &cur->fb.recon);
-			vc->pending_earlier_intensity =
-				vc->slot[vc->ref[1]].intensity;
-			vc->pending_halfpel = vc->slot[vc->ref[1]].halfpel;
-		} else {
-			ret = gk_vc1_stage_slices(ctx, vc, au_bytes, parts,
-						  part_count);
-			if (ret)
-				goto out;
-			pret = histb_vc1_finalize_slices(parts, part_count,
-							 mb_w, mb_h, slices,
-							 HISTB_VC1_MAX_SLICES);
-			if (pret) {
-				ret = gk_vc1_result_to_errno(pret);
-				goto out;
-			}
-			slice_dma = ctx->down_msg.dma + GK_VDEC_DOWN_SLICE_OFF;
-			slice_msgs = ctx->down_msg.cpu + GK_VDEC_DOWN_SLICE_OFF;
-			pret = histb_vc1_build_slice_messages(
-				slices, part_count, mb_w, mb_h,
-				lower_32_bits(slice_dma), slice_msgs,
-				HISTB_VC1_MAX_SLICES, &stream_base);
-			if (pret) {
-				ret = gk_vc1_result_to_errno(pret);
-				goto out;
-			}
-			histb_vc1_encode_v5r6_slice_messages(slice_msgs,
-							     part_count);
-
-			ret = gk_vc1_prepare_intensity(vc, &picture);
-			if (ret)
-				goto out;
-			ret = gk_vc1_write_down(ctx, vc, &picture, cur,
-						part_count, stream_base);
-			if (ret)
-				goto out;
-
-			gk_vdec_dma_sync_for_device(ctx->vdec, &cur->fb.recon);
-			ctx->job_inner_ram = false;
-			ctx->job_total_units = (u32)mb_w * mb_h;
-			ret = gk_vdec_hw_submit(ctx->vdec, ctx->down_msg.dma,
-						false, &hw_res);
-			if (!ret)
-				ret = gk_vc1_check_report(ctx, &hw_res);
-			if (ret)
-				goto out;
-		}
-
-		if (field_picture && !field_index) {
-			/* Wait for second field into the same slot. */
-			continue;
-		}
-		if (field_picture)
-			histb_vc1_field_transaction_reset(&vc->field_txn);
-		gk_vc1_commit_frame(vc, &picture, (s8)slot_idx, ts);
+		gk_vc1_finish_picture(ctx, vc, &picture, (s8)slot_idx, src);
 		slot_idx = -1;
 	}
 
+	if (have_parsed_seq) {
+		unsigned long flags;
+
+		if (vc->sf.seq_valid &&
+		    (vc->sf.coded_width != ALIGN(parsed_seq.max_coded_width, 16U) ||
+		     vc->sf.coded_height != ALIGN(parsed_seq.max_coded_height, 16U)) &&
+		    (vc->out_count > 0 || vc->pending_disp >= 0)) {
+			spin_lock_irqsave(&ctx->state_lock, flags);
+			vc->sf.reorder = true;
+			spin_unlock_irqrestore(&ctx->state_lock, flags);
+			ret = -EAGAIN;
+			goto out;
+		}
+		vc->sequence = parsed_seq;
+		memset(&vc->entry, 0, sizeof(vc->entry));
+		gk_vc1_reset_field(vc);
+		spin_lock_irqsave(&ctx->state_lock, flags);
+		vc->sequence_valid = true;
+		vc->entry_valid = false;
+		spin_unlock_irqrestore(&ctx->state_lock, flags);
+	}
+
 out:
+	if (ret && ret != -EAGAIN)
+		gk_vc1_reset_field(vc);
 	kfree(slices);
 	kfree(parts);
 	return ret;
 }
 
-int gk_vdec_vc1_alloc(struct gk_vdec_ctx *ctx)
-{
-	struct gk_vdec_vc1 *vc;
-	int ret;
-
-	if (ctx->vc1)
-		return 0;
-	vc = kzalloc(sizeof(*vc), GFP_KERNEL);
-	if (!vc)
-		return -ENOMEM;
-	mutex_init(&vc->lock);
-	vc->ref[0] = -1;
-	vc->ref[1] = -1;
-	vc->pending_disp = -1;
-	vc->need_intra = true;
-	vc->annex_l = ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VC1_ANNEX_L;
-	ctx->vc1 = vc;
-
-	ret = gk_vdec_dma_alloc(ctx->vdec, &vc->bpd, GK_VC1_BPD_SIZE, false);
-	if (ret)
-		goto err;
-	ret = gk_vdec_dma_alloc(ctx->vdec, &vc->intensity,
-				sizeof(struct histb_vc1_intensity_work), false);
-	if (ret)
-		goto err;
-	return 0;
-err:
-	gk_vdec_vc1_free(ctx);
-	return ret;
-}
-
-void gk_vdec_vc1_free(struct gk_vdec_ctx *ctx)
-{
-	struct gk_vdec_vc1 *vc = ctx->vc1;
-
-	if (!vc)
-		return;
-	gk_vc1_free_slots(ctx, vc);
-	gk_vdec_dma_free(ctx->vdec, &vc->stage);
-	gk_vdec_dma_free(ctx->vdec, &vc->intensity);
-	gk_vdec_dma_free(ctx->vdec, &vc->bpd);
-	kfree(vc);
-	ctx->vc1 = NULL;
-}
-
-void gk_vdec_vc1_set_capture_configured(struct gk_vdec_ctx *ctx)
-{
-	if (ctx->vc1)
-		ctx->vc1->capture_configured = true;
-}
-
-void gk_vdec_vc1_start_streaming(struct gk_vdec_ctx *ctx, bool output)
-{
-	struct gk_vdec_vc1 *vc = ctx->vc1;
-
-	if (!vc)
-		return;
-	mutex_lock(&vc->lock);
-	if (output) {
-		vc->annex_l = ctx->src_fmt.pixelformat ==
-			V4L2_PIX_FMT_VC1_ANNEX_L;
-	} else {
-		vc->cap_width = ctx->dst_fmt.width;
-		vc->cap_height = ctx->dst_fmt.height;
-		if (vc->cap_width == vc->display_width &&
-		    vc->cap_height == vc->display_height)
-			vc->capture_configured = true;
-	}
-	mutex_unlock(&vc->lock);
-}
-
-void gk_vdec_vc1_stop_streaming(struct gk_vdec_ctx *ctx, bool output)
-{
-	struct gk_vdec_vc1 *vc = ctx->vc1;
-
-	if (!vc)
-		return;
-	mutex_lock(&vc->lock);
-	if (output)
-		gk_vc1_reset_state(ctx, vc);
-	else
-		vc->capture_configured = false;
-	mutex_unlock(&vc->lock);
-}
-
-int gk_vdec_vc1_job_ready(struct gk_vdec_ctx *ctx)
-{
-	struct gk_vdec_vc1 *vc = ctx->vc1;
-	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
-
-	if (!vc || v4l2_m2m_has_stopped(m2m))
-		return 0;
-	if (vc->out_count > 0 || vc->drain)
-		return gk_vc1_capture_ready(ctx, vc);
-	if (!v4l2_m2m_num_src_bufs_ready(m2m))
-		return 0;
-	if (!vc->sequence_valid && !vc->smp_valid)
-		return 1;
-	return gk_vc1_capture_ready(ctx, vc);
-}
 
 void gk_vdec_vc1_device_run(struct gk_vdec_ctx *ctx)
 {
 	struct gk_vdec_vc1 *vc = ctx->vc1;
 	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
 	struct vb2_v4l2_buffer *src;
+	unsigned long flags;
 	u32 size = 0;
 	int ret = 0;
 
@@ -1788,23 +1539,17 @@ void gk_vdec_vc1_device_run(struct gk_vdec_ctx *ctx)
 		goto finish;
 	}
 
-	if (vc->drain) {
+	if (gk_vdec_sf_draining(&vc->sf)) {
 		struct histb_vc1_display_plan plan;
 
 		if (vc->pending_disp >= 0 &&
 		    !histb_vc1_plan_drain(&vc->disp_state, &plan) &&
 		    plan.release_pending) {
-			gk_vc1_queue_display(vc, vc->pending_disp);
+			gk_vc1_queue_display(ctx, vc, vc->pending_disp);
 			vc->pending_disp = -1;
-			vc->eos_pending_last = vc->eos;
 			gk_vc1_emit_one(ctx, vc);
 		} else {
-			vc->drain = false;
-			if (vc->eos) {
-				v4l2_m2m_mark_stopped(m2m);
-				gk_vdec_complete_empty_last(ctx);
-				vc->eos = false;
-			}
+			gk_vc1_end_drain(ctx, vc, NULL);
 		}
 		goto finish;
 	}
@@ -1816,25 +1561,22 @@ void gk_vdec_vc1_device_run(struct gk_vdec_ctx *ctx)
 	ret = gk_vc1_copy_source(ctx, src, &size);
 	if (!ret && size) {
 		if (vc->annex_l)
-			ret = gk_vc1_decode_smp_au(ctx, vc, size,
-						   src->vb2_buf.timestamp);
+			ret = gk_vc1_decode_smp_au(ctx, vc, size, src);
 		else
-			ret = gk_vc1_decode_adv_au(ctx, vc, size,
-						   src->vb2_buf.timestamp);
+			ret = gk_vc1_decode_adv_au(ctx, vc, size, src);
+		if (ret == -EAGAIN)
+			goto finish;
 	} else if (!ret && !size) {
-		vc->drain = true;
-		vc->eos = true;
+		gk_vdec_sf_start_eos(ctx, &vc->sf);
 	}
 
-	if (v4l2_m2m_is_last_draining_src_buf(m2m, src)) {
-		vc->drain = true;
-		vc->eos = true;
-	}
-	src = v4l2_m2m_src_buf_remove(m2m);
-	src->sequence = ctx->src_seq++;
-	v4l2_m2m_buf_done(src, ret ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
+	spin_lock_irqsave(&ctx->state_lock, flags);
+	vc->au_paused = false;
+	spin_unlock_irqrestore(&ctx->state_lock, flags);
 
-	if (vc->out_count > 0 && gk_vc1_capture_ready(ctx, vc))
+	gk_vdec_sf_finish_src(ctx, &vc->sf, src, ret);
+
+	if (vc->out_count > 0 && gk_vdec_sf_capture_ready(ctx, &vc->sf))
 		gk_vc1_emit_one(ctx, vc);
 
 finish:
@@ -1842,44 +1584,3 @@ finish:
 	v4l2_m2m_job_finish(ctx->vdec->m2m_dev, m2m);
 }
 
-int gk_vdec_vc1_decoder_cmd(struct gk_vdec_ctx *ctx,
-			    struct v4l2_decoder_cmd *dc)
-{
-	struct gk_vdec_vc1 *vc = ctx->vc1;
-	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
-	bool kick = false;
-	int ret = 0;
-
-	if (!vc)
-		return -EINVAL;
-	mutex_lock(&vc->lock);
-	if (dc->cmd == V4L2_DEC_CMD_START) {
-		if (m2m->is_draining && !v4l2_m2m_has_stopped(m2m))
-			ret = -EBUSY;
-		else {
-			v4l2_m2m_clear_state(m2m);
-			vb2_clear_last_buffer_dequeued(v4l2_m2m_get_dst_vq(m2m));
-			vc->drain = false;
-			vc->eos = false;
-			vc->eos_pending_last = false;
-		}
-	} else if (dc->cmd == V4L2_DEC_CMD_STOP) {
-		if (m2m->is_draining)
-			ret = -EBUSY;
-		else {
-			m2m->last_src_buf = v4l2_m2m_last_src_buf(m2m);
-			m2m->is_draining = true;
-			if (!m2m->last_src_buf) {
-				vc->drain = true;
-				vc->eos = true;
-				kick = true;
-			}
-		}
-	} else {
-		ret = -EINVAL;
-	}
-	mutex_unlock(&vc->lock);
-	if (kick)
-		v4l2_m2m_try_schedule(m2m);
-	return ret;
-}

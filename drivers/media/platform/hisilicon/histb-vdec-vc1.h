@@ -568,6 +568,9 @@ int histb_vc1_validate_entry_range_transition(
 			const struct histb_vc1_entry_point *previous,
 			const struct histb_vc1_entry_point *current_entry);
 /* data must hold stride * (height + height / 2) writable NV12 bytes. */
+int histb_vc1_range_map_nv12_planes(__u8 *y_plane, __u8 *uv_plane,
+				    __u32 stride, __u16 width, __u16 height,
+				    const struct histb_vc1_entry_point *entry);
 int histb_vc1_range_map_nv12(__u8 *data, __u32 stride, __u16 width,
 			      __u16 height,
 			      const struct histb_vc1_entry_point *entry);

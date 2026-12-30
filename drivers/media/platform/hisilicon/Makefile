@@ -5,11 +5,13 @@ obj-$(CONFIG_VIDEO_HISTB_VPSS) += histb-vpss.o
 histb-vpss-y := histb-vpss-core.o histb-vpss-cv200.o histb-vpss-tables.o \
 		histb-vpss-gk6323.o histb-vpss-gk6323-pq.o \
 		histb-vpss-gk6323-lchdr.o histb-vpss-mcdi.o histb-vpss-m2m.o
+obj-$(CONFIG_VIDEO_HISTB_VDEC_PARSER) += histb-vdec-parser.o
+histb-vdec-parser-y := histb-vdec-mpeg1.o histb-vdec-mpeg4.o histb-vdec-vc1.o \
+		       histb-vdec-vp6.o
 obj-$(CONFIG_VIDEO_HISTB_VDEC) += histb-vdec.o
 histb-vdec-y := histb-vdec-core.o histb-vdec-tables.o histb-vdec-v5r6.o \
-		histb-vdec-avs2.o histb-vdec-mpeg1.o histb-vdec-mpeg4.o \
-		histb-vdec-vc1.o histb-vdec-mvc.o histb-vdec-mvc-ingress.o \
-		histb-vdec-vp6.o histb-vdec-rv.o
+		histb-vdec-avs2.o histb-vdec-mvc.o histb-vdec-mvc-ingress.o \
+		histb-vdec-rv.o
 obj-$(CONFIG_VIDEO_GK6323_VDEC) += gk-vdec/
 obj-$(CONFIG_VIDEO_HISTB_VENC) += histb-venc.o
 histb-venc-y := histb-venc-core.o histb-venc-rc.o histb-venc-v500.o \

@@ -4,6 +4,7 @@
  * hardware BPD configuration, and VDH message serializer.
  */
 
+#include <linux/export.h>
 #include "histb-vdec-vc1.h"
 
 #define VC1_BPD_AXI_CFG		0x00000330U
@@ -81,35 +82,53 @@ int histb_vc1_validate_entry_range_transition(
 		return HISTB_VC1_INVALID;
 	return HISTB_VC1_OK;
 }
+EXPORT_SYMBOL_GPL(histb_vc1_validate_entry_range_transition);
+
+int histb_vc1_range_map_nv12_planes(__u8 *y_plane, __u8 *uv_plane,
+				    __u32 stride, __u16 width, __u16 height,
+				    const struct histb_vc1_entry_point *entry)
+{
+	__u32 row, column, chroma_rows, chroma_cols;
+
+	if (!y_plane || !uv_plane || !entry || !width || !height ||
+	    stride < width || !vc1_bool(entry->range_map_y_flag) ||
+	    !vc1_bool(entry->range_map_uv_flag) || entry->range_map_y > 7 ||
+	    entry->range_map_uv > 7 ||
+	    stride > (~0U / (height + ((__u32)height + 1U) / 2U)))
+		return HISTB_VC1_INVALID;
+	if (entry->range_map_y_flag)
+		for (row = 0; row < height; row++)
+			for (column = 0; column < width; column++)
+				y_plane[row * stride + column] =
+					vc1_range_map_sample(
+						y_plane[row * stride + column],
+						entry->range_map_y);
+	if (entry->range_map_uv_flag) {
+		chroma_rows = ((__u32)height + 1U) / 2U;
+		chroma_cols = ((__u32)width + 1U) & ~1U;
+		if (chroma_cols > stride)
+			chroma_cols = stride;
+		for (row = 0; row < chroma_rows; row++)
+			for (column = 0; column < chroma_cols; column++)
+				uv_plane[row * stride + column] =
+					vc1_range_map_sample(
+						uv_plane[row * stride + column],
+						entry->range_map_uv);
+	}
+	return HISTB_VC1_OK;
+}
+EXPORT_SYMBOL_GPL(histb_vc1_range_map_nv12_planes);
 
 int histb_vc1_range_map_nv12(__u8 *data, __u32 stride, __u16 width,
 			      __u16 height,
 			      const struct histb_vc1_entry_point *entry)
 {
-	__u32 row, column, chroma_offset;
-
-	if (!data || !entry || !width || !height || (height & 1) ||
-	    stride < width || !vc1_bool(entry->range_map_y_flag) ||
-	    !vc1_bool(entry->range_map_uv_flag) || entry->range_map_y > 7 ||
-	    entry->range_map_uv > 7 || stride > (~0U / (height + height / 2U)))
+	if (!data || (height & 1))
 		return HISTB_VC1_INVALID;
-	/* Both NV12 planes use 32-bit offsets, including the chroma tail. */
-	chroma_offset = stride * height;
-	if (entry->range_map_y_flag)
-		for (row = 0; row < height; row++)
-			for (column = 0; column < width; column++)
-				data[row * stride + column] = vc1_range_map_sample(
-					data[row * stride + column],
-					entry->range_map_y);
-	if (entry->range_map_uv_flag)
-		for (row = 0; row < height / 2; row++)
-			for (column = 0; column < width; column++)
-				data[chroma_offset + row * stride + column] =
-					vc1_range_map_sample(
-					data[chroma_offset + row * stride + column],
-					entry->range_map_uv);
-	return HISTB_VC1_OK;
+	return histb_vc1_range_map_nv12_planes(data, data + stride * height,
+					       stride, width, height, entry);
 }
+EXPORT_SYMBOL_GPL(histb_vc1_range_map_nv12);
 
 void histb_vc1_intensity_init(struct histb_vc1_intensity_map *map)
 {
@@ -123,6 +142,7 @@ void histb_vc1_intensity_init(struct histb_vc1_intensity_map *map)
 			for (value = 0; value < HISTB_VC1_INTENSITY_VALUES; value++)
 				map->value[parity][component][value] = value;
 }
+EXPORT_SYMBOL_GPL(histb_vc1_intensity_init);
 
 int histb_vc1_intensity_compose(const struct histb_vc1_intensity_map *input,
 				__u8 lum_scale, __u8 lum_shift,
@@ -149,6 +169,7 @@ int histb_vc1_intensity_compose(const struct histb_vc1_intensity_map *input,
 	}
 	return HISTB_VC1_OK;
 }
+EXPORT_SYMBOL_GPL(histb_vc1_intensity_compose);
 
 int histb_vc1_intensity_compose_parity(
 				const struct histb_vc1_intensity_map *input,
@@ -177,6 +198,7 @@ int histb_vc1_intensity_compose_parity(
 	}
 	return HISTB_VC1_OK;
 }
+EXPORT_SYMBOL_GPL(histb_vc1_intensity_compose_parity);
 
 int histb_vc1_pack_intensity_work(
 			__u8 ptype,
@@ -203,6 +225,7 @@ int histb_vc1_pack_intensity_work(
 	}
 	return HISTB_VC1_OK;
 }
+EXPORT_SYMBOL_GPL(histb_vc1_pack_intensity_work);
 
 int histb_vc1_pack_field_intensity_work(
 			__u8 ptype,
@@ -263,6 +286,7 @@ int histb_vc1_picture_halfpel(const struct histb_vc1_parsed_picture *picture,
 	*halfpel = 0;
 	return HISTB_VC1_OK;
 }
+EXPORT_SYMBOL_GPL(histb_vc1_picture_halfpel);
 
 static int vc1_validate_picture(const struct histb_vc1_picture *p)
 {
@@ -421,6 +445,7 @@ int histb_vc1_build_pic_msg(const struct histb_vc1_picture *p,
 	msg->d[63] = p->slice_info_addr;
 	return HISTB_VC1_OK;
 }
+EXPORT_SYMBOL_GPL(histb_vc1_build_pic_msg);
 
 void histb_vc1_encode_v5r6_pic_msg(struct histb_vc1_pic_msg *msg)
 {
@@ -440,6 +465,7 @@ void histb_vc1_encode_v5r6_pic_msg(struct histb_vc1_pic_msg *msg)
 		msg->d[i] >>= 4;
 	msg->d[63] >>= 4;
 }
+EXPORT_SYMBOL_GPL(histb_vc1_encode_v5r6_pic_msg);
 
 static int vc1_validate_fragment(const struct histb_vc1_slice_fragment *f,
 				  int required)
@@ -518,6 +544,7 @@ int histb_vc1_build_slice_messages(const struct histb_vc1_slice *slices,
 	*stream_base = base;
 	return HISTB_VC1_OK;
 }
+EXPORT_SYMBOL_GPL(histb_vc1_build_slice_messages);
 
 void histb_vc1_encode_v5r6_slice_messages(
 				struct histb_vc1_slice_msg *messages,
@@ -532,6 +559,7 @@ void histb_vc1_encode_v5r6_slice_messages(
 		messages[i].d[63] >>= 4;
 	}
 }
+EXPORT_SYMBOL_GPL(histb_vc1_encode_v5r6_slice_messages);
 
 int histb_vc1_build_bpd_regs(const struct histb_vc1_bpd_config *c,
 			      struct histb_vc1_bpd_regs *regs)
@@ -594,6 +622,7 @@ void histb_vc1_encode_v5r6_bpd_regs(struct histb_vc1_bpd_regs *regs)
 		regs->cfg[i] >>= 4;
 	/* CFG2 dimensions, CFG3 byte stride and CFG11 AXI are unchanged. */
 }
+EXPORT_SYMBOL_GPL(histb_vc1_encode_v5r6_bpd_regs);
 
 int histb_vc1_parse_bpd_result(__u32 state, __u32 out0, __u32 out1,
 			       __u32 available_bits,
@@ -621,6 +650,7 @@ int histb_vc1_parse_bpd_result(__u32 state, __u32 out0, __u32 out1,
 	result->condover = (out1 >> 28) & 3;
 	return HISTB_VC1_OK;
 }
+EXPORT_SYMBOL_GPL(histb_vc1_parse_bpd_result);
 
 struct vc1_bitreader {
 	const __u8 *data;
@@ -714,6 +744,7 @@ int histb_vc1_next_unit(const __u8 *data, __u32 size, __u32 *cursor,
 	*cursor = end;
 	return HISTB_VC1_OK;
 }
+EXPORT_SYMBOL_GPL(histb_vc1_next_unit);
 
 void histb_vc1_identity_view(const __u8 *data, __u32 size,
 			      struct histb_vc1_parse_view *view)
@@ -753,6 +784,7 @@ int histb_vc1_unescape_unit(const __u8 *raw, __u32 raw_size,
 	view->unescaped_size = u;
 	return HISTB_VC1_OK;
 }
+EXPORT_SYMBOL_GPL(histb_vc1_unescape_unit);
 
 static int vc1_view_valid(const struct histb_vc1_parse_view *view)
 {
@@ -929,6 +961,7 @@ int histb_vc1_parse_sequence_view(const struct histb_vc1_parse_view *view,
 	*output = parsed;
 	return HISTB_VC1_OK;
 }
+EXPORT_SYMBOL_GPL(histb_vc1_parse_sequence_view);
 
 int histb_vc1_parse_sequence(const __u8 *data, __u32 size,
 			      struct histb_vc1_sequence *output)
@@ -1007,6 +1040,7 @@ int histb_vc1_parse_entry_point_view(
 	*output = parsed;
 	return HISTB_VC1_OK;
 }
+EXPORT_SYMBOL_GPL(histb_vc1_parse_entry_point_view);
 
 int histb_vc1_parse_entry_point(const __u8 *data, __u32 size,
 				 const struct histb_vc1_sequence *sequence,
@@ -1393,6 +1427,7 @@ int histb_vc1_parse_progressive_b_picture_view(
 		view, start_u_bit, payload_dma, sequence, entry, layout, output,
 		1);
 }
+EXPORT_SYMBOL_GPL(histb_vc1_parse_progressive_b_picture_view);
 
 int histb_vc1_parse_progressive_picture(
 			const __u8 *data, __u32 size, __u32 start_bit,
@@ -1486,6 +1521,7 @@ int histb_vc1_parse_progressive_b_slice_view(
 	return vc1_parse_progressive_slice_view_internal(
 		view, payload_dma, sequence, entry, layout, output, 1);
 }
+EXPORT_SYMBOL_GPL(histb_vc1_parse_progressive_b_slice_view);
 
 int histb_vc1_parse_progressive_slice(
 			const __u8 *data, __u32 size, __u32 payload_dma,
@@ -1636,6 +1672,7 @@ int histb_vc1_parse_smp_sequence(const __u8 *struct_c, __u32 size,
 	*output = parsed;
 	return HISTB_VC1_OK;
 }
+EXPORT_SYMBOL_GPL(histb_vc1_parse_smp_sequence);
 
 int histb_vc1_smp_respic_dimensions(
 				 const struct histb_vc1_smp_sequence *sequence,
@@ -1914,6 +1951,7 @@ int histb_vc1_parse_smp_picture(
 		*output = parsed;
 	return ret;
 }
+EXPORT_SYMBOL_GPL(histb_vc1_parse_smp_picture);
 
 int histb_vc1_resume_smp_picture(
 				const __u8 *data, __u32 size,
@@ -1982,6 +2020,7 @@ int histb_vc1_resume_smp_picture(
 	*picture = next;
 	return HISTB_VC1_OK;
 }
+EXPORT_SYMBOL_GPL(histb_vc1_resume_smp_picture);
 
 static int vc1_field_pair_types(__u8 fptype, __u8 *first, __u8 *second)
 {
@@ -2283,6 +2322,7 @@ void histb_vc1_field_transaction_reset(
 	if (transaction)
 		vc1_zero(transaction, sizeof(*transaction));
 }
+EXPORT_SYMBOL_GPL(histb_vc1_field_transaction_reset);
 
 int histb_vc1_parse_first_field_picture_view(
 			const struct histb_vc1_parse_view *view,
@@ -2366,6 +2406,7 @@ int histb_vc1_parse_first_field_picture_view(
 	*transaction = next;
 	return ret;
 }
+EXPORT_SYMBOL_GPL(histb_vc1_parse_first_field_picture_view);
 
 int histb_vc1_parse_second_field_picture_view(
 			const struct histb_vc1_parse_view *view,
@@ -2419,6 +2460,7 @@ int histb_vc1_parse_second_field_picture_view(
 	*transaction = next;
 	return ret;
 }
+EXPORT_SYMBOL_GPL(histb_vc1_parse_second_field_picture_view);
 
 int histb_vc1_resume_field_picture_view(
 			const struct histb_vc1_parse_view *view,
@@ -2536,6 +2578,7 @@ int histb_vc1_resume_field_picture_view(
 	*transaction = next;
 	return HISTB_VC1_OK;
 }
+EXPORT_SYMBOL_GPL(histb_vc1_resume_field_picture_view);
 
 int histb_vc1_parse_field_slice_view(
 			const struct histb_vc1_parse_view *view,
@@ -2576,6 +2619,7 @@ int histb_vc1_parse_field_slice_view(
 	*output = parsed;
 	return HISTB_VC1_OK;
 }
+EXPORT_SYMBOL_GPL(histb_vc1_parse_field_slice_view);
 
 static int vc1_resume_progressive_picture_view_internal(
 			const struct histb_vc1_parse_view *view,
@@ -2721,6 +2765,7 @@ int histb_vc1_resume_progressive_b_picture_view(
 	return vc1_resume_progressive_picture_view_internal(
 		view, entry, bpd_result, picture, 1);
 }
+EXPORT_SYMBOL_GPL(histb_vc1_resume_progressive_b_picture_view);
 
 int histb_vc1_plan_display(struct histb_vc1_display_state *state,
 			   __u8 ptype, __u8 first_anchor, __u8 draining,
@@ -2767,6 +2812,7 @@ int histb_vc1_plan_display(struct histb_vc1_display_state *state,
 	}
 	return HISTB_VC1_OK;
 }
+EXPORT_SYMBOL_GPL(histb_vc1_plan_display);
 
 int histb_vc1_plan_drain(struct histb_vc1_display_state *state,
 			 struct histb_vc1_display_plan *plan)
@@ -2781,6 +2827,7 @@ int histb_vc1_plan_drain(struct histb_vc1_display_state *state,
 	}
 	return HISTB_VC1_OK;
 }
+EXPORT_SYMBOL_GPL(histb_vc1_plan_drain);
 
 int histb_vc1_resume_progressive_picture(
 			const __u8 *data, __u32 size,
@@ -2840,6 +2887,7 @@ int histb_vc1_resume_progressive_b_slice_view(
 	return vc1_resume_progressive_slice_view_internal(
 		view, entry, bpd_result, slice, 1);
 }
+EXPORT_SYMBOL_GPL(histb_vc1_resume_progressive_b_slice_view);
 
 int histb_vc1_resume_progressive_slice(
 			const __u8 *data, __u32 size,
@@ -2897,6 +2945,7 @@ int histb_vc1_finalize_slices(const struct histb_vc1_slice_part *parts,
 	}
 	return HISTB_VC1_OK;
 }
+EXPORT_SYMBOL_GPL(histb_vc1_finalize_slices);
 
 int histb_vc1_validate_up_reports(__u32 state, __u32 smmu_state_secure,
 				  __u32 smmu_state_nonsecure,
@@ -2931,3 +2980,4 @@ int histb_vc1_validate_up_reports(__u32 state, __u32 smmu_state_secure,
 	}
 	return covered == total_mbs ? HISTB_VC1_OK : HISTB_VC1_INVALID;
 }
+EXPORT_SYMBOL_GPL(histb_vc1_validate_up_reports);

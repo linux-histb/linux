@@ -7,6 +7,11 @@
 
 struct regmap;
 
+static inline void histb_v5r6_address_word(__le32 *word)
+{
+	*word = cpu_to_le32(le32_to_cpu(*word) >> 4);
+}
+
 /* Addresses are DMA byte addresses until the backend writes the hardware. */
 struct histb_v5r6_registers {
 	u32 basic_cfg0;

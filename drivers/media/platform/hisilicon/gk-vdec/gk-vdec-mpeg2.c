@@ -3,7 +3,6 @@
  * Goke GK6323V100C VDH MPEG-2 / MPEG-1 stateless video decoder.
  *
  * Hardware message layout and register programming for MPEG-2 decode.
- * mp2_write_slice_info_no_dec_header).
  */
 
 #include <linux/kernel.h>
@@ -28,10 +27,11 @@ static const u8 gk_mpeg2_zigzag[64] = {
 
 void gk_vdec_mpeg2_reset_state(struct gk_vdec_ctx *ctx)
 {
-	ctx->mpeg2_pending_field = false;
 	ctx->mpeg2_pending_dst = NULL;
 	ctx->mpeg2_pending_structure = 0;
 	ctx->mpeg2_pending_coding_type = 0;
+	ctx->mpeg2_pending_width = 0;
+	ctx->mpeg2_pending_height = 0;
 	ctx->mpeg2_pending_ts = 0;
 }
 
@@ -149,216 +149,75 @@ static int gk_mpeg2_write_slices(struct gk_vdec_ctx *ctx, size_t payload,
 	return 0;
 }
 
-int gk_vdec_mpeg2_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
-		      struct vb2_v4l2_buffer *dst, bool *run_hw)
+struct gk_mpeg2_pic_cfg {
+	struct gk_vdec_frame_buf *frame;
+	dma_addr_t stream_base;
+	dma_addr_t recon_dma;
+	dma_addr_t pmv_dma;
+	dma_addr_t fwd_dma;
+	dma_addr_t bwd_dma;
+	size_t payload;
+	u32 height;
+	u32 w_mb;
+	u32 frame_h_mb;
+	u32 pic_h_mb;
+	u32 total_mbs;
+	u32 num_slices;
+	bool mpeg1;
+	bool field_pic;
+	bool second_field;
+	bool linear_en;
+	bool inner_ram;
+};
+
+static void gk_mpeg2_write_pub_core_msg(struct gk_vdec_ctx *ctx,
+					const struct gk_mpeg2_pic_cfg *cfg)
 {
 	struct gk_vdec_dev *vdec = ctx->vdec;
-	struct gk_vdec_frame_buf *frame = vb2_to_gk_frame(dst);
-	struct gk_vdec_frame_buf *fwd_ref = NULL, *bwd_ref = NULL;
-	const struct v4l2_ctrl_mpeg2_sequence *seq;
-	const struct v4l2_ctrl_mpeg2_picture *pic_ctrl;
-	const struct v4l2_ctrl_mpeg2_quantisation *quant;
-	const u8 *src_cpu;
-	size_t payload;
-	u32 width, height, w_mb, frame_h_mb, pic_h_mb, total_mbs;
-	u32 pitch, padded_h, y_bytes, field_gap, frame_end_off;
-	u32 num_slices = 0, uv_order, pub_cfg1, val, i;
-	bool mpeg1, progressive_seq, field_pic, second_field, linear_en, inner_ram;
-	dma_addr_t down_dma, scratch_dma, recon_dma, pmv_dma, stream_base;
-	dma_addr_t fwd_dma, bwd_dma;
-	void *down;
-	__le32 *pic;
-	int ret;
-
-	*run_hw = false;
-
-	seq = gk_vdec_find_ctrl_data(ctx, V4L2_CID_STATELESS_MPEG2_SEQUENCE);
-	pic_ctrl = gk_vdec_find_ctrl_data(ctx, V4L2_CID_STATELESS_MPEG2_PICTURE);
-	quant = gk_vdec_find_ctrl_data(ctx, V4L2_CID_STATELESS_MPEG2_QUANTISATION);
-	if (!seq || !pic_ctrl || !quant)
-		return -EINVAL;
-
-	if (seq->chroma_format != 1 ||
-	    pic_ctrl->picture_structure < V4L2_MPEG2_PIC_TOP_FIELD ||
-	    pic_ctrl->picture_structure > V4L2_MPEG2_PIC_FRAME ||
-	    pic_ctrl->picture_coding_type < V4L2_MPEG2_PIC_CODING_TYPE_I ||
-	    pic_ctrl->picture_coding_type > V4L2_MPEG2_PIC_CODING_TYPE_B ||
-	    pic_ctrl->intra_dc_precision > 3)
-		return -EINVAL;
-
-	mpeg1 = (seq->profile_and_level_indication == 0);
-	progressive_seq = !!(seq->flags & V4L2_MPEG2_SEQ_FLAG_PROGRESSIVE);
-	field_pic = (pic_ctrl->picture_structure != V4L2_MPEG2_PIC_FRAME);
-
-	width = ALIGN(seq->horizontal_size, 16U);
-	frame_h_mb = progressive_seq ? DIV_ROUND_UP(seq->vertical_size, 16U) :
-		     (2U * DIV_ROUND_UP(seq->vertical_size, 32U));
-	height = frame_h_mb * 16U;
-	w_mb = width / 16U;
-	pic_h_mb = field_pic ? (frame_h_mb / 2U) : frame_h_mb;
-	total_mbs = w_mb * pic_h_mb;
-
-	if (width < GK_VDEC_MIN_WIDTH || width > GK_VDEC_MAX_WIDTH ||
-	    height < GK_VDEC_MIN_HEIGHT || height > GK_VDEC_MAX_HEIGHT ||
-	    !pic_h_mb)
-		return -EINVAL;
-
-	/* Field-pair tracking */
-	second_field = false;
-	if (field_pic && ctx->mpeg2_pending_field) {
-		if (ctx->mpeg2_pending_dst == dst &&
-		    ctx->mpeg2_pending_ts == src->vb2_buf.timestamp &&
-		    ctx->mpeg2_pending_structure != pic_ctrl->picture_structure)
-			second_field = true;
-		else
-			gk_vdec_mpeg2_reset_state(ctx);
-	} else if (!field_pic && ctx->mpeg2_pending_field) {
-		gk_vdec_mpeg2_reset_state(ctx);
-	}
-
-	/* Resolve reference anchors */
-	if (pic_ctrl->picture_coding_type == V4L2_MPEG2_PIC_CODING_TYPE_P ||
-	    pic_ctrl->picture_coding_type == V4L2_MPEG2_PIC_CODING_TYPE_B) {
-		bool self_fwd = second_field &&
-				pic_ctrl->picture_coding_type == V4L2_MPEG2_PIC_CODING_TYPE_P &&
-				ctx->mpeg2_pending_coding_type == V4L2_MPEG2_PIC_CODING_TYPE_I;
-
-		if (self_fwd)
-			fwd_ref = frame;
-		else
-			fwd_ref = gk_vdec_find_ref_by_ts(ctx, pic_ctrl->forward_ref_ts);
-		if (!fwd_ref || !fwd_ref->recon_valid) {
-			dev_err_ratelimited(vdec->dev,
-					    "MPEG2 missing fwd ref: type=%u struct=%u second=%u fwd_ts=%llu dst_ts=%llu\n",
-					    pic_ctrl->picture_coding_type,
-					    pic_ctrl->picture_structure,
-					    second_field,
-					    (unsigned long long)pic_ctrl->forward_ref_ts,
-					    (unsigned long long)src->vb2_buf.timestamp);
-			return -EINVAL;
-		}
-	}
-	if (pic_ctrl->picture_coding_type == V4L2_MPEG2_PIC_CODING_TYPE_B) {
-		bwd_ref = gk_vdec_find_ref_by_ts(ctx, pic_ctrl->backward_ref_ts);
-		if (!bwd_ref || !bwd_ref->recon_valid)
-			return -EINVAL;
-	}
-
-	/* Mark active MPEG-2 anchors in APC slots 0..1 so CMA reclaim protects them */
-	gk_vdec_reset_apc(ctx);
-	if (fwd_ref && fwd_ref != frame) {
-		ctx->apc[0] = fwd_ref;
-		fwd_ref->apc_slot = 0;
-	}
-	if (bwd_ref && bwd_ref != frame && bwd_ref != fwd_ref) {
-		ctx->apc[1] = bwd_ref;
-		bwd_ref->apc_slot = 1;
-	}
-
-	/* Native 64x16 tiled mode for bit-exact reference & field handling */
-	linear_en = (!field_pic && gk_vdec_force_linear == 1);
-
-	if (!second_field) {
-		/*
-		 * MPEG-2 open-GOP B-pictures can straddle an I-picture boundary,
-		 * so only reclaim CAPTURE buffers already re-queued by userspace.
-		 */
-		ret = gk_vdec_ensure_frame_buf(ctx, frame, dst, width, height,
-					       linear_en, false, false);
-		if (ret)
-			return ret;
-		frame->monochrome = false;
-		if (field_pic) {
-			if (!frame->direct_capture && frame->recon.cpu)
-				memset(frame->recon.cpu, 0, frame->recon.size);
-			if (frame->pmv.cpu)
-				memset(frame->pmv.cpu, 0, frame->pmv.size);
-		}
-	} else if (!frame->recon_valid || !frame->pmv.cpu) {
-		return -EINVAL;
-	}
-
-	/* Copy raw MPEG-1/2 slice payload */
-	src_cpu = vb2_plane_vaddr(&src->vb2_buf, 0);
-	payload = vb2_get_plane_payload(&src->vb2_buf, 0);
-	if (!src_cpu || payload <= src->vb2_buf.planes[0].data_offset)
-		return -EINVAL;
-	src_cpu += src->vb2_buf.planes[0].data_offset;
-	payload -= src->vb2_buf.planes[0].data_offset;
-	if (payload > GK_VDEC_MAX_BITSTREAM - GK_VDEC_STREAM_GUARD ||
-	    (u64)payload * 8ULL + 24ULL > GENMASK(23, 0))
-		return -E2BIG;
-
-	ret = gk_vdec_ensure_bitstream(ctx, payload + GK_VDEC_STREAM_GUARD, 0);
-	if (ret)
-		return ret;
-	memcpy(ctx->bitstream.cpu, src_cpu, payload);
-	memset(ctx->bitstream.cpu + payload, 0, GK_VDEC_STREAM_GUARD);
-
-	pitch = frame->pitch;
-	padded_h = ALIGN(height, 64U);
-	y_bytes = frame->y_bytes;
-	field_gap = pitch * (padded_h - ALIGN(height, 2U));
-	frame_end_off = y_bytes * 3U / 2U;
-	inner_ram = (width <= 4096U);
-
-	down = ctx->down_msg.cpu;
-	down_dma = ctx->down_msg.dma;
-	scratch_dma = vdec->ext_mem.dma + GK_VDEC_EXT_SCRATCH_OFF;
-	recon_dma = frame->direct_capture ?
-		    vb2_dma_contig_plane_dma_addr(&dst->vb2_buf, 0) :
-		    frame->recon.dma;
-	pmv_dma = frame->pmv.dma;
-	stream_base = round_down(ctx->bitstream.dma, 16);
-
-	fwd_dma = fwd_ref ? (fwd_ref->direct_capture ?
-			     vb2_dma_contig_plane_dma_addr(&fwd_ref->m2m_buf.vb.vb2_buf, 0) :
-			     fwd_ref->recon.dma) : recon_dma;
-	bwd_dma = bwd_ref ? (bwd_ref->direct_capture ?
-			     vb2_dma_contig_plane_dma_addr(&bwd_ref->m2m_buf.vb.vb2_buf, 0) :
-			     bwd_ref->recon.dma) : recon_dma;
-
-	/* Clear PUB + CORE + PIC + UP report areas */
-	memset(down, 0, GK_VDEC_DOWN_SLICE_OFF);
-	memset(down + GK_VDEC_DOWN_REPORT_OFF, 0,
-	       GK_VDEC_MAX_UP_REPORTS * 4U * sizeof(__le32));
-
-	ret = gk_mpeg2_write_slices(ctx, payload, stream_base, &num_slices);
-	if (ret)
-		return ret;
+	struct gk_vdec_frame_buf *frame = cfg->frame;
+	void *down = ctx->down_msg.cpu;
+	dma_addr_t down_dma = ctx->down_msg.dma;
+	dma_addr_t scratch_dma = vdec->ext_mem.dma + GK_VDEC_EXT_SCRATCH_OFF;
+	u32 pitch = frame->pitch;
+	u32 padded_h = ALIGN(cfg->height, 64U);
+	u32 y_bytes = frame->y_bytes;
+	u32 field_gap = pitch * (padded_h - ALIGN(cfg->height, 2U));
+	u32 frame_end_off = y_bytes * 3U / 2U;
+	u32 pub_cfg1, uv_order, i;
 
 	/* PUB message */
-	gk_vdec_down_put(down, 0x08, ((total_mbs - 1U) & 0xfffffU) | 0x41400000U);
+	gk_vdec_down_put(down, 0x08,
+			 ((cfg->total_mbs - 1U) & 0xfffffU) | 0x41400000U);
 
 	pub_cfg1 = 3U | 0x0003c000U;
-	if (linear_en)
+	if (cfg->linear_en)
 		pub_cfg1 |= BIT(29);
 	gk_vdec_down_put(down, 0x0c, pub_cfg1);
 
 	gk_vdec_down_put(down, 0x10,
 			 lower_32_bits(down_dma + GK_VDEC_DOWN_PIC_OFF) >> 4);
-	gk_vdec_down_put(down, 0x18, lower_32_bits(stream_base) >> 4);
+	gk_vdec_down_put(down, 0x18, lower_32_bits(cfg->stream_base) >> 4);
 
-	uv_order = (gk_vdec_uv_order_override >= 0) ?
-		   (u32)gk_vdec_uv_order_override : 1U;
+	uv_order = gk_vdec_uv_order(ctx, cfg->linear_en, false);
 	gk_vdec_down_put(down, 0x20, uv_order);
-	gk_vdec_down_put(down, 0x24, lower_32_bits(recon_dma) >> 4);
+	gk_vdec_down_put(down, 0x24, lower_32_bits(cfg->recon_dma) >> 4);
 	gk_vdec_down_put(down, 0x28, pitch);
 	gk_vdec_down_put(down, 0x30, y_bytes);
 	gk_vdec_down_put(down, 0x50,
-			 lower_32_bits(recon_dma + frame_end_off) >> 4);
+			 lower_32_bits(cfg->recon_dma + frame_end_off) >> 4);
 
 	/* Base external scratch pointers */
-	gk_vdec_down_put(down, 0x54, inner_ram ? 0U :
+	gk_vdec_down_put(down, 0x54, cfg->inner_ram ? 0U :
 			 lower_32_bits(scratch_dma + GK_VDEC_EXT_BASE_SED_OFF) >> 4);
 	gk_vdec_down_put(down, 0x58,
 			 lower_32_bits(scratch_dma + GK_VDEC_EXT_BASE_PMV_OFF) >> 4);
-	gk_vdec_down_put(down, 0x5c, lower_32_bits(pmv_dma) >> 4);
+	gk_vdec_down_put(down, 0x5c, lower_32_bits(cfg->pmv_dma) >> 4);
 	gk_vdec_down_put(down, 0x60,
 			 lower_32_bits(scratch_dma + GK_VDEC_EXT_BASE_RCN_OFF) >> 4);
 	gk_vdec_down_put(down, 0x78,
 			 lower_32_bits(scratch_dma + GK_VDEC_EXT_BASE_DBLK_OFF) >> 4);
-	gk_vdec_down_put(down, 0x7c, (w_mb - 1U) | ((pic_h_mb - 1U) << 16));
+	gk_vdec_down_put(down, 0x7c,
+			 (cfg->w_mb - 1U) | ((cfg->pic_h_mb - 1U) << 16));
 	gk_vdec_down_put(down, 0x80, 0);
 
 	/* CORE message table */
@@ -366,21 +225,21 @@ int gk_vdec_mpeg2_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 			 lower_32_bits(down_dma + GK_VDEC_DOWN_SLICE_OFF) >> 4);
 	gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x80,
 			 lower_32_bits(down_dma + GK_VDEC_DOWN_REPORT_OFF) >> 4);
-	gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x90, num_slices);
+	gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x90, cfg->num_slices);
 
 	/* Reference slots: slot 0 = forward ref, slot 1 = backward ref */
 	gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x500,
-			 lower_32_bits(fwd_dma) >> 4);
+			 lower_32_bits(cfg->fwd_dma) >> 4);
 	gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x540,
-			 lower_32_bits(fwd_dma + frame_end_off) >> 4);
+			 lower_32_bits(cfg->fwd_dma + frame_end_off) >> 4);
 	gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x504,
-			 lower_32_bits(bwd_dma) >> 4);
+			 lower_32_bits(cfg->bwd_dma) >> 4);
 	gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x544,
-			 lower_32_bits(bwd_dma + frame_end_off) >> 4);
+			 lower_32_bits(cfg->bwd_dma + frame_end_off) >> 4);
 
 	for (i = 0; i < 3; i++) {
 		gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x5cc + i * 4,
-				 (w_mb << 4) | (frame_h_mb << 20));
+				 (cfg->w_mb << 4) | (cfg->frame_h_mb << 20));
 		gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x5d8 + i * 4,
 				 y_bytes);
 		gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x5e4 + i * 4,
@@ -389,21 +248,29 @@ int gk_vdec_mpeg2_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 				 pitch);
 	}
 	gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x614,
-			 lower_32_bits(recon_dma + frame_end_off) >> 4);
+			 lower_32_bits(cfg->recon_dma + frame_end_off) >> 4);
 	gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x618, field_gap);
 	gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x61c,
-			 lower_32_bits(recon_dma) >> 4);
+			 lower_32_bits(cfg->recon_dma) >> 4);
+}
+
+static void gk_mpeg2_write_pic_msg(struct gk_vdec_ctx *ctx,
+				   const struct v4l2_ctrl_mpeg2_picture *pic_ctrl,
+				   const struct v4l2_ctrl_mpeg2_quantisation *quant,
+				   const struct gk_mpeg2_pic_cfg *cfg)
+{
+	__le32 *pic = ctx->down_msg.cpu + GK_VDEC_DOWN_PIC_OFF;
+	dma_addr_t down_dma = ctx->down_msg.dma;
+	u32 val;
 
 	/* PIC message (hal_mpeg2_write_pic_msg) */
-	pic = down + GK_VDEC_DOWN_PIC_OFF;
-
-	pic[0] = cpu_to_le32(((w_mb - 1U) & 0x1ffU) |
-			     (((pic_h_mb - 1U) & 0x1ffU) << 16) |
-			     (mpeg1 ? BIT(25) : 0U));
+	pic[0] = cpu_to_le32(((cfg->w_mb - 1U) & 0x1ffU) |
+			     (((cfg->pic_h_mb - 1U) & 0x1ffU) << 16) |
+			     (cfg->mpeg1 ? BIT(25) : 0U));
 
 	val = (!!(pic_ctrl->flags & V4L2_MPEG2_PIC_FLAG_FRAME_PRED_DCT)) |
 	      ((u32)(pic_ctrl->picture_structure & 3U) << 8) |
-	      ((u32)(!field_pic || second_field) << 10) |
+	      ((u32)(!cfg->field_pic || cfg->second_field) << 10) |
 	      (!!(pic_ctrl->flags & V4L2_MPEG2_PIC_FLAG_CONCEALMENT_MV) << 16) |
 	      ((u32)(pic_ctrl->picture_coding_type & 7U) << 24);
 	pic[1] = cpu_to_le32(val);
@@ -422,21 +289,260 @@ int gk_vdec_mpeg2_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 	pic[3] = cpu_to_le32(val);
 
 	/* D[4]=bwd_ref, D[5]=fwd_ref, D[6]=cur_recon, D[7]=cur_pmv */
-	pic[4] = cpu_to_le32(lower_32_bits(bwd_dma) >> 4);
-	pic[5] = cpu_to_le32(lower_32_bits(fwd_dma) >> 4);
-	pic[6] = cpu_to_le32(lower_32_bits(recon_dma) >> 4);
-	pic[7] = cpu_to_le32(lower_32_bits(pmv_dma) >> 4);
+	pic[4] = cpu_to_le32(lower_32_bits(cfg->bwd_dma) >> 4);
+	pic[5] = cpu_to_le32(lower_32_bits(cfg->fwd_dma) >> 4);
+	pic[6] = cpu_to_le32(lower_32_bits(cfg->recon_dma) >> 4);
+	pic[7] = cpu_to_le32(lower_32_bits(cfg->pmv_dma) >> 4);
 
 	/* Fallback whole-packet stream window (D[8..11]) */
 	pic[8] = 0;
-	pic[9] = cpu_to_le32(((u32)payload * 8U + 24U) |
-			     ((u32)((ctx->bitstream.dma - stream_base) * 8U) << 24));
+	pic[9] = cpu_to_le32(((u32)cfg->payload * 8U + 24U) |
+			     ((u32)((ctx->bitstream.dma - cfg->stream_base) * 8U) << 24));
 	pic[10] = 0;
 	pic[11] = 0;
 
 	gk_mpeg2_write_qmatrix(pic, quant);
 
 	pic[63] = cpu_to_le32(lower_32_bits(down_dma + GK_VDEC_DOWN_SLICE_OFF) >> 4);
+}
+
+int gk_vdec_mpeg2_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
+		      struct vb2_v4l2_buffer *dst, bool *run_hw,
+		      enum v4l2_field *field)
+{
+	struct gk_vdec_dev *vdec = ctx->vdec;
+	struct gk_vdec_frame_buf *frame = vb2_to_gk_frame(dst);
+	struct gk_vdec_frame_buf *fwd_ref = NULL, *bwd_ref = NULL;
+	struct gk_vdec_frame_buf *repair_ref = NULL;
+	const struct v4l2_ctrl_mpeg2_sequence *seq;
+	const struct v4l2_ctrl_mpeg2_picture *pic_ctrl;
+	const struct v4l2_ctrl_mpeg2_quantisation *quant;
+	struct v4l2_ctrl_mpeg2_quantisation active;
+	struct gk_mpeg2_pic_cfg cfg = {};
+	const u8 *src_cpu;
+	u32 width;
+	bool progressive_seq;
+	void *down;
+	int ret;
+
+	*run_hw = false;
+
+	seq = gk_vdec_find_ctrl_data(ctx, V4L2_CID_STATELESS_MPEG2_SEQUENCE);
+	pic_ctrl = gk_vdec_find_ctrl_data(ctx, V4L2_CID_STATELESS_MPEG2_PICTURE);
+	quant = gk_vdec_find_ctrl_data(ctx, V4L2_CID_STATELESS_MPEG2_QUANTISATION);
+	if (!seq || !pic_ctrl)
+		return -EINVAL;
+	if (!quant) {
+		struct v4l2_ctrl *ctrl;
+
+		/* An omitted matrix retains the last applied quantisation control. */
+		ctrl = v4l2_ctrl_find(&ctx->ctrl_handler, V4L2_CID_STATELESS_MPEG2_QUANTISATION);
+		if (!ctrl)
+			return -EINVAL;
+		v4l2_ctrl_lock(ctrl);
+		active = *ctrl->p_cur.p_mpeg2_quantisation;
+		v4l2_ctrl_unlock(ctrl);
+		quant = &active;
+	}
+
+	if (seq->chroma_format != 1 ||
+	    pic_ctrl->picture_structure < V4L2_MPEG2_PIC_TOP_FIELD ||
+	    pic_ctrl->picture_structure > V4L2_MPEG2_PIC_FRAME ||
+	    pic_ctrl->picture_coding_type < V4L2_MPEG2_PIC_CODING_TYPE_I ||
+	    pic_ctrl->picture_coding_type > V4L2_MPEG2_PIC_CODING_TYPE_B ||
+	    pic_ctrl->intra_dc_precision > 3)
+		return -EINVAL;
+
+	cfg.frame = frame;
+	cfg.mpeg1 = (seq->profile_and_level_indication == 0);
+	progressive_seq = !!(seq->flags & V4L2_MPEG2_SEQ_FLAG_PROGRESSIVE);
+	cfg.field_pic = (pic_ctrl->picture_structure != V4L2_MPEG2_PIC_FRAME);
+
+	width = ALIGN(seq->horizontal_size, 16U);
+	cfg.frame_h_mb = progressive_seq ? DIV_ROUND_UP(seq->vertical_size, 16U) :
+			 (2U * DIV_ROUND_UP(seq->vertical_size, 32U));
+	cfg.height = cfg.frame_h_mb * 16U;
+	cfg.w_mb = width / 16U;
+	cfg.pic_h_mb = cfg.field_pic ? (cfg.frame_h_mb / 2U) : cfg.frame_h_mb;
+	cfg.total_mbs = cfg.w_mb * cfg.pic_h_mb;
+
+	if (width < GK_VDEC_MIN_WIDTH || width > GK_VDEC_MAX_WIDTH ||
+	    cfg.height < GK_VDEC_MIN_HEIGHT || cfg.height > GK_VDEC_MAX_HEIGHT ||
+	    !cfg.pic_h_mb)
+		return -EINVAL;
+
+	if (cfg.field_pic && (cfg.mpeg1 || progressive_seq))
+		return -EINVAL;
+
+	/* The stateless client holds the first field and releases the second. */
+	cfg.second_field = dst->is_held;
+	if (cfg.second_field) {
+		if (!cfg.field_pic || ctx->mpeg2_pending_dst != dst ||
+		    ctx->mpeg2_pending_ts != src->vb2_buf.timestamp ||
+		    ctx->mpeg2_pending_structure == pic_ctrl->picture_structure ||
+		    (READ_ONCE(src->flags) & V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF) ||
+		    ctx->mpeg2_pending_width != seq->horizontal_size ||
+		    ctx->mpeg2_pending_height != seq->vertical_size ||
+		    !frame->pmv.cpu || (!frame->direct_capture && !frame->recon.cpu))
+			return -EINVAL;
+	} else {
+		gk_vdec_mpeg2_reset_state(ctx);
+		if (cfg.field_pic &&
+		    !(READ_ONCE(src->flags) & V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF))
+			return -EINVAL;
+	}
+
+	/* Resolve reference anchors */
+	if (pic_ctrl->picture_coding_type == V4L2_MPEG2_PIC_CODING_TYPE_P ||
+	    pic_ctrl->picture_coding_type == V4L2_MPEG2_PIC_CODING_TYPE_B) {
+		bool self_fwd = cfg.second_field &&
+				pic_ctrl->picture_coding_type == V4L2_MPEG2_PIC_CODING_TYPE_P &&
+				ctx->mpeg2_pending_coding_type == V4L2_MPEG2_PIC_CODING_TYPE_I;
+
+		if (self_fwd)
+			fwd_ref = frame;
+		else
+			fwd_ref = gk_vdec_find_ref_by_ts(ctx, pic_ctrl->forward_ref_ts);
+		if (!self_fwd &&
+		    (!fwd_ref || fwd_ref == frame || !fwd_ref->recon_valid)) {
+			dev_err_ratelimited(vdec->dev,
+					    "MPEG2 missing fwd ref: type=%u struct=%u second=%u fwd_ts=%llu dst_ts=%llu\n",
+					    pic_ctrl->picture_coding_type,
+					    pic_ctrl->picture_structure,
+					    cfg.second_field,
+					    (unsigned long long)pic_ctrl->forward_ref_ts,
+					    (unsigned long long)src->vb2_buf.timestamp);
+			return -EINVAL;
+		}
+	}
+	if (pic_ctrl->picture_coding_type == V4L2_MPEG2_PIC_CODING_TYPE_B) {
+		bwd_ref = gk_vdec_find_ref_by_ts(ctx, pic_ctrl->backward_ref_ts);
+		if (!bwd_ref || bwd_ref == frame || !bwd_ref->recon_valid)
+			return -EINVAL;
+	}
+
+	gk_vdec_use_ref(ctx, fwd_ref);
+	gk_vdec_use_ref(ctx, bwd_ref);
+
+	/* Validate reference layouts and expected geometry before mutating APC or CMA */
+	if (fwd_ref && fwd_ref != frame) {
+		if (fwd_ref->width != width || fwd_ref->height != cfg.height ||
+		    fwd_ref->hfbc || fwd_ref->ten_bit)
+			return -EINVAL;
+		repair_ref = fwd_ref;
+	}
+	if (bwd_ref && bwd_ref != frame && bwd_ref != fwd_ref) {
+		if (bwd_ref->width != width || bwd_ref->height != cfg.height ||
+		    bwd_ref->hfbc || bwd_ref->ten_bit)
+			return -EINVAL;
+		if (repair_ref && bwd_ref->linear != repair_ref->linear)
+			return -EINVAL;
+		if (!repair_ref)
+			repair_ref = bwd_ref;
+	}
+
+	cfg.linear_en = gk_vdec_want_linear(ctx, width, cfg.height, false,
+					    progressive_seq && !cfg.field_pic,
+					    false);
+	if (repair_ref) {
+		cfg.linear_en = repair_ref->linear;
+		if (cfg.linear_en && !(progressive_seq && !cfg.field_pic))
+			return -EINVAL;
+	}
+
+	{
+		u32 exp_pitch = gk_vdec_vdh_pitch(width);
+		u32 exp_y_bytes = exp_pitch *
+				  (cfg.linear_en ? ALIGN(cfg.height, 2U) :
+				   ALIGN(cfg.height, 64U));
+
+		if (fwd_ref && fwd_ref != frame &&
+		    (fwd_ref->pitch != exp_pitch ||
+		     fwd_ref->y_bytes != exp_y_bytes))
+			return -EINVAL;
+		if (bwd_ref && bwd_ref != frame &&
+		    (bwd_ref->pitch != exp_pitch ||
+		     bwd_ref->y_bytes != exp_y_bytes))
+			return -EINVAL;
+		if (cfg.second_field &&
+		    (frame->width != width || frame->height != cfg.height ||
+		     frame->hfbc || frame->ten_bit ||
+		     cfg.linear_en != frame->linear ||
+		     frame->pitch != exp_pitch ||
+		     frame->y_bytes != exp_y_bytes))
+			return -EINVAL;
+	}
+
+	/* Validate & copy raw MPEG-1/2 slice payload before mutating APC or CMA */
+	src_cpu = vb2_plane_vaddr(&src->vb2_buf, 0);
+	cfg.payload = vb2_get_plane_payload(&src->vb2_buf, 0);
+	if (!src_cpu || cfg.payload <= src->vb2_buf.planes[0].data_offset)
+		return -EINVAL;
+	src_cpu += src->vb2_buf.planes[0].data_offset;
+	cfg.payload -= src->vb2_buf.planes[0].data_offset;
+	if (cfg.payload > GK_VDEC_MAX_BITSTREAM - GK_VDEC_STREAM_GUARD ||
+	    (u64)cfg.payload * 8ULL + 24ULL > GENMASK(23, 0))
+		return -E2BIG;
+
+	ret = gk_vdec_ensure_bitstream(ctx, cfg.payload + GK_VDEC_STREAM_GUARD, 0);
+	if (ret)
+		return ret;
+	memcpy(ctx->bitstream.cpu, src_cpu, cfg.payload);
+	memset(ctx->bitstream.cpu + cfg.payload, 0, GK_VDEC_STREAM_GUARD);
+
+	down = ctx->down_msg.cpu;
+	cfg.stream_base = round_down(ctx->bitstream.dma, 16);
+
+	/* Clear PUB + CORE + PIC + UP report areas */
+	memset(down, 0, GK_VDEC_DOWN_SLICE_OFF);
+	memset(down + GK_VDEC_DOWN_REPORT_OFF, 0,
+	       GK_VDEC_MAX_UP_REPORTS * 4U * sizeof(__le32));
+
+	ret = gk_mpeg2_write_slices(ctx, cfg.payload, cfg.stream_base,
+				    &cfg.num_slices);
+	if (ret)
+		return ret;
+
+	/*
+	 * All reference, field, bitstream, and slice checks passed; now pin
+	 * active anchors in APC slots 0..1 and allocate the destination surface.
+	 * MPEG-2 open-GOP B-pictures can straddle an I-picture boundary; keep
+	 * the previous anchor live even while decoding an I-picture.
+	 */
+	gk_vdec_reset_apc(ctx);
+	if (fwd_ref && fwd_ref != frame) {
+		ctx->apc[0] = fwd_ref;
+		fwd_ref->apc_slot = 0;
+	}
+	if (bwd_ref && bwd_ref != frame && bwd_ref != fwd_ref) {
+		ctx->apc[1] = bwd_ref;
+		bwd_ref->apc_slot = 1;
+	}
+
+	if (!cfg.second_field) {
+		ret = gk_vdec_ensure_frame_buf(ctx, frame, dst, width,
+					       cfg.height, cfg.linear_en,
+					       false, false);
+		if (ret)
+			return ret;
+		frame->monochrome = false;
+		if (cfg.field_pic) {
+			if (!frame->direct_capture && frame->recon.cpu)
+				memset(frame->recon.cpu, 0, frame->recon.size);
+			if (frame->pmv.cpu)
+				memset(frame->pmv.cpu, 0, frame->pmv.size);
+		}
+	}
+
+	cfg.inner_ram = (width <= 4096U);
+	cfg.recon_dma = gk_vdec_frame_dma(frame);
+	cfg.pmv_dma = frame->pmv.dma;
+
+	cfg.fwd_dma = fwd_ref ? gk_vdec_frame_dma(fwd_ref) : cfg.recon_dma;
+	cfg.bwd_dma = bwd_ref ? gk_vdec_frame_dma(bwd_ref) : cfg.recon_dma;
+
+	gk_mpeg2_write_pub_core_msg(ctx, &cfg);
+	gk_mpeg2_write_pic_msg(ctx, pic_ctrl, quant, &cfg);
 
 	/* Sync recon & reference buffers for device */
 	if (!frame->direct_capture)
@@ -447,19 +553,35 @@ int gk_vdec_mpeg2_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 	    !bwd_ref->direct_capture)
 		gk_vdec_dma_sync_for_device(vdec, &bwd_ref->recon);
 
-	if (field_pic && !second_field) {
-		ctx->mpeg2_pending_field = true;
+	if (cfg.field_pic && !cfg.second_field) {
 		ctx->mpeg2_pending_dst = dst;
 		ctx->mpeg2_pending_structure = pic_ctrl->picture_structure;
 		ctx->mpeg2_pending_coding_type = pic_ctrl->picture_coding_type;
+		ctx->mpeg2_pending_width = seq->horizontal_size;
+		ctx->mpeg2_pending_height = seq->vertical_size;
 		ctx->mpeg2_pending_ts = src->vb2_buf.timestamp;
 	} else {
+		bool top_first = pic_ctrl->flags & V4L2_MPEG2_PIC_FLAG_TOP_FIELD_FIRST;
+		bool interlaced = !cfg.mpeg1 && !progressive_seq &&
+				  !(pic_ctrl->flags & V4L2_MPEG2_PIC_FLAG_PROGRESSIVE);
+
+		if (cfg.second_field) {
+			top_first = ctx->mpeg2_pending_structure == V4L2_MPEG2_PIC_TOP_FIELD;
+			interlaced = true;
+			dst->flags &= ~V4L2_BUF_FLAG_ERROR;
+			frame->recon_valid = true;
+		}
+		*field = gk_vdec_field_order(interlaced, top_first);
 		gk_vdec_mpeg2_reset_state(ctx);
 	}
 
 	frame->ref_ts = src->vb2_buf.timestamp;
-	ctx->job_inner_ram = inner_ram;
-	ctx->job_total_units = total_mbs;
+	ctx->job_inner_ram = cfg.inner_ram;
+	ctx->job_total_units = cfg.total_mbs;
+	gk_vdec_set_job_repair(ctx, frame, repair_ref, cfg.w_mb, cfg.frame_h_mb,
+			       4U, cfg.field_pic ?
+			       (pic_ctrl->picture_structure ==
+				V4L2_MPEG2_PIC_BOTTOM_FIELD ? 2U : 1U) : 0U);
 	*run_hw = true;
 	return 0;
 }

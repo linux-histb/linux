@@ -17,24 +17,19 @@
 #include <media/v4l2-event.h>
 #include <media/videobuf2-dma-contig.h>
 
-#include "gk-vdec.h"
+#include "gk-vdec-stateful.h"
 #include "../histb-vdec-vp6.h"
-#include "../histb-vdec-vp6.c"
 
 #define GK_VP6_SLOTS		3U
-#define GK_VP6_TOPS		3U
-#define GK_VP6_TOP_SIZE		SZ_1M
 #define GK_VP6_PREFIX		16U
 #define GK_VP6_MAX_PACKET	(SZ_4M - 1U)
-#define GK_VP6_MIN_WIDTH		48U
-#define GK_VP6_MIN_HEIGHT	48U
 
 struct gk_vdec_vp6 {
 	struct mutex lock;
 	struct cv200_vp6_pending model[2];
 	struct gk_vdec_dma_buf worker;
-	struct gk_vdec_dma_buf tops[GK_VP6_TOPS];
 	struct gk_vdec_frame_buf surface[GK_VP6_SLOTS];
+	struct gk_vdec_sf sf;
 	unsigned int committed;
 	s8 previous;
 	s8 golden;
@@ -42,19 +37,8 @@ struct gk_vdec_vp6 {
 	bool have_model;
 	bool staged;
 	bool output_valid;
-	bool drain;
-	bool eos;
-	bool capture_configured;
-	u32 cap_width;
-	u32 cap_height;
-	u32 coded_width;
-	u32 coded_height;
-	u32 display_width;
-	u32 display_height;
 	bool bottom_up;
 };
-
-void gk_vdec_vp6_free(struct gk_vdec_ctx *ctx);
 
 static void gk_vp6_free_surface(struct gk_vdec_ctx *ctx,
 				struct gk_vdec_frame_buf *surface)
@@ -76,24 +60,22 @@ static void gk_vp6_free_surfaces(struct gk_vdec_ctx *ctx,
 	vp6->previous = -1;
 	vp6->golden = -1;
 	vp6->display_slot = -1;
+	vp6->have_model = false;
 }
 
 static void gk_vp6_reset_state(struct gk_vdec_ctx *ctx,
 			       struct gk_vdec_vp6 *vp6)
 {
+	unsigned long flags;
+
 	gk_vp6_free_surfaces(ctx, vp6);
 	memset(vp6->model, 0, sizeof(vp6->model));
 	vp6->committed = 0;
-	vp6->have_model = false;
+	vp6->bottom_up = false;
+	spin_lock_irqsave(&ctx->state_lock, flags);
 	vp6->staged = false;
 	vp6->output_valid = false;
-	vp6->drain = false;
-	vp6->eos = false;
-	vp6->coded_width = 0;
-	vp6->coded_height = 0;
-	vp6->display_width = 0;
-	vp6->display_height = 0;
-	vp6->bottom_up = false;
+	spin_unlock_irqrestore(&ctx->state_lock, flags);
 }
 
 static int gk_vp6_ensure_surface(struct gk_vdec_ctx *ctx,
@@ -114,8 +96,10 @@ static int gk_vp6_ensure_surface(struct gk_vdec_ctx *ctx,
 		return -EOVERFLOW;
 	if (surface->recon_valid && surface->width == display_width &&
 	    surface->height == display_height && surface->pitch == pitch &&
-	    surface->recon.size >= recon_size)
+	    surface->recon.size >= recon_size) {
+		surface->decode_error = false;
 		return 0;
+	}
 
 	gk_vp6_free_surface(ctx, surface);
 	ret = gk_vdec_dma_alloc(ctx->vdec, &surface->recon, recon_size, true);
@@ -134,6 +118,7 @@ static int gk_vp6_ensure_surface(struct gk_vdec_ctx *ctx,
 	surface->direct_capture = false;
 	surface->recon_valid = true;
 	surface->monochrome = false;
+	surface->decode_error = false;
 	return 0;
 }
 
@@ -145,7 +130,8 @@ static int gk_vp6_copy_source(struct gk_vdec_ctx *ctx,
 	const u8 *data;
 	int ret;
 
-	if (offset > payload || payload - offset > GK_VP6_MAX_PACKET ||
+	if (payload > vb2_plane_size(&src->vb2_buf, 0) ||
+	    offset > payload || payload - offset > GK_VP6_MAX_PACKET ||
 	    payload - offset > GK_VDEC_MAX_BITSTREAM - GK_VP6_PREFIX -
 			    GK_VDEC_STREAM_GUARD)
 		return -EINVAL;
@@ -155,12 +141,39 @@ static int gk_vp6_copy_source(struct gk_vdec_ctx *ctx,
 	data = vb2_plane_vaddr(&src->vb2_buf, 0);
 	if (!data)
 		return -EFAULT;
-	ret = gk_vdec_ensure_bitstream(ctx, GK_VP6_PREFIX + *used +
-				      GK_VDEC_STREAM_GUARD, 0);
+	ret = gk_vdec_vb2_begin_cpu_access(&src->vb2_buf, DMA_FROM_DEVICE);
 	if (ret)
 		return ret;
+	/*
+	 * Factory stm_raw_adjust_vp6a (0x0069ab60): FLV/FFmpeg VP6A packets
+	 * begin with a 24-bit big-endian alpha_offset followed by the YUV
+	 * VP6F frame and the trailing alpha VP6F plane. Strip the 3-byte
+	 * header and clamp to the YUV payload for VDH decode.
+	 */
+	if (ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VP6A) {
+		u32 alpha_off;
+
+		if (*used <= 3U) {
+			gk_vdec_vb2_end_cpu_access(&src->vb2_buf, DMA_FROM_DEVICE);
+			return -EINVAL;
+		}
+		alpha_off = ((u32)data[offset] << 16) |
+			    ((u32)data[offset + 1] << 8) |
+			    ((u32)data[offset + 2]);
+		offset += 3U;
+		*used -= 3U;
+		if (alpha_off > 0U && alpha_off <= *used)
+			*used = alpha_off;
+	}
+	ret = gk_vdec_ensure_bitstream(ctx, GK_VP6_PREFIX + *used +
+				      GK_VDEC_STREAM_GUARD, 0);
+	if (ret) {
+		gk_vdec_vb2_end_cpu_access(&src->vb2_buf, DMA_FROM_DEVICE);
+		return ret;
+	}
 	memset(ctx->bitstream.cpu, 0, GK_VP6_PREFIX);
 	memcpy(ctx->bitstream.cpu + GK_VP6_PREFIX, data + offset, *used);
+	gk_vdec_vb2_end_cpu_access(&src->vb2_buf, DMA_FROM_DEVICE);
 	memset(ctx->bitstream.cpu + GK_VP6_PREFIX + *used, 0,
 	       GK_VDEC_STREAM_GUARD);
 	return 0;
@@ -179,18 +192,17 @@ static int gk_vp6_stage(struct gk_vdec_ctx *ctx, struct gk_vdec_vp6 *vp6,
 	if (ret)
 		return ret;
 	if (!used) {
-		vp6->drain = true;
-		vp6->eos = true;
+		gk_vdec_sf_start_eos(ctx, &vp6->sf);
 		return 0;
 	}
 	ret = cv200_vp6_prepare(ctx->bitstream.cpu + GK_VP6_PREFIX, used,
 				previous, pending, vp6->worker.cpu);
 	if (ret)
-		return ret;
+		return ret == -EPIPE ? -EINVAL : ret;
 	if ((u32)pending->model.coded_cols * 16U > GK_VDEC_MAX_WIDTH ||
 	    (u32)pending->model.coded_rows * 16U > GK_VDEC_MAX_HEIGHT ||
-	    (u32)pending->model.coded_cols * 16U < GK_VP6_MIN_WIDTH ||
-	    (u32)pending->model.coded_rows * 16U < GK_VP6_MIN_HEIGHT)
+	    (u32)pending->model.coded_cols * 16U < GK_VDEC_MIN_WIDTH ||
+	    (u32)pending->model.coded_rows * 16U < GK_VDEC_MIN_HEIGHT)
 		return -EINVAL;
 	if (!pending->model.display_cols ||
 	    pending->model.display_cols > pending->model.coded_cols)
@@ -198,8 +210,37 @@ static int gk_vp6_stage(struct gk_vdec_ctx *ctx, struct gk_vdec_vp6 *vp6,
 	if (!pending->model.display_rows ||
 	    pending->model.display_rows > pending->model.coded_rows)
 		pending->model.display_rows = pending->model.coded_rows;
-	vp6->staged = true;
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&ctx->state_lock, flags);
+		vp6->staged = true;
+		spin_unlock_irqrestore(&ctx->state_lock, flags);
+	}
 	return 1;
+}
+
+struct gk_vp6_geom_cb_ctx {
+	struct gk_vdec_vp6 *vp6;
+	u32 display_width;
+	u32 display_height;
+};
+
+static void gk_vp6_on_geom_change(struct gk_vdec_ctx *ctx, void *priv,
+				  const struct gk_vdec_sf_geom_res *res)
+{
+	struct gk_vp6_geom_cb_ctx *cb = priv;
+	struct gk_vdec_vp6 *vp6 = cb->vp6;
+	unsigned int i;
+
+	if (res->coded_changed) {
+		gk_vp6_free_surfaces(ctx, vp6);
+	} else if (res->display_changed) {
+		for (i = 0; i < GK_VP6_SLOTS; i++) {
+			vp6->surface[i].width = cb->display_width;
+			vp6->surface[i].height = cb->display_height;
+		}
+	}
 }
 
 static void gk_vp6_set_geometry(struct gk_vdec_ctx *ctx,
@@ -209,39 +250,25 @@ static void gk_vp6_set_geometry(struct gk_vdec_ctx *ctx,
 	u32 coded_width = (u32)pending->model.coded_cols * 16U;
 	u32 coded_height = (u32)pending->model.coded_rows * 16U;
 	u32 display_width = min((u32)pending->model.display_cols * 16U,
-					coded_width);
+				coded_width);
 	u32 display_height = min((u32)pending->model.display_rows * 16U,
-					coded_height);
-	bool coded_changed = vp6->coded_width != coded_width ||
-				     vp6->coded_height != coded_height;
-	bool display_changed = vp6->display_width != display_width ||
-				       vp6->display_height != display_height;
-	unsigned int i;
+				 coded_height);
+	struct gk_vdec_sf_geom geom = {
+		.coded_width = coded_width,
+		.coded_height = coded_height,
+		.display_width = display_width,
+		.display_height = display_height,
+		.src_width = coded_width,
+		.src_height = coded_height,
+	};
+	struct gk_vp6_geom_cb_ctx cb = {
+		.vp6 = vp6,
+		.display_width = display_width,
+		.display_height = display_height,
+	};
 
-	if (!coded_changed && !display_changed)
-		return;
-	if (coded_changed)
-		gk_vp6_free_surfaces(ctx, vp6);
-	else if (display_changed)
-		for (i = 0; i < GK_VP6_SLOTS; i++) {
-			vp6->surface[i].width = display_width;
-			vp6->surface[i].height = display_height;
-		}
-	vp6->coded_width = coded_width;
-	vp6->coded_height = coded_height;
-	vp6->display_width = display_width;
-	vp6->display_height = display_height;
-	ctx->src_fmt.width = coded_width;
-	ctx->src_fmt.height = coded_height;
-	ctx->dst_fmt.width = display_width;
-	ctx->dst_fmt.height = display_height;
-	gk_vdec_fill_cap_fmt(&ctx->dst_fmt, &ctx->src_fmt);
-	vp6->capture_configured = vp6->cap_width == vp6->display_width &&
-				  vp6->cap_height == vp6->display_height;
-	v4l2_event_queue_fh(&ctx->fh, &(struct v4l2_event){
-		.type = V4L2_EVENT_SOURCE_CHANGE,
-		.u.src_change.changes = V4L2_EVENT_SRC_CH_RESOLUTION,
-	});
+	gk_vdec_sf_apply_geometry(ctx, &vp6->sf, &geom,
+				  gk_vp6_on_geom_change, &cb, NULL);
 }
 
 static void gk_vp6_write_common(struct gk_vdec_ctx *ctx,
@@ -271,16 +298,17 @@ static void gk_vp6_write_common(struct gk_vdec_ctx *ctx,
 	u32 y_bytes = cur->y_bytes;
 	u32 coded_cols = model->coded_cols;
 	u32 coded_rows = model->coded_rows;
+	u32 coded_h = coded_rows * 16U;
 	u32 total_mbs = coded_cols * coded_rows;
-	u32 chroma = y_bytes;
+	u32 field_gap = pitch * (ALIGN(coded_h, 64U) - coded_h);
 	u32 local = (u32)((cursor & 15) * 8);
 	u32 rewind = pic->count + 8;
 	unsigned int i;
 
- 	memset(down, 0, GK_VDEC_DOWN_SLICE_OFF);
- 	memset(down + GK_VDEC_DOWN_REPORT_OFF, 0,
- 	       GK_VDEC_MAX_UP_REPORTS * 4U * sizeof(__le32));
- 	memset(down + GK_VDEC_DOWN_PIC_OFF, 0, 0x200U);
+	memset(down, 0, GK_VDEC_DOWN_SLICE_OFF);
+	memset(down + GK_VDEC_DOWN_REPORT_OFF, 0,
+	       GK_VDEC_MAX_UP_REPORTS * 4U * sizeof(__le32));
+	memset(down + GK_VDEC_DOWN_PIC_OFF, 0, 0x200U);
 	/* Common GK PUB (hal_vp6_write_pub_msg). */
 	gk_vdec_down_put(down, 0x08, 0x41000000U | ((total_mbs - 1U) & 0xfffffU));
 	gk_vdec_down_put(down, 0x0c, 0x0000c00aU);
@@ -301,8 +329,8 @@ static void gk_vp6_write_common(struct gk_vdec_ctx *ctx,
 	gk_vdec_down_put(down, 0x58, lower_32_bits(vdec->ext_mem.dma +
 					 GK_VDEC_EXT_SCRATCH_OFF +
 					 GK_VDEC_EXT_BASE_PMV_OFF) >> 4);
- 	/* VP6 has context-level top banks, not a per-surface PMV. */
- 	gk_vdec_down_put(down, 0x5c, 0);
+	/* VP6 has context-level top banks, not a per-surface PMV. */
+	gk_vdec_down_put(down, 0x5c, 0);
 	gk_vdec_down_put(down, 0x60, lower_32_bits(vdec->ext_mem.dma +
 					 GK_VDEC_EXT_SCRATCH_OFF +
 					 GK_VDEC_EXT_BASE_RCN_OFF) >> 4);
@@ -327,7 +355,7 @@ static void gk_vp6_write_common(struct gk_vdec_ctx *ctx,
 		gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x540 + i * 4,
 				 lower_32_bits(rdma + y_bytes * 3U / 2U) >> 4);
 		gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x580 + i * 4,
-				 lower_32_bits(rdma + chroma) >> 4);
+				 lower_32_bits(rdma) >> 4);
 	}
 	for (i = 0; i < 3; i++) {
 		gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x5c0 + i * 4, 0);
@@ -336,7 +364,7 @@ static void gk_vp6_write_common(struct gk_vdec_ctx *ctx,
 		gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x5d8 + i * 4,
 				 y_bytes);
 		gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x5e4 + i * 4,
-				 chroma);
+				 field_gap);
 		gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x5f0 + i * 4, 0);
 		gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x5fc + i * 4,
 				 pitch);
@@ -344,9 +372,9 @@ static void gk_vp6_write_common(struct gk_vdec_ctx *ctx,
 	}
 	gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x614,
 			 lower_32_bits(recon + y_bytes * 3U / 2U) >> 4);
-	gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x618, chroma);
+	gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x618, field_gap);
 	gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x61c,
-			 lower_32_bits(recon + chroma) >> 4);
+			 lower_32_bits(recon) >> 4);
 	gk_vdec_down_put(down, GK_VDEC_DOWN_CORE_OFF + 0x620, 0);
 
 	/* VP6 PIC fields (hal_vp6_write_pic_msg). */
@@ -404,30 +432,22 @@ static int gk_vp6_check_report(struct gk_vdec_ctx *ctx,
 	return covered == ctx->job_total_units ? 0 : -EIO;
 }
 
-static bool gk_vp6_capture_ready(struct gk_vdec_ctx *ctx,
-				 struct gk_vdec_vp6 *vp6)
-{
-	struct vb2_queue *cap = v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx);
-
-	if (!vb2_is_streaming(cap) || !v4l2_m2m_num_dst_bufs_ready(ctx->fh.m2m_ctx))
-		return false;
-	return vp6->capture_configured ||
-		(vp6->cap_width == vp6->display_width &&
-		 vp6->cap_height == vp6->display_height);
-}
-
-static void gk_vp6_flip_capture(struct gk_vdec_ctx *ctx,
-				 struct gk_vdec_frame_buf *surface,
-				 struct vb2_v4l2_buffer *dst)
+static int gk_vp6_flip_capture(struct gk_vdec_ctx *ctx,
+			       struct gk_vdec_frame_buf *surface,
+			       struct vb2_v4l2_buffer *dst)
 {
 	u8 *base = vb2_plane_vaddr(&dst->vb2_buf, 0);
 	u32 stride = ctx->dst_fmt.bytesperline;
 	u32 height = min(surface->height, ctx->dst_fmt.height);
 	u32 chroma_height = DIV_ROUND_UP(height, 2U);
+	size_t needed = (size_t)stride * (ctx->dst_fmt.height + chroma_height);
 	u32 y, x;
 
-	if (!base || !stride || !height)
-		return;
+	if (!base || !stride || !height ||
+	    vb2_plane_size(&dst->vb2_buf, 0) < needed)
+		return -EFAULT;
+	if (gk_vdec_vb2_begin_cpu_access(&dst->vb2_buf, DMA_BIDIRECTIONAL))
+		return -EIO;
 	for (y = 0; y < height / 2U; y++) {
 		u8 *top = base + (size_t)y * stride;
 		u8 *bottom = base + (size_t)(height - 1U - y) * stride;
@@ -443,6 +463,8 @@ static void gk_vp6_flip_capture(struct gk_vdec_ctx *ctx,
 		for (x = 0; x < stride; x++)
 			swap(top[x], bottom[x]);
 	}
+	gk_vdec_vb2_end_cpu_access(&dst->vb2_buf, DMA_BIDIRECTIONAL);
+	return 0;
 }
 
 static void gk_vp6_emit(struct gk_vdec_ctx *ctx, struct gk_vdec_vp6 *vp6)
@@ -450,15 +472,20 @@ static void gk_vp6_emit(struct gk_vdec_ctx *ctx, struct gk_vdec_vp6 *vp6)
 	struct vb2_v4l2_buffer *dst;
 	struct gk_vdec_frame_buf *surface;
 	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
+	int pret;
 
 	dst = v4l2_m2m_next_dst_buf(m2m);
 	if (!dst || !vp6->output_valid || vp6->display_slot < 0)
 		return;
 	surface = &vp6->surface[vp6->display_slot];
 	dst = v4l2_m2m_dst_buf_remove(m2m);
-	gk_vdec_present_frame(ctx, surface, dst);
- 	if (vp6->bottom_up)
- 		gk_vp6_flip_capture(ctx, surface, dst);
+	pret = gk_vdec_present_frame(ctx, surface, dst);
+	if (!pret && vp6->bottom_up)
+		pret = gk_vp6_flip_capture(ctx, surface, dst);
+	if (pret) {
+		vb2_set_plane_payload(&dst->vb2_buf, 0, 0);
+		dst->flags |= V4L2_BUF_FLAG_ERROR;
+	}
 	dst->vb2_buf.timestamp = surface->ref_ts;
 	dst->sequence = ctx->dst_seq++;
 	dst->field = V4L2_FIELD_NONE;
@@ -466,24 +493,21 @@ static void gk_vp6_emit(struct gk_vdec_ctx *ctx, struct gk_vdec_vp6 *vp6)
 			V4L2_BUF_FLAG_BFRAME | V4L2_BUF_FLAG_LAST);
 	dst->flags |= vp6->model[vp6->committed].picture.key ?
 		V4L2_BUF_FLAG_KEYFRAME : V4L2_BUF_FLAG_PFRAME;
-	vp6->output_valid = false;
-	vp6->display_slot = -1;
-	if (vp6->drain) {
-		vp6->drain = false;
-		if (vp6->eos) {
-			dst->flags |= V4L2_BUF_FLAG_LAST;
-			v4l2_m2m_mark_stopped(m2m);
-			v4l2_event_queue_fh(&ctx->fh, &gk_vdec_eos_event);
-			vp6->eos = false;
-		}
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&ctx->state_lock, flags);
+		vp6->output_valid = false;
+		vp6->display_slot = -1;
+		spin_unlock_irqrestore(&ctx->state_lock, flags);
 	}
-	v4l2_m2m_buf_done(dst, VB2_BUF_STATE_DONE);
+	gk_vdec_sf_finish_dst(ctx, dst, pret || surface->decode_error,
+			      gk_vdec_sf_end_drain(ctx, &vp6->sf, dst));
 }
 
 int gk_vdec_vp6_alloc(struct gk_vdec_ctx *ctx)
 {
 	struct gk_vdec_vp6 *vp6;
-	unsigned int i;
 	int ret;
 
 	if (ctx->vp6)
@@ -492,16 +516,14 @@ int gk_vdec_vp6_alloc(struct gk_vdec_ctx *ctx)
 	if (!vp6)
 		return -ENOMEM;
 	mutex_init(&vp6->lock);
+	gk_vdec_sf_init(&vp6->sf, 16U, true, false);
 	vp6->previous = -1;
 	vp6->golden = -1;
 	vp6->display_slot = -1;
- 	vp6->bottom_up = ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VP6;
+	vp6->bottom_up = ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VP6;
 	ctx->vp6 = vp6;
 	ret = gk_vdec_dma_alloc(ctx->vdec, &vp6->worker,
 				CV200_VP6_WORKER_SIZE, false);
-	for (i = 0; !ret && i < GK_VP6_TOPS; i++)
-		ret = gk_vdec_dma_alloc(ctx->vdec, &vp6->tops[i],
-					GK_VP6_TOP_SIZE, false);
 	if (ret) {
 		gk_vdec_vp6_free(ctx);
 		return ret;
@@ -512,41 +534,51 @@ int gk_vdec_vp6_alloc(struct gk_vdec_ctx *ctx)
 void gk_vdec_vp6_free(struct gk_vdec_ctx *ctx)
 {
 	struct gk_vdec_vp6 *vp6 = ctx->vp6;
-	unsigned int i;
 
 	if (!vp6)
 		return;
 	gk_vp6_free_surfaces(ctx, vp6);
-	for (i = 0; i < GK_VP6_TOPS; i++)
-		gk_vdec_dma_free(ctx->vdec, &vp6->tops[i]);
 	gk_vdec_dma_free(ctx->vdec, &vp6->worker);
 	kfree(vp6);
 	ctx->vp6 = NULL;
 }
 
-void gk_vdec_vp6_set_capture_configured(struct gk_vdec_ctx *ctx)
+void gk_vdec_vp6_try_cap_fmt(struct gk_vdec_ctx *ctx,
+			     struct v4l2_pix_format *pix)
 {
-	if (ctx->vp6)
-		ctx->vp6->capture_configured = true;
+	gk_vdec_sf_try_cap_fmt(ctx, ctx->vp6 ? &ctx->vp6->sf : NULL, pix);
 }
 
-void gk_vdec_vp6_start_streaming(struct gk_vdec_ctx *ctx, bool output)
+void gk_vdec_vp6_s_cap_fmt(struct gk_vdec_ctx *ctx,
+			   struct v4l2_pix_format *pix)
 {
 	struct gk_vdec_vp6 *vp6 = ctx->vp6;
 
+	gk_vdec_sf_s_cap_fmt(ctx, vp6 ? &vp6->sf : NULL,
+			     vp6 ? &vp6->lock : NULL, pix, NULL, NULL);
+}
+
+bool gk_vdec_vp6_get_display_size(struct gk_vdec_ctx *ctx, u32 *w, u32 *h)
+{
+	return gk_vdec_sf_get_display_size(ctx,
+					   ctx->vp6 ? &ctx->vp6->sf : NULL,
+					   w, h);
+}
+
+int gk_vdec_vp6_start_streaming(struct gk_vdec_ctx *ctx, bool output)
+{
+	struct gk_vdec_vp6 *vp6 = ctx->vp6;
+	int ret = 0;
+
 	if (!vp6)
-		return;
- 	if (output)
- 		vp6->bottom_up = ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VP6;
+		return 0;
 	mutex_lock(&vp6->lock);
-	if (!output) {
-		vp6->cap_width = ctx->dst_fmt.width;
-		vp6->cap_height = ctx->dst_fmt.height;
-		if (vp6->cap_width == vp6->display_width &&
-		    vp6->cap_height == vp6->display_height)
-			vp6->capture_configured = true;
-	}
+	if (output)
+		vp6->bottom_up = ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VP6;
+	else
+		ret = gk_vdec_sf_start_cap(ctx, &vp6->sf);
 	mutex_unlock(&vp6->lock);
+	return ret;
 }
 
 void gk_vdec_vp6_stop_streaming(struct gk_vdec_ctx *ctx, bool output)
@@ -556,25 +588,23 @@ void gk_vdec_vp6_stop_streaming(struct gk_vdec_ctx *ctx, bool output)
 	if (!vp6)
 		return;
 	mutex_lock(&vp6->lock);
-	if (output)
+	if (output) {
 		gk_vp6_reset_state(ctx, vp6);
-	else
-		vp6->capture_configured = false;
+		gk_vdec_sf_stop_out(ctx, &vp6->sf);
+	} else {
+		gk_vdec_sf_stop_cap(ctx, &vp6->sf);
+	}
 	mutex_unlock(&vp6->lock);
 }
 
 int gk_vdec_vp6_job_ready(struct gk_vdec_ctx *ctx)
 {
 	struct gk_vdec_vp6 *vp6 = ctx->vp6;
-	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
 
-	if (!vp6 || v4l2_m2m_has_stopped(m2m))
+	if (!vp6)
 		return 0;
-	if (vp6->output_valid || vp6->drain)
-		return gk_vp6_capture_ready(ctx, vp6);
-	if (!v4l2_m2m_num_src_bufs_ready(m2m))
-		return 0;
-	return !vp6->staged || gk_vp6_capture_ready(ctx, vp6);
+	guard(spinlock_irqsave)(&ctx->state_lock);
+	return gk_vdec_sf_job_ready_locked(ctx, &vp6->sf, vp6->staged, vp6->output_valid);
 }
 
 void gk_vdec_vp6_device_run(struct gk_vdec_ctx *ctx)
@@ -584,6 +614,7 @@ void gk_vdec_vp6_device_run(struct gk_vdec_ctx *ctx)
 	struct gk_vdec_hw_result res;
 	struct vb2_v4l2_buffer *src;
 	const struct cv200_vp6_pending *pending;
+	unsigned long flags;
 	unsigned int slot;
 	bool prepared = false;
 	int ret = 0;
@@ -597,17 +628,8 @@ void gk_vdec_vp6_device_run(struct gk_vdec_ctx *ctx)
 		gk_vp6_emit(ctx, vp6);
 		goto finish;
 	}
-	if (vp6->drain) {
-		if (gk_vp6_capture_ready(ctx, vp6) && vp6->display_slot >= 0)
-			gk_vp6_emit(ctx, vp6);
-		else if (!vp6->output_valid) {
-			vp6->drain = false;
-			if (vp6->eos) {
-				v4l2_m2m_mark_stopped(m2m);
-				gk_vdec_complete_empty_last(ctx);
-				vp6->eos = false;
-			}
-		}
+	if (gk_vdec_sf_draining(&vp6->sf)) {
+		gk_vdec_sf_end_drain(ctx, &vp6->sf, NULL);
 		goto finish;
 	}
 	src = v4l2_m2m_next_src_buf(m2m);
@@ -620,7 +642,7 @@ void gk_vdec_vp6_device_run(struct gk_vdec_ctx *ctx)
 		pending = &vp6->model[vp6->committed ^ 1U];
 		gk_vp6_set_geometry(ctx, vp6, pending);
 	}
-	if (!gk_vp6_capture_ready(ctx, vp6))
+	if (!gk_vdec_sf_capture_ready(ctx, &vp6->sf))
 		goto finish;
 	pending = &vp6->model[vp6->committed ^ 1U];
 	for (slot = 0; slot < GK_VP6_SLOTS; slot++)
@@ -631,22 +653,32 @@ void gk_vdec_vp6_device_run(struct gk_vdec_ctx *ctx)
 		ret = -EBUSY;
 		goto source_done;
 	}
-	ret = gk_vp6_ensure_surface(ctx, vp6, slot, vp6->coded_width,
-					vp6->coded_height, vp6->display_width,
-					vp6->display_height);
+	ret = gk_vp6_ensure_surface(ctx, vp6, slot, vp6->sf.coded_width,
+				    vp6->sf.coded_height,
+				    vp6->sf.display_width,
+				    vp6->sf.display_height);
 	if (ret)
 		goto source_done;
+	if (!pending->picture.key)
+		vp6->surface[slot].decode_error =
+			(vp6->previous >= 0 && vp6->surface[vp6->previous].decode_error) ||
+			(vp6->golden >= 0 && vp6->surface[vp6->golden].decode_error);
 	gk_vp6_write_common(ctx, vp6, pending, slot);
 	gk_vdec_dma_sync_for_device(ctx->vdec, &vp6->surface[slot].recon);
 	gk_vdec_dma_sync_for_device(ctx->vdec, &vp6->worker);
-	for (unsigned int i = 0; i < GK_VP6_TOPS; i++)
-		gk_vdec_dma_sync_for_device(ctx->vdec, &vp6->tops[i]);
 	ctx->job_inner_ram = false;
 	ctx->job_total_units = (u32)pending->model.coded_cols *
 			       pending->model.coded_rows;
+	gk_vdec_set_job_repair(ctx, &vp6->surface[slot],
+			       vp6->previous >= 0 ? &vp6->surface[vp6->previous] :
+			       vp6->golden >= 0 ? &vp6->surface[vp6->golden] : NULL,
+			       pending->model.coded_cols,
+			       pending->model.coded_rows, 4U, 0U);
 	ret = gk_vdec_hw_submit(ctx->vdec, ctx->down_msg.dma,
 				ctx->job_inner_ram, &res);
-	if (!ret)
+	if (!ret && res.needs_repair)
+		ret = gk_vdec_mdma_repair(ctx, &res);
+	else if (!ret)
 		ret = gk_vp6_check_report(ctx, &res);
 	prepared = true;
 source_done:
@@ -657,65 +689,35 @@ source_done:
 		if (pending->picture.golden_refresh)
 			vp6->golden = slot;
 		vp6->surface[slot].ref_ts = src->vb2_buf.timestamp;
+		spin_lock_irqsave(&ctx->state_lock, flags);
 		vp6->display_slot = slot;
 		vp6->output_valid = true;
 		vp6->staged = false;
- 	} else if (ret) {
- 		/* Pending syntax/model state is scratch; retain the last commit. */
- 		vp6->staged = false;
+		spin_unlock_irqrestore(&ctx->state_lock, flags);
+	} else if (ret) {
+		/* Pending syntax/model state is scratch; retain the last commit. */
+		spin_lock_irqsave(&ctx->state_lock, flags);
+		vp6->staged = false;
+		spin_unlock_irqrestore(&ctx->state_lock, flags);
 	}
-	if (src) {
-		if (v4l2_m2m_is_last_draining_src_buf(m2m, src)) {
-			vp6->drain = true;
-			vp6->eos = true;
-		}
-		src = v4l2_m2m_src_buf_remove(m2m);
-		src->sequence = ctx->src_seq++;
-		v4l2_m2m_buf_done(src, ret ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
-	}
-	if (vp6->output_valid && gk_vp6_capture_ready(ctx, vp6))
+	if (src)
+		gk_vdec_sf_finish_src(ctx, &vp6->sf, src, ret);
+	if (vp6->output_valid && gk_vdec_sf_capture_ready(ctx, &vp6->sf))
 		gk_vp6_emit(ctx, vp6);
 finish:
-	v4l2_m2m_job_finish(ctx->vdec->m2m_dev, m2m);
-	mutex_unlock(&vp6->lock);
+	{
+		struct gk_vdec_dev *vdec = ctx->vdec;
+
+		mutex_unlock(&vp6->lock);
+		v4l2_m2m_job_finish(vdec->m2m_dev, m2m);
+	}
 }
 
 int gk_vdec_vp6_decoder_cmd(struct gk_vdec_ctx *ctx,
 				struct v4l2_decoder_cmd *dc)
 {
 	struct gk_vdec_vp6 *vp6 = ctx->vp6;
-	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
-	int ret = 0;
 
-	if (!vp6)
-		return -EINVAL;
-	mutex_lock(&vp6->lock);
-	if (dc->cmd == V4L2_DEC_CMD_START) {
-		if (m2m->is_draining && !v4l2_m2m_has_stopped(m2m))
-			ret = -EBUSY;
-		else {
-			v4l2_m2m_clear_state(m2m);
-			vb2_clear_last_buffer_dequeued(v4l2_m2m_get_dst_vq(m2m));
-			vp6->capture_configured = true;
-			vp6->drain = false;
-			vp6->eos = false;
-		}
-	} else if (dc->cmd == V4L2_DEC_CMD_STOP) {
-		if (m2m->is_draining)
-			ret = -EBUSY;
-		else {
-			m2m->last_src_buf = v4l2_m2m_last_src_buf(m2m);
-			m2m->is_draining = true;
-			if (!m2m->last_src_buf) {
-				vp6->drain = true;
-				vp6->eos = true;
-			}
-		}
-	} else {
-		ret = -EINVAL;
-	}
-	mutex_unlock(&vp6->lock);
-	if (!ret)
-		v4l2_m2m_try_schedule(m2m);
-	return ret;
+	return gk_vdec_sf_decoder_cmd(ctx, vp6 ? &vp6->sf : NULL,
+				      vp6 ? &vp6->lock : NULL, dc->cmd);
 }

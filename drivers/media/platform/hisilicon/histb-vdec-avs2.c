@@ -686,7 +686,8 @@ int histb_avs2_prepare(struct histb_avs2_ctx *ctx, const struct histb_avs2_au *a
 
 			f->ref_top_field[i] = r->top_field;
 			job->ref_flags[i] = r->top_field | r->structure << 1 | r->top_first << 3;
-			distance = (r->poi < f->poi ? current_index - ref_index :
+			distance = (ref_index < current_index ?
+				    current_index - ref_index :
 				    ref_index - current_index) % 512;
 			if (!distance)
 				distance = 1;

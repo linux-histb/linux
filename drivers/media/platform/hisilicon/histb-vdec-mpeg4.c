@@ -10,6 +10,7 @@
  * Copyright (c) 2002-2004 Michael Niedermayer <michaelni@gmx.at>
  */
 
+#include <linux/export.h>
 #include "histb-vdec-mpeg4.h"
 
 #define HISTB_MPEG4_ARRAY_SIZE(array) (sizeof(array) / sizeof((array)[0]))
@@ -761,6 +762,7 @@ void histb_mpeg4_parser_reset(struct histb_mpeg4_parser *parser)
 {
 	mpeg4_zero(parser, sizeof(*parser));
 }
+EXPORT_SYMBOL_GPL(histb_mpeg4_parser_reset);
 
 int histb_mpeg4_parse_frame_at(struct histb_mpeg4_parser *parser,
 			       const __u8 *data, __u32 bytes, __u32 offset,
@@ -814,6 +816,7 @@ int histb_mpeg4_parse_frame_at(struct histb_mpeg4_parser *parser,
 	*next_offset = bytes;
 	return HISTB_MPEG4_NO_VOP;
 }
+EXPORT_SYMBOL_GPL(histb_mpeg4_parse_frame_at);
 
 int histb_mpeg4_parse_frame(struct histb_mpeg4_parser *parser,
 			    const __u8 *data, __u32 bytes,
@@ -847,6 +850,7 @@ int histb_mpeg4_validate_stateful_frame(struct histb_mpeg4_parser *parser,
 
 	return HISTB_MPEG4_OK;
 }
+EXPORT_SYMBOL_GPL(histb_mpeg4_validate_stateful_frame);
 
 int histb_mpeg4_plan_display(struct histb_mpeg4_display_state *state,
 			     __u8 coding_type, __u8 low_delay,
@@ -889,6 +893,7 @@ int histb_mpeg4_plan_display(struct histb_mpeg4_display_state *state,
 	}
 	return HISTB_MPEG4_OK;
 }
+EXPORT_SYMBOL_GPL(histb_mpeg4_plan_display);
 
 int histb_mpeg4_plan_drain(struct histb_mpeg4_display_state *state,
 			   struct histb_mpeg4_display_plan *plan)
@@ -903,6 +908,7 @@ int histb_mpeg4_plan_drain(struct histb_mpeg4_display_state *state,
 	}
 	return HISTB_MPEG4_OK;
 }
+EXPORT_SYMBOL_GPL(histb_mpeg4_plan_drain);
 
 static __u32 mpeg4_pack_matrix_word(const __u8 *matrix, __u32 column,
 				     __u32 half)
@@ -1035,6 +1041,7 @@ int histb_mpeg4_build_pic_msg(const struct histb_mpeg4_hw_picture *picture,
 	msg->d[63] = picture->slice_msg_addr & ~15U;
 	return HISTB_MPEG4_OK;
 }
+EXPORT_SYMBOL_GPL(histb_mpeg4_build_pic_msg);
 
 void histb_mpeg4_encode_v5r6_pic_msg(struct histb_mpeg4_pic_msg *msg)
 {
@@ -1047,6 +1054,7 @@ void histb_mpeg4_encode_v5r6_pic_msg(struct histb_mpeg4_pic_msg *msg)
 	msg->d[60] = 0;
 	msg->d[63] >>= 4;
 }
+EXPORT_SYMBOL_GPL(histb_mpeg4_encode_v5r6_pic_msg);
 
 int histb_mpeg4_build_regs(const struct histb_mpeg4_hw_picture *picture,
 			   const struct histb_mpeg4_slice *slices,
@@ -1098,6 +1106,7 @@ int histb_mpeg4_build_regs(const struct histb_mpeg4_hw_picture *picture,
 	regs->scd_emar = width_mb <= 120;
 	return HISTB_MPEG4_OK;
 }
+EXPORT_SYMBOL_GPL(histb_mpeg4_build_regs);
 
 static __u32 mpeg4_resync_marker_bits(const struct histb_mpeg4_frame *frame)
 {
@@ -1330,6 +1339,7 @@ int histb_mpeg4_parse_slices(const struct histb_mpeg4_frame *frame,
 	*slice_count = count;
 	return HISTB_MPEG4_OK;
 }
+EXPORT_SYMBOL_GPL(histb_mpeg4_parse_slices);
 
 int histb_mpeg4_make_single_slice(const struct histb_mpeg4_frame *frame,
 				  __u32 buffer_dma,
@@ -1468,6 +1478,7 @@ int histb_mpeg4_build_slice_messages(
 	*message_count = output;
 	return HISTB_MPEG4_OK;
 }
+EXPORT_SYMBOL_GPL(histb_mpeg4_build_slice_messages);
 
 int histb_mpeg4_encode_v5r6_slice_messages(
 				struct histb_mpeg4_slice_msg *messages,
@@ -1494,3 +1505,4 @@ int histb_mpeg4_encode_v5r6_slice_messages(
 	}
 	return HISTB_MPEG4_OK;
 }
+EXPORT_SYMBOL_GPL(histb_mpeg4_encode_v5r6_slice_messages);

@@ -30,6 +30,9 @@ config VIDEO_HISTB_VPSS
 	  To compile this driver as a module, choose M here. The module will be
 	  called histb-vpss.
 
+config VIDEO_HISTB_VDEC_PARSER
+	tristate
+
 config VIDEO_HISTB_VDEC
 	tristate "HiSilicon HiSTB video decoders"
 	depends on V4L_MEM2MEM_DRIVERS
@@ -37,6 +40,7 @@ config VIDEO_HISTB_VDEC
 	depends on HAS_DMA && OF && OF_RESERVED_MEM && CMA
 	select V4L2_MEM2MEM_DEV
 	select V4L2_VP9
+	select VIDEO_HISTB_VDEC_PARSER
 	select VIDEOBUF2_DMA_CONTIG
 	select VIDEO_HISTB_MEDIA_SMMU
 	select VIDEOBUF2_VMALLOC
@@ -67,14 +71,20 @@ config VIDEO_GK6323_VDEC
 	tristate "Goke GK6323V100C VDH video decoder"
 	depends on V4L_MEM2MEM_DRIVERS && MEDIA_CONTROLLER
 	depends on ARCH_GOKE || COMPILE_TEST
-	depends on HAS_DMA && OF
+	depends on HAS_DMA && OF && MFD_SYSCON
+	depends on VIDEO_HISTB_VPSS || !VIDEO_HISTB_VPSS
+	select VIDEO_HISTB_VDEC_PARSER
+	select VIDEO_HISTB_MEDIA_SMMU
 	select V4L2_MEM2MEM_DEV
 	select VIDEOBUF2_DMA_CONTIG
 	select VIDEOBUF2_VMALLOC
 	help
-	  Support the Goke GK6323V100C VDH (V5R7B5) video decoder through
-	  V4L2 stateless requests. Kept isolated from
-	  the HiSilicon CV200/MV310 histb-vdec driver.
+	  Support the Goke GK6323V100C VDH (V5R7B5) video decoder with both
+	  V4L2 stateless codecs (H.264/MVC, HEVC 8/10-bit, VP9 8/10-bit,
+	  MPEG-2, VP8, AVS/AVS+) and stateful M2M codecs (AVS2 8/10-bit,
+	  MPEG-1, MPEG-4 Part 2, VC-1 Annex G/L with hardware BPD, VP6/F/A),
+	  plus 10-bit P010/HT10, 4K HFBC, MDMA0 repair, and hardware SCD.
+	  The syntax parsers are shared with HiSilicon CV200/MV310.
 
 	  To compile this driver as a module, choose M here. The module will be
 	  called gk-vdec.

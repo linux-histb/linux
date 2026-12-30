@@ -2,6 +2,7 @@
 /*
  * Progressive VP6 / VP6F bitstream parser and VDH parameter preparation.
  */
+#include <linux/export.h>
 #include <linux/errno.h>
 #include <linux/minmax.h>
 #include <linux/stddef.h>
@@ -507,3 +508,4 @@ int cv200_vp6_prepare(const u8 *packet, size_t size,
 	pack_worker(&pending->model, previous, pic->huffman, worker);
 	return 0;
 }
+EXPORT_SYMBOL_GPL(cv200_vp6_prepare);

@@ -15,11 +15,6 @@
 #define V5R6_RESET_REQUEST	0xf80c
 #define V5R6_RESET_ACK		0xf810
 
-static void histb_v5r6_address_word(__le32 *word)
-{
-	*word = cpu_to_le32(le32_to_cpu(*word) >> 4);
-}
-
 int histb_v5r6_configure_clock(struct regmap *crg)
 {
 	u32 mask = GENMASK(9, 8) | GENMASK(16, 12) | BIT(17);
@@ -136,25 +131,6 @@ void histb_v5r6_encode_hevc_slice(__le32 *slice)
 	/* Native V5R6 slice message explicitly initializes this PMV control. */
 	slice[37] = cpu_to_le32(BIT(27));
 	histb_v5r6_address_word(&slice[63]);
-}
-
-void histb_v5r6_encode_mpeg2_picture(__le32 *picture)
-{
-	unsigned int i;
-
-	/* mp2_hal_cfg_dn_msg: syntax D0-D3 and matrices D16-D47 match. */
-	for (i = 4; i <= 7; i++)
-		histb_v5r6_address_word(&picture[i]);
-	histb_v5r6_address_word(&picture[48]);
-	histb_v5r6_address_word(&picture[63]);
-}
-
-void histb_v5r6_encode_mpeg2_slice(__le32 *slice)
-{
-	/* mp2_hal_write_slice_msg: 24-bit relative 16-byte addresses. */
-	slice[1] = cpu_to_le32((le32_to_cpu(slice[1]) >> 4) & 0xffffff);
-	slice[3] = cpu_to_le32((le32_to_cpu(slice[3]) >> 4) & 0xffffff);
-	histb_v5r6_address_word(&slice[7]);
 }
 
 void histb_v5r6_encode_avs_picture(__le32 *picture,

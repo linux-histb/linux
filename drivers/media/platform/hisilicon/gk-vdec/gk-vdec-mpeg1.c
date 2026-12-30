@@ -2,10 +2,7 @@
 /*
  * GK6323V100C Stateful MPEG-1 decoder.
  *
- * The MPEG-1 parser and the V5R6 MPEG-2 message encoding are kept verbatim
- * from the reviewed histb implementation.  The queue, surface ownership and
- * GK6323 DOWN message launch are local to gk-vdec.  The GK message words are
- * the same hal_mpeg2 contract already used by gk-vdec-mpeg2.c; in particular
+ * Both VDH backends share the MPEG-1 parser and MPEG-2 wire format.
  * D0[25] is the factory MPEG-1 selector.
  */
 
@@ -17,30 +14,8 @@
 #include <media/videobuf2-dma-contig.h>
 
 #include <media/v4l2-event.h>
-#include "gk-vdec.h"
+#include "gk-vdec-stateful.h"
 #include "../histb-vdec-mpeg1.h"
-#include "../histb-vdec-v5r6.h"
-
-/* The reviewed MV310 builder calls these two pure wire encoders. */
-void histb_v5r6_encode_mpeg2_picture(__le32 *picture)
-{
-	unsigned int i;
-
-	for (i = 4; i <= 7; i++)
-		picture[i] = cpu_to_le32(le32_to_cpu(picture[i]) >> 4);
-	picture[48] = cpu_to_le32(le32_to_cpu(picture[48]) >> 4);
-	picture[63] = cpu_to_le32(le32_to_cpu(picture[63]) >> 4);
-}
-
-void histb_v5r6_encode_mpeg2_slice(__le32 *slice)
-{
-	slice[1] = cpu_to_le32((le32_to_cpu(slice[1]) >> 4) & 0xffffff);
-	slice[3] = cpu_to_le32((le32_to_cpu(slice[3]) >> 4) & 0xffffff);
-	slice[7] = cpu_to_le32(le32_to_cpu(slice[7]) >> 4);
-}
-
-/* Pull in the audited syntax parser and logical MPEG-2/MPEG-1 message builder. */
-#include "../histb-vdec-mpeg1.c"
 
 #define GK_MPEG1_SLOTS		HISTB_MPEG1_SLOTS
 #define GK_MPEG1_SLICE_SIZE	(HISTB_MPEG1_SLICE_WORDS * sizeof(__le32))
@@ -49,19 +24,20 @@ void histb_v5r6_encode_mpeg2_slice(__le32 *slice)
 struct gk_vdec_mpeg1 {
 	struct mutex lock;
 	struct histb_mpeg1_ctx decoder;
+	struct histb_mpeg1_ctx next_decoder;
 	struct histb_mpeg1_au au;
 	struct histb_mpeg1_job job;
 	struct histb_mpeg1_output output;
 	struct gk_vdec_frame_buf surface[GK_MPEG1_SLOTS];
 	struct gk_vdec_dma_buf pmv_top;
+	struct gk_vdec_sf sf;
 	bool au_valid;
 	bool output_valid;
-	bool drain;
-	bool eos;
-	bool capture_configured;
-	u32 cap_width;
-	u32 cap_height;
-	u32 cap_pixfmt;
+	bool source_change;
+	u32 pending_width;
+	u32 pending_height;
+	u32 pending_disp_width;
+	u32 pending_disp_height;
 };
 
 static void gk_mpeg1_free_surface(struct gk_vdec_ctx *ctx,
@@ -132,7 +108,8 @@ static int gk_mpeg1_copy_source(struct gk_vdec_ctx *ctx,
 	const u8 *data;
 	int ret;
 
-	if (offset > payload || payload - offset > HISTB_MPEG1_MAX_BYTES ||
+	if (payload > vb2_plane_size(&src->vb2_buf, 0) ||
+	    offset > payload || payload - offset > HISTB_MPEG1_MAX_BYTES ||
 	    payload - offset > GK_VDEC_MAX_BITSTREAM - GK_VDEC_STREAM_GUARD)
 		return -EINVAL;
 	*used = payload - offset;
@@ -144,7 +121,11 @@ static int gk_mpeg1_copy_source(struct gk_vdec_ctx *ctx,
 	ret = gk_vdec_ensure_bitstream(ctx, *used + GK_VDEC_STREAM_GUARD, 0);
 	if (ret)
 		return ret;
+	ret = gk_vdec_vb2_begin_cpu_access(&src->vb2_buf, DMA_FROM_DEVICE);
+	if (ret)
+		return ret;
 	memcpy(ctx->bitstream.cpu, data + offset, *used);
+	gk_vdec_vb2_end_cpu_access(&src->vb2_buf, DMA_FROM_DEVICE);
 	memset(ctx->bitstream.cpu + *used, 0, GK_VDEC_STREAM_GUARD);
 	return 0;
 }
@@ -234,6 +215,7 @@ static void gk_mpeg1_init_common_msg(struct gk_vdec_ctx *ctx,
 	/* The factory MPEG-2 fallback stream window includes the 24-bit lookahead. */
 	{
 		__le32 *pic = down + GK_VDEC_DOWN_PIC_OFF;
+
 		pic[8] = 0;
 		pic[9] = cpu_to_le32((payload * 8U + 24U) |
 				((u32)((ctx->bitstream.dma - stream_base) * 8U) << 24));
@@ -241,7 +223,7 @@ static void gk_mpeg1_init_common_msg(struct gk_vdec_ctx *ctx,
 		pic[11] = 0;
 	}
 
-	ctx->job_inner_ram = false;
+	ctx->job_inner_ram = inner_ram;
 	ctx->job_total_units = width_mbs * height_mbs;
 	(void)mp;
 }
@@ -377,29 +359,55 @@ static int gk_mpeg1_check_report(struct gk_vdec_ctx *ctx,
 	return last_end + 1U >= ctx->job_total_units ? 0 : -EIO;
 }
 
-static bool gk_mpeg1_capture_ready(struct gk_vdec_ctx *ctx,
-				   struct gk_vdec_mpeg1 *mp)
+static void gk_mpeg1_update_format(struct gk_vdec_ctx *ctx,
+				   struct gk_vdec_mpeg1 *mp,
+				   u32 width, u32 height,
+				   u32 disp_w, u32 disp_h,
+				   struct vb2_v4l2_buffer *last)
 {
-	struct vb2_queue *cap = v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx);
+	struct gk_vdec_sf_geom geom = {
+		.coded_width = width,
+		.coded_height = height,
+		.display_width = disp_w ?: width,
+		.display_height = disp_h ?: height,
+		.src_width = width,
+		.src_height = height,
+	};
 
-	if (!vb2_is_streaming(cap) || !v4l2_m2m_num_dst_bufs_ready(ctx->fh.m2m_ctx))
-		return false;
-	return mp->capture_configured ||
-		(mp->cap_width == ctx->src_fmt.width &&
-		 mp->cap_height == ctx->src_fmt.height);
+	gk_vdec_sf_apply_geometry(ctx, &mp->sf, &geom, NULL, NULL, last);
+}
+
+static bool gk_mpeg1_end_drain(struct gk_vdec_ctx *ctx, struct gk_vdec_mpeg1 *mp,
+			       struct vb2_v4l2_buffer *last)
+{
+	if (mp->sf.reorder) {
+		histb_mpeg1_clear_dpb(&mp->decoder);
+		gk_mpeg1_free_surfaces(ctx, mp);
+	}
+	if (mp->source_change) {
+		mp->source_change = false;
+		gk_mpeg1_update_format(ctx, mp, mp->pending_width, mp->pending_height,
+				       mp->pending_disp_width, mp->pending_disp_height, last);
+	}
+	return gk_vdec_sf_end_drain(ctx, &mp->sf, last);
 }
 
 static void gk_mpeg1_emit(struct gk_vdec_ctx *ctx, struct gk_vdec_mpeg1 *mp)
 {
 	struct vb2_v4l2_buffer *dst;
 	struct gk_vdec_frame_buf *surface;
+	bool decode_err;
+	int pret;
 
 	dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
 	if (!dst || !mp->output_valid)
 		return;
 	surface = &mp->surface[mp->output.slot];
+	decode_err = surface->decode_error;
 	dst = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
-	gk_vdec_present_frame(ctx, surface, dst);
+	pret = gk_vdec_present_frame(ctx, surface, dst);
+	if (pret)
+		dst->flags |= V4L2_BUF_FLAG_ERROR;
 	dst->vb2_buf.timestamp = mp->output.timestamp;
 	dst->sequence = ctx->dst_seq++;
 	dst->field = V4L2_FIELD_NONE;
@@ -409,19 +417,18 @@ static void gk_mpeg1_emit(struct gk_vdec_ctx *ctx, struct gk_vdec_mpeg1 *mp)
 		V4L2_BUF_FLAG_KEYFRAME :
 		mp->output.type == V4L2_MPEG2_PIC_CODING_TYPE_B ?
 		V4L2_BUF_FLAG_BFRAME : V4L2_BUF_FLAG_PFRAME;
-	mp->output_valid = histb_mpeg1_next_output(&mp->decoder, mp->drain,
-						   &mp->output) > 0;
-	if (mp->drain && !mp->output_valid) {
-		histb_mpeg1_clear_dpb(&mp->decoder);
-			mp->drain = false;
-			if (mp->eos) {
-				dst->flags |= V4L2_BUF_FLAG_LAST;
-				v4l2_m2m_mark_stopped(ctx->fh.m2m_ctx);
-				v4l2_event_queue_fh(&ctx->fh, &gk_vdec_eos_event);
-				mp->eos = false;
-			}
+	{
+		unsigned long flags;
+		bool next_out = histb_mpeg1_next_output(&mp->decoder, gk_vdec_sf_draining(&mp->sf),
+							&mp->output) > 0;
+
+		spin_lock_irqsave(&ctx->state_lock, flags);
+		mp->output_valid = next_out;
+		spin_unlock_irqrestore(&ctx->state_lock, flags);
 	}
-	v4l2_m2m_buf_done(dst, VB2_BUF_STATE_DONE);
+	gk_vdec_sf_finish_dst(ctx, dst, pret || decode_err,
+			      gk_vdec_sf_draining(&mp->sf) && !mp->output_valid &&
+			      gk_mpeg1_end_drain(ctx, mp, dst));
 }
 
 int gk_vdec_mpeg1_alloc(struct gk_vdec_ctx *ctx)
@@ -435,6 +442,7 @@ int gk_vdec_mpeg1_alloc(struct gk_vdec_ctx *ctx)
 	if (!mp)
 		return -ENOMEM;
 	mutex_init(&mp->lock);
+	gk_vdec_sf_init(&mp->sf, 16U, false, false);
 	histb_mpeg1_init(&mp->decoder);
 	ret = gk_vdec_dma_alloc(ctx->vdec, &mp->pmv_top,
 				GK_MPEG1_PMV_TOP_SIZE, false);
@@ -457,46 +465,66 @@ void gk_vdec_mpeg1_free(struct gk_vdec_ctx *ctx)
 	ctx->mpeg1 = NULL;
 }
 
-void gk_vdec_mpeg1_set_capture_configured(struct gk_vdec_ctx *ctx)
+void gk_vdec_mpeg1_try_cap_fmt(struct gk_vdec_ctx *ctx,
+			       struct v4l2_pix_format *pix)
 {
-	if (ctx->mpeg1)
-		ctx->mpeg1->capture_configured = true;
+	gk_vdec_sf_try_cap_fmt(ctx, ctx->mpeg1 ? &ctx->mpeg1->sf : NULL, pix);
 }
 
-void gk_vdec_mpeg1_start_streaming(struct gk_vdec_ctx *ctx, bool output)
+void gk_vdec_mpeg1_s_cap_fmt(struct gk_vdec_ctx *ctx,
+			     struct v4l2_pix_format *pix)
 {
 	struct gk_vdec_mpeg1 *mp = ctx->mpeg1;
 
+	gk_vdec_sf_s_cap_fmt(ctx, mp ? &mp->sf : NULL,
+			     mp ? &mp->lock : NULL, pix, NULL, NULL);
+}
+
+bool gk_vdec_mpeg1_get_display_size(struct gk_vdec_ctx *ctx, u32 *w, u32 *h)
+{
+	return gk_vdec_sf_get_display_size(ctx,
+					   ctx->mpeg1 ? &ctx->mpeg1->sf : NULL,
+					   w, h);
+}
+
+int gk_vdec_mpeg1_start_streaming(struct gk_vdec_ctx *ctx, bool output)
+{
+	struct gk_vdec_mpeg1 *mp = ctx->mpeg1;
+	int ret = 0;
+
 	if (!mp)
-		return;
+		return 0;
 	mutex_lock(&mp->lock);
-	if (!output) {
-		mp->cap_width = ctx->dst_fmt.width;
-		mp->cap_height = ctx->dst_fmt.height;
-		mp->cap_pixfmt = ctx->dst_fmt.pixelformat;
-		if (mp->cap_width == ctx->src_fmt.width &&
-		    mp->cap_height == ctx->src_fmt.height)
-			mp->capture_configured = true;
-	}
+	if (!output)
+		ret = gk_vdec_sf_start_cap(ctx, &mp->sf);
 	mutex_unlock(&mp->lock);
+	return ret;
 }
 
 void gk_vdec_mpeg1_stop_streaming(struct gk_vdec_ctx *ctx, bool output)
 {
 	struct gk_vdec_mpeg1 *mp = ctx->mpeg1;
+	unsigned long flags;
 
 	if (!mp)
 		return;
 	mutex_lock(&mp->lock);
 	if (output) {
 		histb_mpeg1_init(&mp->decoder);
+		memset(&mp->au, 0, sizeof(mp->au));
+		spin_lock_irqsave(&ctx->state_lock, flags);
 		mp->au_valid = false;
 		mp->output_valid = false;
-		mp->drain = false;
-		mp->eos = false;
+		mp->source_change = false;
+		mp->pending_width = 0;
+		mp->pending_height = 0;
+		mp->pending_disp_width = 0;
+		mp->pending_disp_height = 0;
+		spin_unlock_irqrestore(&ctx->state_lock, flags);
+		gk_vdec_sf_stop_out(ctx, &mp->sf);
 		gk_mpeg1_free_surfaces(ctx, mp);
 	} else {
-		mp->capture_configured = false;
+		gk_vdec_sf_stop_cap(ctx, &mp->sf);
 	}
 	mutex_unlock(&mp->lock);
 }
@@ -504,21 +532,26 @@ void gk_vdec_mpeg1_stop_streaming(struct gk_vdec_ctx *ctx, bool output)
 int gk_vdec_mpeg1_job_ready(struct gk_vdec_ctx *ctx)
 {
 	struct gk_vdec_mpeg1 *mp = ctx->mpeg1;
-	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
+	bool has_frame;
 
-	if (!mp || v4l2_m2m_has_stopped(m2m))
+	if (!mp)
 		return 0;
-	if (mp->output_valid || mp->drain)
-		return gk_mpeg1_capture_ready(ctx, mp);
-	if (!v4l2_m2m_num_src_bufs_ready(m2m))
-		return 0;
-	return !mp->au_valid || gk_mpeg1_capture_ready(ctx, mp);
+	guard(spinlock_irqsave)(&ctx->state_lock);
+	has_frame = mp->output_valid;
+	if (mp->sf.stop == GK_STOP_DRAINING) {
+		unsigned int i;
+
+		for (i = 0; i < GK_MPEG1_SLOTS; i++)
+			has_frame |= mp->decoder.frame[i].output;
+	}
+	return gk_vdec_sf_job_ready_locked(ctx, &mp->sf, mp->au_valid, has_frame);
 }
 
 static int gk_mpeg1_parse_source(struct gk_vdec_ctx *ctx,
 				 struct gk_vdec_mpeg1 *mp,
 				 struct vb2_v4l2_buffer *src)
 {
+	unsigned long flags;
 	u32 used;
 	int ret;
 
@@ -526,14 +559,27 @@ static int gk_mpeg1_parse_source(struct gk_vdec_ctx *ctx,
 	if (ret)
 		return ret;
 	if (!used) {
-		mp->drain = true;
-		mp->eos = true;
+		memset(&mp->au, 0, sizeof(mp->au));
+		gk_vdec_sf_start_eos(ctx, &mp->sf);
 		return 0;
 	}
-	ret = histb_mpeg1_parse(&mp->decoder, ctx->bitstream.cpu, used, &mp->au);
+	mp->next_decoder = mp->decoder;
+	ret = histb_mpeg1_parse(&mp->next_decoder, ctx->bitstream.cpu, used,
+				&mp->au);
 	if (ret < 0)
 		return ret;
+	if (mp->au.sequence_present || ret > 0) {
+		u32 w = ALIGN(mp->au.sequence.control.horizontal_size, 16U);
+		u32 h = ALIGN(mp->au.sequence.control.vertical_size, 16U);
+
+		if (w < GK_VDEC_MIN_WIDTH || w > GK_VDEC_MAX_WIDTH ||
+		    h < GK_VDEC_MIN_HEIGHT || h > GK_VDEC_MAX_HEIGHT)
+			return -EOPNOTSUPP;
+	}
+	mp->decoder = mp->next_decoder;
+	spin_lock_irqsave(&ctx->state_lock, flags);
 	mp->au_valid = ret > 0;
+	spin_unlock_irqrestore(&ctx->state_lock, flags);
 	return ret;
 }
 
@@ -557,31 +603,98 @@ void gk_vdec_mpeg1_device_run(struct gk_vdec_ctx *ctx)
 		gk_mpeg1_emit(ctx, mp);
 		goto finish;
 	}
-	if (mp->drain) {
-		mp->output_valid = histb_mpeg1_next_output(&mp->decoder, true,
-							  &mp->output) > 0;
-			if (mp->output_valid) {
-				gk_mpeg1_emit(ctx, mp);
-				goto finish;
-			}
-		histb_mpeg1_clear_dpb(&mp->decoder);
-			mp->drain = false;
-			if (mp->eos) {
-				v4l2_m2m_mark_stopped(m2m);
-				gk_vdec_complete_empty_last(ctx);
-				mp->eos = false;
-			}
+	if (gk_vdec_sf_draining(&mp->sf)) {
+		unsigned long flags;
+		bool next_out = histb_mpeg1_next_output(&mp->decoder, true,
+							&mp->output) > 0;
+
+		spin_lock_irqsave(&ctx->state_lock, flags);
+		mp->output_valid = next_out;
+		spin_unlock_irqrestore(&ctx->state_lock, flags);
+		if (mp->output_valid) {
+			gk_mpeg1_emit(ctx, mp);
 			goto finish;
+		}
+		gk_mpeg1_end_drain(ctx, mp, NULL);
+		goto finish;
 	}
 	src = v4l2_m2m_next_src_buf(m2m);
 	if (!src)
 		goto finish;
 	if (!mp->au_valid) {
 		ret = gk_mpeg1_parse_source(ctx, mp, src);
+		if (ret == 0 && mp->au.sequence_present) {
+			u32 disp_w = mp->au.sequence.control.horizontal_size;
+			u32 disp_h = mp->au.sequence.control.vertical_size;
+			u32 w = ALIGN(disp_w, 16U);
+			u32 h = ALIGN(disp_h, 16U);
+			bool geom_changed = w && h &&
+				gk_vdec_sf_geom_changed(ctx, &mp->sf, w, h,
+							disp_w, disp_h, false,
+							NULL, NULL, NULL);
+
+			if ((mp->au.reset_before || geom_changed) &&
+			    histb_mpeg1_busy_slots(&mp->decoder)) {
+				unsigned long flags;
+
+				mp->pending_width = w;
+				mp->pending_height = h;
+				mp->pending_disp_width = disp_w;
+				mp->pending_disp_height = disp_h;
+				mp->source_change = true;
+				spin_lock_irqsave(&ctx->state_lock, flags);
+				mp->sf.reorder = true;
+				spin_unlock_irqrestore(&ctx->state_lock, flags);
+			} else if (!histb_mpeg1_busy_slots(&mp->decoder)) {
+				if (geom_changed)
+					gk_mpeg1_free_surfaces(ctx, mp);
+				gk_mpeg1_update_format(ctx, mp, w, h,
+						       disp_w, disp_h, NULL);
+			}
+		}
+		if (ret == 0 && mp->au.sequence_end) {
+			if (histb_mpeg1_busy_slots(&mp->decoder)) {
+				unsigned long flags;
+
+				spin_lock_irqsave(&ctx->state_lock, flags);
+				mp->sf.reorder = true;
+				spin_unlock_irqrestore(&ctx->state_lock, flags);
+			} else {
+				histb_mpeg1_clear_dpb(&mp->decoder);
+			}
+		}
 		if (ret <= 0)
 			goto source_done;
 	}
-	if (!gk_mpeg1_capture_ready(ctx, mp))
+	{
+		u32 disp_w = mp->au.sequence.control.horizontal_size;
+		u32 disp_h = mp->au.sequence.control.vertical_size;
+		u32 w = ALIGN(disp_w, 16U);
+		u32 h = ALIGN(disp_h, 16U);
+		bool geom_changed = w && h &&
+			gk_vdec_sf_geom_changed(ctx, &mp->sf, w, h,
+						disp_w, disp_h, false,
+						NULL, NULL, NULL);
+
+		if ((mp->au.reset_before || geom_changed) &&
+		    histb_mpeg1_busy_slots(&mp->decoder)) {
+			unsigned long flags;
+
+			mp->pending_width = w;
+			mp->pending_height = h;
+			mp->pending_disp_width = disp_w;
+			mp->pending_disp_height = disp_h;
+			mp->source_change = true;
+			spin_lock_irqsave(&ctx->state_lock, flags);
+			mp->sf.reorder = true;
+			spin_unlock_irqrestore(&ctx->state_lock, flags);
+			goto finish;
+		}
+		if (geom_changed)
+			gk_mpeg1_free_surfaces(ctx, mp);
+		gk_mpeg1_update_format(ctx, mp, w, h, disp_w, disp_h, NULL);
+	}
+	if (!gk_vdec_sf_capture_ready(ctx, &mp->sf))
 		goto finish;
 	{
 		u16 busy = histb_mpeg1_busy_slots(&mp->decoder);
@@ -607,16 +720,22 @@ void gk_vdec_mpeg1_device_run(struct gk_vdec_ctx *ctx)
 		if (mp->job.backward != HISTB_MPEG1_NO_SLOT)
 			backward = &mp->surface[mp->job.backward];
 		ret = gk_mpeg1_ensure_surface(ctx, mp, mp->job.slot, width, height);
-		if (!ret && forward)
-			ret = gk_mpeg1_ensure_surface(ctx, mp, mp->job.forward,
-						      width, height);
-		if (!ret && backward)
-			ret = gk_mpeg1_ensure_surface(ctx, mp, mp->job.backward,
-						      width, height);
+		if (!ret && forward &&
+		    (!forward->recon_valid || forward->width != width ||
+		     forward->height != height || forward->pitch != cur->pitch ||
+		     forward->y_bytes != cur->y_bytes))
+			ret = -EINVAL;
+		if (!ret && backward &&
+		    (!backward->recon_valid || backward->width != width ||
+		     backward->height != height || backward->pitch != cur->pitch ||
+		     backward->y_bytes != cur->y_bytes))
+			ret = -EINVAL;
 		if (!ret)
 			ret = gk_mpeg1_build_msg(ctx, mp, cur, forward, backward,
 						 mp->au.size);
 		if (!ret) {
+			cur->decode_error = (forward && forward->decode_error) ||
+					    (backward && backward->decode_error);
 			gk_vdec_dma_sync_for_device(vdec, &cur->recon);
 			gk_vdec_dma_sync_for_device(vdec, &cur->pmv);
 			gk_vdec_dma_sync_for_device(vdec, &mp->pmv_top);
@@ -628,72 +747,62 @@ void gk_vdec_mpeg1_device_run(struct gk_vdec_ctx *ctx)
 				gk_vdec_dma_sync_for_device(vdec, &backward->recon);
 				gk_vdec_dma_sync_for_device(vdec, &backward->pmv);
 			}
+			gk_vdec_set_job_repair(ctx, cur, forward ?: backward,
+					       width / 16U, height / 16U, 4U, 0U);
 			ret = gk_vdec_hw_submit(vdec, ctx->down_msg.dma,
 						ctx->job_inner_ram, &res);
-			if (!ret)
+			if (!ret && res.needs_repair)
+				ret = gk_vdec_mdma_repair(ctx, &res);
+			else if (!ret)
 				ret = gk_mpeg1_check_report(ctx, &res);
 		}
 	}
 source_done:
 	if (prepared)
 		histb_mpeg1_complete(&mp->decoder, &mp->job, !ret);
+	if (prepared && !ret && mp->au.sequence_end) {
+		if (histb_mpeg1_busy_slots(&mp->decoder)) {
+			unsigned long flags;
+
+			spin_lock_irqsave(&ctx->state_lock, flags);
+			mp->sf.reorder = true;
+			spin_unlock_irqrestore(&ctx->state_lock, flags);
+		} else {
+			histb_mpeg1_clear_dpb(&mp->decoder);
+		}
+	}
 	if (ret)
 		dev_err_ratelimited(vdec->dev, "MPEG1 AU decode failed: %d\n", ret);
-	mp->au_valid = false;
-	if (src) {
-		if (v4l2_m2m_is_last_draining_src_buf(m2m, src)) {
-			mp->drain = true;
-			mp->eos = true;
-		}
-		src = v4l2_m2m_src_buf_remove(m2m);
-		src->sequence = ctx->src_seq++;
-		v4l2_m2m_buf_done(src, ret ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&ctx->state_lock, flags);
+		mp->au_valid = false;
+		spin_unlock_irqrestore(&ctx->state_lock, flags);
 	}
-	mp->output_valid = histb_mpeg1_next_output(&mp->decoder, mp->drain,
-						   &mp->output) > 0;
-	if (mp->output_valid && gk_mpeg1_capture_ready(ctx, mp))
+	if (src)
+		gk_vdec_sf_finish_src(ctx, &mp->sf, src, ret);
+	{
+		unsigned long flags;
+		bool next_out = histb_mpeg1_next_output(&mp->decoder, gk_vdec_sf_draining(&mp->sf),
+							&mp->output) > 0;
+
+		spin_lock_irqsave(&ctx->state_lock, flags);
+		mp->output_valid = next_out;
+		spin_unlock_irqrestore(&ctx->state_lock, flags);
+	}
+	if (mp->output_valid && gk_vdec_sf_capture_ready(ctx, &mp->sf))
 		gk_mpeg1_emit(ctx, mp);
 finish:
-	v4l2_m2m_job_finish(vdec->m2m_dev, m2m);
 	mutex_unlock(&mp->lock);
+	v4l2_m2m_job_finish(vdec->m2m_dev, m2m);
 }
 
 int gk_vdec_mpeg1_decoder_cmd(struct gk_vdec_ctx *ctx,
-			       struct v4l2_decoder_cmd *dc)
+				struct v4l2_decoder_cmd *dc)
 {
 	struct gk_vdec_mpeg1 *mp = ctx->mpeg1;
-	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
-	int ret = 0;
 
-	if (!mp)
-		return -EINVAL;
-	mutex_lock(&mp->lock);
-	if (dc->cmd == V4L2_DEC_CMD_START) {
-		if (m2m->is_draining && !v4l2_m2m_has_stopped(m2m))
-			ret = -EBUSY;
-		else {
-			v4l2_m2m_clear_state(m2m);
-			vb2_clear_last_buffer_dequeued(v4l2_m2m_get_dst_vq(m2m));
-			mp->capture_configured = true;
-			mp->drain = false;
-			mp->eos = false;
-		}
-	} else if (dc->cmd == V4L2_DEC_CMD_STOP) {
-		if (m2m->is_draining)
-			ret = -EBUSY;
-		else {
-			m2m->last_src_buf = v4l2_m2m_last_src_buf(m2m);
-			m2m->is_draining = true;
-			if (!m2m->last_src_buf) {
-				mp->drain = true;
-				mp->eos = true;
-			}
-		}
-	} else {
-		ret = -EINVAL;
-	}
-	mutex_unlock(&mp->lock);
-	if (!ret)
-		v4l2_m2m_try_schedule(m2m);
-	return ret;
+	return gk_vdec_sf_decoder_cmd(ctx, mp ? &mp->sf : NULL,
+				      mp ? &mp->lock : NULL, dc->cmd);
 }

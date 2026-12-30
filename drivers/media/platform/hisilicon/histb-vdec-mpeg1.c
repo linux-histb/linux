@@ -8,6 +8,7 @@
  */
 #include <linux/errno.h>
 #include <linux/kernel.h>
+#include <linux/module.h>
 #include <linux/string.h>
 
 #include "histb-vdec-mpeg1.h"
@@ -237,6 +238,7 @@ void histb_mpeg1_init(struct histb_mpeg1_ctx *ctx)
 	ctx->pending_slot = HISTB_MPEG1_NO_SLOT;
 	ctx->need_intra = true;
 }
+EXPORT_SYMBOL_GPL(histb_mpeg1_init);
 
 int histb_mpeg1_parse(struct histb_mpeg1_ctx *ctx, const u8 *data, u32 size,
 		     struct histb_mpeg1_au *au)
@@ -345,6 +347,7 @@ int histb_mpeg1_parse(struct histb_mpeg1_ctx *ctx, const u8 *data, u32 size,
 	}
 	return au->picture_present ? 1 : 0;
 }
+EXPORT_SYMBOL_GPL(histb_mpeg1_parse);
 
 u16 histb_mpeg1_busy_slots(const struct histb_mpeg1_ctx *ctx)
 {
@@ -357,6 +360,7 @@ u16 histb_mpeg1_busy_slots(const struct histb_mpeg1_ctx *ctx)
 			mask |= BIT(i);
 	return mask;
 }
+EXPORT_SYMBOL_GPL(histb_mpeg1_busy_slots);
 
 int histb_mpeg1_prepare(struct histb_mpeg1_ctx *ctx,
 		       const struct histb_mpeg1_au *au, u8 slot, u64 timestamp,
@@ -396,6 +400,7 @@ int histb_mpeg1_prepare(struct histb_mpeg1_ctx *ctx,
 	ctx->pending_slot = slot;
 	return 0;
 }
+EXPORT_SYMBOL_GPL(histb_mpeg1_prepare);
 
 static void ready(struct histb_mpeg1_ctx *ctx, u8 slot)
 {
@@ -444,6 +449,7 @@ void histb_mpeg1_complete(struct histb_mpeg1_ctx *ctx,
 		ctx->need_intra = false;
 	}
 }
+EXPORT_SYMBOL_GPL(histb_mpeg1_complete);
 
 int histb_mpeg1_next_output(struct histb_mpeg1_ctx *ctx, bool drain,
 			   struct histb_mpeg1_output *output)
@@ -470,6 +476,7 @@ int histb_mpeg1_next_output(struct histb_mpeg1_ctx *ctx, bool drain,
 	ctx->frame[slot].output = false;
 	return 1;
 }
+EXPORT_SYMBOL_GPL(histb_mpeg1_next_output);
 
 void histb_mpeg1_clear_dpb(struct histb_mpeg1_ctx *ctx)
 {
@@ -481,6 +488,28 @@ void histb_mpeg1_clear_dpb(struct histb_mpeg1_ctx *ctx)
 	ctx->need_intra = true;
 	ctx->output_order = 0;
 }
+EXPORT_SYMBOL_GPL(histb_mpeg1_clear_dpb);
+
+void histb_v5r6_encode_mpeg2_picture(__le32 *picture)
+{
+	unsigned int i;
+
+	/* mp2_hal_cfg_dn_msg: syntax D0-D3 and matrices D16-D47 match. */
+	for (i = 4; i <= 7; i++)
+		histb_v5r6_address_word(&picture[i]);
+	histb_v5r6_address_word(&picture[48]);
+	histb_v5r6_address_word(&picture[63]);
+}
+EXPORT_SYMBOL_GPL(histb_v5r6_encode_mpeg2_picture);
+
+void histb_v5r6_encode_mpeg2_slice(__le32 *slice)
+{
+	/* mp2_hal_write_slice_msg: 24-bit relative 16-byte addresses. */
+	slice[1] = cpu_to_le32((le32_to_cpu(slice[1]) >> 4) & 0xffffff);
+	slice[3] = cpu_to_le32((le32_to_cpu(slice[3]) >> 4) & 0xffffff);
+	histb_v5r6_address_word(&slice[7]);
+}
+EXPORT_SYMBOL_GPL(histb_v5r6_encode_mpeg2_slice);
 
 void histb_mpeg1_patch_picture(const struct histb_mpeg1_au *au, __le32 *pic)
 {
@@ -577,6 +606,7 @@ int histb_mpeg1_build_messages(const struct histb_mpeg1_job *job,
 	histb_v5r6_encode_mpeg2_picture(pic);
 	return 0;
 }
+EXPORT_SYMBOL_GPL(histb_mpeg1_build_messages);
 
 int histb_mpeg1_build_v4r3_messages(const struct histb_mpeg1_job *job,
 	const struct histb_mpeg1_surface surface[HISTB_MPEG1_SLOTS],
@@ -669,3 +699,7 @@ int histb_mpeg1_build_v4r3_messages(const struct histb_mpeg1_job *job,
 	*stream_base = stream_dma + first;
 	return 0;
 }
+EXPORT_SYMBOL_GPL(histb_mpeg1_build_v4r3_messages);
+
+MODULE_DESCRIPTION("HiSTB and GK6323V100C shared VDH parsers and message builders");
+MODULE_LICENSE("GPL");
